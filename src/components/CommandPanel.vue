@@ -173,14 +173,14 @@ h2 {
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--danger) 10%, transparent);
   color: var(--danger);
-  font-size: 13px;
+  font-size: var(--text-base);
   user-select: text;
   -webkit-user-select: text;
 }
 .faint {
   margin: 0;
   color: var(--text-faint);
-  font-size: 13px;
+  font-size: var(--text-base);
 }
 .rows {
   flex: 1 1 auto;
@@ -208,7 +208,7 @@ h2 {
   gap: 2px;
 }
 .row-title {
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text);
 }
 .row-detail {

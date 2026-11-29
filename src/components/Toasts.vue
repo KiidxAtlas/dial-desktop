@@ -37,7 +37,8 @@ function tone(message: string) {
 .toasts {
   position: fixed;
   left: 50%;
-  top: 16px;
+  /* Under the title bar: its title, plan chip and Find button stay in reach while a message shows. */
+  top: calc(var(--topbar) + 8px);
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -56,7 +57,7 @@ function tone(message: string) {
   border-radius: var(--radius-md);
   background: var(--raised);
   box-shadow: var(--shadow-pop), inset 3px 0 0 var(--tone);
-  font-size: 13px;
+  font-size: var(--text-base);
   pointer-events: auto;
   user-select: text;
   -webkit-user-select: text;

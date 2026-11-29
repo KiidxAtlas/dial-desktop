@@ -66,3 +66,23 @@ test('cached image capabilities filter incapable models and annotate verified vs
   assert.equal(imageModelLabel(candidate), 'GPT-5.4 · unverified');
   assert.equal(imageModelLabel(metadata), 'Gemini 3.1 Flash Image');
 });
+
+test('catalog-only downloads can advertise capability without an image API', () => {
+  const local = { provider: 'mlx', model_id: '/models/local', image_api: null, image_capability: 'capable' };
+  const candidate = { ...local, model_id: 'candidate', image_capability: 'candidate' };
+  const vision = { ...local, model_id: 'reader', image_capability: undefined, vision: true };
+  assert.deepEqual(imageChoices([], [local, candidate, vision]), [local, candidate]);
+});
+
+test('matching listings retain capability evidence and respect explicit exclusions', () => {
+  const local = { provider: 'mlx', model_id: 'artist', image_api: null };
+  const candidate = { ...local, image_capability: 'candidate' };
+  assert.deepEqual(imageChoices([local], [candidate]), [candidate]);
+  for (const exclusion of [{ enabled: false }, { image_capability: 'incapable' }]) {
+    const excluded = { ...local, ...exclusion };
+    const advertised = { ...local, output_modalities: ['image'] };
+    const other = { ...advertised, provider: 'remote' };
+    assert.deepEqual(imageChoices([advertised], [excluded, other]), [other]);
+    assert.deepEqual(imageChoices([excluded], [advertised, other]), [other]);
+  }
+});

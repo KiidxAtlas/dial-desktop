@@ -205,7 +205,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(reload); unlisten(); });
 <style scoped>
 .project { display: grid; gap: 9px; min-width: 0; }
 header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-h4, p { margin: 0; } h4 { font-size: 13px; }
+h4, p { margin: 0; } h4 { font-size: var(--text-base); }
 label { display: grid; gap: 5px; font-size: 12px; color: var(--text-muted); min-width: 0; }
 button, select, input, textarea { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; color: var(--text); padding: 6px 9px; font: inherit; }
 select, input { width: 100%; min-width: 0; box-sizing: border-box; } button { cursor: pointer; } button:disabled { opacity: .55; cursor: default; } .primary { background: var(--active); }

@@ -4,7 +4,7 @@
 import { reactive } from "vue";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { engine, showToast, snapshot, type ImageFile } from "./bridge";
+import { engine, files, showToast, snapshot, type ImageFile } from "./bridge";
 import { focusComposer, openMenu, ui, type MenuItem } from "./ui";
 import type { OpenSnapshot } from "./types";
 import { markdownImages } from "./typeExtract";
@@ -94,7 +94,7 @@ const assetCache = new Map<string, Promise<ImageFile>>();
 export function loadAsset(path: string): Promise<ImageFile> {
   let load = assetCache.get(path);
   if (!load) {
-    load = import("./bridge").then(({ files }) => files.readImage(path));
+    load = files.readImage(path);
     assetCache.set(path, load);
     load.catch(() => assetCache.delete(path));
   }

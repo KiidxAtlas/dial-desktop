@@ -91,12 +91,12 @@ const THEMES: { id: Theme; name: string }[] = [
 .half.light {
   background: #faf9f5;
   --line: rgb(31 30 29 / 16%);
-  --dot: #c96442;
+  --dot: #9c4527;
 }
 .half.dark {
   background: #262624;
   --line: rgb(243 242 236 / 18%);
-  --dot: #d97757;
+  --dot: #e38b6d;
 }
 .half i {
   width: 10px;
@@ -136,7 +136,7 @@ const THEMES: { id: Theme; name: string }[] = [
 }
 .zoom .value {
   width: 56px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text);
 }
 </style>

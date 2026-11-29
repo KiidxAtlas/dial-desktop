@@ -115,6 +115,10 @@ struct Inner {
     /// Saved conversations shown while their session opens, and the copies kept for that.
     previews: crate::session_preview::Previews,
     preview_views: EntryViews,
+    /// Most recent UI focus snapshot from the main webview, reused for hands-free voice turns.
+    last_ui_focus: Option<UiFocus>,
+    /// Most recent active Identity id from the main webview, reused for hands-free voice turns.
+    last_identity_id: Option<String>,
 }
 
 /// State shared by the pump thread and the commands.
@@ -155,6 +159,8 @@ mod project_tests {
                 parked: Default::default(),
                 workspace: None, recents: Recents::load(None), entry_views: EntryViews::default(),
                 previews: Default::default(), preview_views: EntryViews::default(),
+                last_ui_focus: None,
+                last_identity_id: None,
             }),
             service_starts: Default::default(),
             source, home: None,
@@ -207,8 +213,16 @@ mod project_tests {
         assert_eq!(shown.entries.len(), 2);
         assert_eq!(shown.session_id.as_deref(), Some("s1"));
         assert!(shown.history_loading && !shown.can_send && shown.startup_draft_key.is_none());
-        // Once the session is open (or opening stopped), the engine's own conversation shows.
-        inner.tabs.active_mut().opening = None;
+        // Resume acknowledges the id before the separate recovery RPC brings its rows.
+        let tab = inner.tabs.active_mut();
+        tab.opening = None;
+        tab.model.conversation.load_history(Some("s1"), &[]);
+        tab.model.recovering = true;
+        let recovering = snapshot_of(&mut inner);
+        assert_eq!(recovering.entries, shown.entries, "resume ack must not blank the preview");
+        assert!(recovering.history_loading && !recovering.can_send);
+        // Even an authoritative empty history replaces a stale, nonempty preview.
+        inner.tabs.active_mut().model.recovering = false;
         assert!(snapshot_of(&mut inner).entries.is_empty());
     }
 
@@ -487,11 +501,20 @@ fn snapshot_of(inner: &mut Inner) -> Snapshot {
     );
     snapshot.history_loading |= inner.tabs.active().opening_session();
     snapshot.startup_draft_key = inner.tabs.active().startup_draft_key().map(str::to_owned);
-    // While a session opens, show its saved conversation; the snapshot stays `history_loading`.
+    // Resume and history recovery are separate RPCs. Keep a matching preview until the
+    // authoritative conversation is ready, never across a different session (including a fork).
+    let tab = inner.tabs.active();
+    let preview_id = tab.opening_id().or_else(|| snapshot.session_id.as_deref().filter(|_| tab.model.recovering));
     if let Some(w) = inner.workspace.as_ref()
-        && let Some(shown) = inner.previews.shown(&w.root, inner.tabs.active().opening_id())
+        && let Some(shown) = inner.previews.shown(&w.root, preview_id)
     {
-        snapshot.entries = Snapshot::reusing(&shown.model, Some(w), time::now(), &mut inner.preview_views).entries;
+        snapshot.entries = inner.preview_views.build(&shown.model, w);
+        snapshot.turn_files.clone_from(&shown.model.turn_files);
+        snapshot.title = shown.model.title(); // The session list may not have arrived yet.
+        for session in &mut snapshot.sessions {
+            session.selected = session.id == shown.id;
+            if session.selected { snapshot.title.clone_from(&session.title); }
+        }
         snapshot.session_id = Some(shown.id.clone());
         snapshot.startup_draft_key = snapshot.startup_draft_key.filter(|key| key == &shown.id);
         snapshot.plan = Vec::new();
@@ -516,12 +539,28 @@ fn take_reads(tabs: &mut Tabs, root: &str, previews: &mut crate::session_preview
 }
 
 /// Run the same reducer and follow-up commands for visible and hidden projects.
-fn drain_project(app: &AppHandle, tabs: &mut Tabs) -> (Vec<String>, Vec<Tab>, Vec<crate::tabs::SessionNotice>) {
+fn drain_project(
+    app: &AppHandle,
+    tabs: &mut Tabs,
+    ui_focus: Option<&UiFocus>,
+    browser_state: Option<&crate::browser::BrowserState>,
+    identity: Option<&crate::engine::IdentityContext>,
+) -> (Vec<String>, Vec<Tab>, Vec<crate::tabs::SessionNotice>) {
     let before = tabs.busy_states();
     let mut messages = Vec::new();
     for tab in tabs.iter_mut() {
         for update in tab.engine.as_ref().map(Engine::drain).unwrap_or_default() {
-            let follow = tab.apply(update);
+            let mut follow = tab.apply(update);
+            if let Some(browser) = browser_state {
+                attach_turn_contexts(
+                    &mut follow,
+                    tab.model.client_context_supported,
+                    ui_focus,
+                    browser,
+                    tab.model.identity_context_supported,
+                    identity,
+                );
+            }
             dispatch(app, tab.engine.as_ref(), follow);
         }
         messages.extend(tab.model.toast.take());
@@ -541,8 +580,20 @@ fn publish(app: &AppHandle) {
     let shared = app.state::<Shared>();
     let (snapshot, models, settings, messages, closed, notices) = {
         let mut inner = shared.lock();
-        let (mut messages, mut closed, active_notices) = drain_project(app, &mut inner.tabs);
-        // An engine that refused to open a session while busy keeps its work; open the
+        let browser_state = app.state::<crate::browser::Browser>().current();
+        let identity_store = app.state::<crate::identities::Store>();
+        let ui_focus = inner.last_ui_focus.clone();
+        let active_identity = inner
+            .last_identity_id
+            .as_deref()
+            .and_then(|id| identity_store.build_rpc_context(id));
+        let (mut messages, mut closed, active_notices) = drain_project(
+            app,
+            &mut inner.tabs,
+            ui_focus.as_ref(),
+            Some(&browser_state),
+            active_identity.as_ref(),
+        );
         // session in a second engine, as for a turn Desktop already knows is running.
         let refused: Vec<(bool, String)> = {
             let active = inner.tabs.active_index();
@@ -551,10 +602,11 @@ fn publish(app: &AppHandle) {
                 .collect()
         };
         for (shown, id) in refused {
-            if shown && matches!(inner.tabs.route_resume(&id), Route::Here | Route::Spawn) {
-                if let Err(error) = shared.open_tab(&mut inner, Some(Command::Resume(id))) {
-                    messages.push(format!("Could not open the session: {error}"));
-                }
+            if shown
+                && matches!(inner.tabs.route_resume(&id), Route::Here | Route::Spawn)
+                && let Err(error) = shared.open_tab(&mut inner, Some(Command::Resume(id)))
+            {
+                messages.push(format!("Could not open the session: {error}"));
             }
         }
         let mut notices = Vec::new();
@@ -563,7 +615,7 @@ fn publish(app: &AppHandle) {
             let Inner { tabs, parked, workspace, previews, .. } = &mut *inner;
             if let Some(w) = workspace { take_reads(tabs, &w.root, previews); }
             for (root, tabs) in parked.iter_mut() {
-                let (news, idle, alerts) = drain_project(app, tabs);
+                let (news, idle, alerts) = drain_project(app, tabs, None, None, None);
                 for tab in tabs.iter_mut() {
                     if tab.take_busy_refusal().is_some() {
                         messages.push(format!("{root}: Could not open the session: Dial is still working; stop the turn first"));
@@ -1264,6 +1316,22 @@ fn check_session(
     Ok(())
 }
 
+/// The session a call was made for. The UI sends it only with calls that must not reach another
+/// session (side questions); the call is refused unless that session is still the one shown.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionScope {
+    session_id: Option<String>,
+}
+
+/// Refuses unless `scope`'s session is the one shown in `workspace_root`, with no switch queued.
+fn check_scope(inner: &Inner, workspace_root: &str, scope: &SessionScope) -> Result<(), String> {
+    if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root) {
+        return Err(crate::tabs::SCOPE_CHANGED.into());
+    }
+    inner.tabs.active().check_scope(scope.session_id.as_deref())
+}
+
 async fn rpc_reply(
     reply: engine::RpcReply,
     timeout: Option<Duration>,
@@ -1286,10 +1354,25 @@ fn workspace_rpc(
     method: &'static str,
     params: serde_json::Value,
 ) -> Result<engine::RpcReply, String> {
+    workspace_rpc_scoped(shared, root, None, method, params)
+}
+
+/// Sends `method` to the open tab's engine. With `scope`, the send happens only while that tab still
+/// shows the session the call was made for; the check and the send share one lock.
+fn workspace_rpc_scoped(
+    shared: &Shared,
+    root: &str,
+    scope: Option<&SessionScope>,
+    method: &'static str,
+    params: serde_json::Value,
+) -> Result<engine::RpcReply, String> {
     let inner = shared.lock();
     inner.tabs.allow_work()?;
     if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root) {
         return Err("The project changed. Try again from the current project.".into());
+    }
+    if let Some(scope) = scope {
+        check_scope(&inner, root, scope)?;
     }
     let tab = inner.tabs.active();
     tab.engine
@@ -1343,8 +1426,11 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     // Slash commands typed with their arguments (see `src/commandRunner.ts`).
     ("state", 20),
     ("list_sessions", 20),
+    ("resolve_session", 20),
     ("search_sessions", 60),
     ("export", 60),
+    ("session_diagnostic", 120),
+    ("changelog", 20),
     ("compact", 600),
     ("undo", 120),
     ("goal", 600),
@@ -1386,6 +1472,8 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("list_hooks", 20),
     ("ssh_hosts", 20),
     ("list_worktrees", 20),
+    ("project_understanding", 60),
+    ("project_experience", 30),
     ("import_candidates", 30),
     ("import_session", 120),
     ("session_tree", 20),
@@ -1395,21 +1483,31 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("research_action", 3600),
 ];
 
-/// Call one allowed engine method in the open project and return its result.
+/// Call one allowed engine method in the open project and return its result. `expect_session` names
+/// the session the call belongs to; `side_thread` must name one, so it can never reach another session.
 #[tauri::command]
 async fn engine_call(
     shared: State<'_, Shared>,
     workspace_root: String,
     method: String,
     params: Option<serde_json::Value>,
+    expect_session: Option<SessionScope>,
 ) -> Result<serde_json::Value, String> {
     let &(method, secs) = ENGINE_CALLS
         .iter()
         .find(|(name, _)| *name == method)
         .ok_or_else(|| format!("Dial Desktop does not call `{method}`"))?;
+    if method == "side_thread" && expect_session.is_none() {
+        return Err("Side questions must name the session they were asked in".into());
+    }
     let params = params.unwrap_or_else(|| serde_json::json!({}));
-    let reply = workspace_rpc(&shared, &workspace_root, method, params)?;
+    let reply = workspace_rpc_scoped(&shared, &workspace_root, expect_session.as_ref(), method, params)?;
     let result = rpc_reply(reply, Some(Duration::from_secs(secs))).await?;
+    if let Some(scope) = &expect_session {
+        // The reply came from the session shown when the call was sent. It is not handed back once
+        // another session is shown, so the caller never acts on a session it no longer shows.
+        check_scope(&shared.lock(), &workspace_root, scope)?;
+    }
     if matches!(method, "restart_model" | "warm_local_model") {
         let inner = shared.lock();
         if inner.workspace.as_ref().map(|w| w.root.as_str()) == Some(workspace_root.as_str())
@@ -1479,12 +1577,120 @@ async fn local_model_removal(
     rpc_reply(reply, Some(Duration::from_secs(60))).await
 }
 
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiFileFocus {
+    path: String,
+    lines: Option<(u32, u32)>,
+    selection: Option<String>,
+    dirty: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiFocus {
+    active_panel: Option<String>,
+    active_file: Option<UiFileFocus>,
+}
+
+fn attach_turn_contexts(
+    commands: &mut [Command],
+    client_supported: bool,
+    ui_focus: Option<&UiFocus>,
+    browser: &crate::browser::BrowserState,
+    identity_supported: bool,
+    identity: Option<&crate::engine::IdentityContext>,
+) {
+    for command in commands {
+        match command {
+            Command::LiveListen {
+                client_context,
+                identity_context,
+            } => {
+                if client_supported && client_context.is_none() {
+                    *client_context = build_client_context(true, ui_focus.cloned(), browser.clone());
+                }
+                if identity_supported && identity_context.is_none() {
+                    *identity_context = identity.cloned();
+                }
+            }
+            Command::Retry {
+                client_context,
+                identity_context,
+            } => {
+                if client_supported && client_context.is_none() {
+                    *client_context = build_client_context(false, ui_focus.cloned(), browser.clone());
+                }
+                if identity_supported && identity_context.is_none() {
+                    *identity_context = identity.cloned();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_client_context(
+    voice_active: bool,
+    ui_focus: Option<UiFocus>,
+    browser: crate::browser::BrowserState,
+) -> Option<crate::engine::ClientContext> {
+    let (active_panel, active_file) = match ui_focus {
+        Some(focus) => {
+            let panel = focus
+                .active_panel
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.len() <= 64);
+            let file = focus.active_file.and_then(|f| {
+                let path = f.path.trim().to_owned();
+                if path.is_empty() || path.len() > 512 {
+                    return None;
+                }
+                let lines = f.lines.filter(|&(start, end)| start >= 1 && end >= start);
+                let selection = f
+                    .selection
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && s.len() <= 2048);
+                Some(crate::engine::ClientFileFocus {
+                    path,
+                    lines,
+                    selection,
+                    dirty: f.dirty,
+                })
+            });
+            (panel, file)
+        }
+        None => (None, None),
+    };
+    let url = browser.url.trim();
+    let browser_visible = active_panel.as_deref() == Some("browser");
+    let browser_focus = if !url.is_empty() && url != "about:blank" && url.len() <= 1024 {
+        let title = browser.title.trim();
+        Some(crate::engine::ClientBrowserFocus {
+            url: url.to_owned(),
+            title: (!title.is_empty() && title.len() <= 256).then(|| title.to_owned()),
+            visible: Some(browser_visible),
+        })
+    } else {
+        None
+    };
+    let ctx = crate::engine::ClientContext {
+        voice_mode: voice_active,
+        active_panel,
+        active_file,
+        browser: browser_focus,
+    };
+    (!ctx.is_empty()).then_some(ctx)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn send_prompt(
     webview: tauri::Webview,
     shared: State<'_, Shared>,
     store: State<'_, crate::types::Store>,
+    identities: State<'_, crate::identities::Store>,
+    browser: State<'_, crate::browser::Browser>,
     workspace_root: String,
     session_id: Option<String>,
     text: String,
@@ -1492,6 +1698,8 @@ async fn send_prompt(
     inline_images: Vec<String>,
     documents: Option<Vec<attachments::documents::Document>>,
     type_id: Option<String>,
+    identity_id: Option<String>,
+    ui_focus: Option<UiFocus>,
 ) -> Result<Option<String>, String> {
     if webview.label() != "main" {
         return Err("Only the app UI can submit attachments".into());
@@ -1513,20 +1721,28 @@ async fn send_prompt(
     // engine's 1 MiB RPC limit.
     let mut images = images;
     images.extend(save_pasted_images(&inline_images)?);
+    let mut media = Vec::new();
     let (text, staged) = if documents.is_empty() {
         (text, None)
     } else {
         let root = PathBuf::from(&workspace_root);
-        tauri::async_runtime::spawn_blocking(move || {
-            attachments::documents::stage(&root, text, documents)
+        let batch = tauri::async_runtime::spawn_blocking(move || {
+            let home = attachments::media::dial_home();
+            attachments::documents::stage_prepared(&root, text, documents, home.as_deref())
         })
         .await
-        .map_err(|e| e.to_string())??
+        .map_err(|e| e.to_string())??;
+        // Frames of an attached video go to the model as images, like attached pictures.
+        images.extend(batch.frames);
+        media = batch.media;
+        (batch.text, batch.folder)
     };
     let (reply, displayed) = {
         let mut inner = shared.lock();
         inner.tabs.allow_work()?;
         check_session(&inner, &workspace_root, session_id.as_deref())?;
+        inner.last_ui_focus = ui_focus.clone();
+        inner.last_identity_id = identity_id.clone();
         let tab = inner.tabs.active_mut();
         if tab.transitioning() || !tab.model.can_send() {
             return Err("Dial is not ready to accept a prompt".into());
@@ -1536,6 +1752,18 @@ async fn send_prompt(
             type_id.as_deref(),
             tab.model.type_context_supported,
         );
+        let client_context = if tab.model.client_context_supported {
+            build_client_context(tab.model.voice.active(), ui_focus, browser.current())
+        } else {
+            None
+        };
+        let identity_context = if tab.model.identity_context_supported {
+            identity_id
+                .as_deref()
+                .and_then(|id| identities.build_rpc_context(id))
+        } else {
+            None
+        };
         // File staging can change the displayed prompt. Return that exact text so Desktop can
         // associate the original attachments with the live transcript row, not a replay.
         let displayed = (!images.is_empty() || staged.is_some()).then(|| text.clone());
@@ -1543,7 +1771,10 @@ async fn send_prompt(
             text,
             images,
             inline_images: Vec::new(),
+            media,
             type_context,
+            client_context,
+            identity_context,
         })?;
         (reply, displayed)
     };
@@ -1574,7 +1805,10 @@ fn send_background(
         text: text.to_owned(),
         images: Vec::new(),
         inline_images: Vec::new(),
+        media: Vec::new(),
         type_context: crate::types::type_scope(&store, type_id.as_deref(), modern),
+        client_context: None,
+        identity_context: None,
     };
     let mut inner = shared.lock();
     inner.tabs.allow_work()?;
@@ -1647,11 +1881,17 @@ async fn send_to_worker(
         (text, None)
     } else {
         let root = PathBuf::from(&workspace_root);
-        tauri::async_runtime::spawn_blocking(move || {
-            attachments::documents::stage(&root, text, documents)
+        // A new engine's model is unknown until it starts: send frames, not native media.
+        let documents = documents.into_iter().map(|doc| doc.without_native()).collect();
+        let batch = tauri::async_runtime::spawn_blocking(move || {
+            let home = attachments::media::dial_home();
+            attachments::documents::stage_prepared(&root, text, documents, home.as_deref())
         })
         .await
-        .map_err(|e| e.to_string())??
+        .map_err(|e| e.to_string())??;
+        // Frames of an attached video go to the model as images, like attached pictures.
+        images.extend(batch.frames);
+        (batch.text, batch.folder)
     };
     {
         let mut inner = shared.lock();
@@ -1667,7 +1907,10 @@ async fn send_to_worker(
             text,
             images,
             inline_images: Vec::new(),
+            media: Vec::new(),
             type_context: None,
+            client_context: None,
+            identity_context: None,
         })?;
         inner.tabs.add_background(tab);
     }
@@ -1878,17 +2121,18 @@ fn resume_once(
     {
         return Err("That search result belongs to a different project".into());
     }
-    if matches!(inner.tabs.route_resume(session_id), Route::Spawn | Route::Here)
+    let route = inner.tabs.route_resume(session_id);
+    if matches!(route, Route::Spawn | Route::Here)
         && let Some(root) = inner.workspace.as_ref().map(|w| w.root.clone())
     {
         // Show the saved conversation at once: the kept copy now, the engine's read when it comes.
-        inner.previews.begin(&root, session_id);
+        let cached = inner.previews.begin(&root, session_id);
         let tab = inner.tabs.active();
-        if tab.model.session_messages_supported && matches!(tab.model.connection(), crate::model::Connection::Live { .. }) {
+        if !cached && tab.model.session_messages_supported && matches!(tab.model.connection(), crate::model::Connection::Live { .. }) {
             dispatch(app, tab.engine.as_ref(), vec![Command::SessionMessages(session_id.to_owned())]);
         }
     }
-    match inner.tabs.route_resume(session_id) {
+    match route {
         Route::Switch(index) => {
             if index != inner.tabs.active_index() {
                 inner.tabs.switch(index);
@@ -2102,13 +2346,15 @@ fn export_session(app: AppHandle, shared: State<'_, Shared>, path: String) -> Re
     Ok(())
 }
 
-/// Undo the last turn of the session on screen, files included.
+/// Undo the last turn of the session on screen, files included. Refusals before the request are
+/// errors for the caller to show. Once the engine has the request, the model notices every outcome
+/// and failure (its Undo toast), so the caller gets the reply or `null` and shows nothing more.
 #[tauri::command]
 async fn undo_turn(
     shared: State<'_, Shared>,
     workspace_root: String,
     session_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     let reply = {
         let inner = shared.lock();
         check_session(&inner, &workspace_root, session_id.as_deref())?;
@@ -2118,7 +2364,7 @@ async fn undo_turn(
             .ok_or("Dial is not connected")?
             .submit(tab.model.undo()?)?
     };
-    rpc_reply(reply, None).await.map(|_| ())
+    Ok(rpc_reply(reply, None).await.unwrap_or(serde_json::Value::Null))
 }
 
 /// Add guidance to the turn running in the session on screen.
@@ -2149,14 +2395,37 @@ async fn steer(
 
 /// Send the last unanswered prompt of the session on screen again.
 #[tauri::command]
-fn retry_turn(shared: State<'_, Shared>) -> Result<(), String> {
+fn retry_turn(
+    shared: State<'_, Shared>,
+    identities: State<'_, crate::identities::Store>,
+    browser: State<'_, crate::browser::Browser>,
+    identity_id: Option<String>,
+    ui_focus: Option<UiFocus>,
+) -> Result<(), String> {
     let mut inner = shared.lock();
     inner.tabs.allow_work()?;
+    inner.last_ui_focus = ui_focus.clone();
+    inner.last_identity_id = identity_id.clone();
     let tab = inner.tabs.active_mut();
     if tab.transitioning() {
         return Err("Wait for the session to finish opening or sending".into());
     }
-    let command = tab.model.retry()?;
+    let mut command = tab.model.retry()?;
+    if let Command::Retry {
+        client_context,
+        identity_context,
+    } = &mut command
+    {
+        if tab.model.client_context_supported {
+            *client_context =
+                build_client_context(tab.model.voice.active(), ui_focus, browser.current());
+        }
+        if tab.model.identity_context_supported {
+            *identity_context = identity_id
+                .as_deref()
+                .and_then(|id| identities.build_rpc_context(id));
+        }
+    }
     tab.enqueue(command)
 }
 
@@ -2173,25 +2442,65 @@ fn compact_session(app: AppHandle, shared: State<'_, Shared>) -> Result<(), Stri
 
 /// Start voice mode in the session on screen, or talk again while it waits.
 #[tauri::command]
-fn voice_start(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
+fn voice_start(
+    app: AppHandle,
+    shared: State<'_, Shared>,
+    identities: State<'_, crate::identities::Store>,
+    browser: State<'_, crate::browser::Browser>,
+    identity_id: Option<String>,
+    ui_focus: Option<UiFocus>,
+) -> Result<(), String> {
     let mut inner = shared.lock();
     inner.tabs.allow_work()?;
+    inner.last_ui_focus = ui_focus.clone();
+    inner.last_identity_id = identity_id.clone();
     let tab = inner.tabs.active_mut();
     if tab.transitioning() {
         return Err("Wait for the session to finish opening".into());
     }
-    let command = tab.model.start_voice()?;
-    dispatch(&app, tab.engine.as_ref(), command.into_iter().collect());
+    let mut commands: Vec<Command> = tab.model.start_voice()?.into_iter().collect();
+    let active_identity = identity_id
+        .as_deref()
+        .and_then(|id| identities.build_rpc_context(id));
+    attach_turn_contexts(
+        &mut commands,
+        tab.model.client_context_supported,
+        ui_focus.as_ref(),
+        &browser.current(),
+        tab.model.identity_context_supported,
+        active_identity.as_ref(),
+    );
+    dispatch(&app, tab.engine.as_ref(), commands);
     Ok(())
 }
 
 /// The voice orb: talk over the reply being read, or stop recording.
 #[tauri::command]
-fn voice_tap(app: AppHandle, shared: State<'_, Shared>) {
+fn voice_tap(
+    app: AppHandle,
+    shared: State<'_, Shared>,
+    identities: State<'_, crate::identities::Store>,
+    browser: State<'_, crate::browser::Browser>,
+    identity_id: Option<String>,
+    ui_focus: Option<UiFocus>,
+) {
     let mut inner = shared.lock();
+    inner.last_ui_focus = ui_focus.clone();
+    inner.last_identity_id = identity_id.clone();
     let tab = inner.tabs.active_mut();
-    let command = tab.model.voice_tap();
-    dispatch(&app, tab.engine.as_ref(), command.into_iter().collect());
+    let mut commands: Vec<Command> = tab.model.voice_tap().into_iter().collect();
+    let active_identity = identity_id
+        .as_deref()
+        .and_then(|id| identities.build_rpc_context(id));
+    attach_turn_contexts(
+        &mut commands,
+        tab.model.client_context_supported,
+        ui_focus.as_ref(),
+        &browser.current(),
+        tab.model.identity_context_supported,
+        active_identity.as_ref(),
+    );
+    dispatch(&app, tab.engine.as_ref(), commands);
 }
 
 /// Stop the turn voice mode started, because Dial misheard.
@@ -2701,6 +3010,28 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             crate::types::types_import_image,
             crate::types::types_import_image_data,
             crate::types::types_open_asset,
+            crate::identities::identities_list,
+            crate::identities::identities_get,
+            crate::identities::identities_turn_sources,
+            crate::identities::identities_create,
+            crate::identities::identities_duplicate,
+            crate::identities::identities_update,
+            crate::identities::identities_delete,
+            crate::identities::identities_import_agents_md,
+            crate::identities::identities_add_file,
+            crate::identities::identities_add_file_data,
+            crate::identities::identities_update_file,
+            crate::identities::identities_remove_file,
+            crate::identities::identities_open_file,
+            crate::identities::identities_add_link,
+            crate::identities::identities_fetch_link,
+            crate::identities::identities_update_link,
+            crate::identities::identities_link_excerpts,
+            crate::identities::identities_remove_link,
+            crate::identities::identities_add_doc,
+            crate::identities::identities_import_doc,
+            crate::identities::identities_update_doc,
+            crate::identities::identities_remove_doc,
             snapshot,
             set_answer_style,
             models,
@@ -2874,6 +3205,10 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
                 Some(dir) => crate::types::Store::new(Some(PathBuf::from(dir))),
                 None => crate::types::Store::for_home(home.as_deref().map(Path::new)),
             });
+            app.manage(match std::env::var_os("DIAL_IDENTITIES_DIR") {
+                Some(dir) => crate::identities::Store::new(Some(PathBuf::from(dir))),
+                None => crate::identities::Store::for_home(home.as_deref().map(Path::new)),
+            });
             app.manage(crate::model_library::Downloads::default());
             let answer_style = crate::answer_style::load(
                 crate::answer_style::file(home.as_deref().map(Path::new)).as_deref(),
@@ -2889,6 +3224,8 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
                     entry_views: EntryViews::default(),
                     previews: crate::session_preview::Previews::new(launcher::app_dir(home.as_deref().map(Path::new))),
                     preview_views: EntryViews::default(),
+                    last_ui_focus: None,
+                    last_identity_id: None,
                 }),
                 service_starts: Default::default(),
                 source,

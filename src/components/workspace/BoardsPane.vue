@@ -605,10 +605,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .boards { padding: 14px 16px; overflow: auto; display: flex; flex-direction: column; gap: 10px; height: 100%; box-sizing: border-box; }
 .top, figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-h3, h4, p, figure { margin: 0; } h3 { font-size: 15px; } h4 { font-size: 13px; }
+h3, h4, p, figure { margin: 0; } h3 { font-size: 15px; } h4 { font-size: var(--text-base); }
 label { display: grid; gap: 5px; font-size: 12px; color: var(--text-muted); }
 label.check { display: flex; align-items: center; gap: 5px; white-space: nowrap; } label.check input { padding: 0; }
-button, select, input { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; color: var(--text); padding: 6px 9px; font: inherit; font-size: 12.5px; }
+button, select, input { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; color: var(--text); padding: 6px 9px; font: inherit; font-size: var(--text-sm); }
 select { width: 100%; min-width: 0; } input { min-width: 0; }
 button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; } button:disabled { opacity: .55; cursor: default; }
 .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); } .primary:not(:disabled):hover { background: var(--accent-hover); }
@@ -616,30 +616,30 @@ button[aria-pressed="true"] { background: var(--active); border-color: var(--foc
 button.icon { padding: 5px 7px; }
 small, p { color: var(--text-muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; } .error { color: var(--danger); }
 code { font-family: var(--font-mono, monospace); }
-.usb-list { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+.usb-list { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: var(--text-base); }
 .usb-list summary { cursor: pointer; } .usb-list p, .usb-list button { margin-top: 8px; }
 .usb-list ul { list-style: none; padding: 0; margin: 8px 0 0; } .usb-list li { display: grid; gap: 2px; padding: 4px 0; overflow-wrap: anywhere; }
 .usb-list label { margin-top: 10px; } .usb-list li details { font-size: 12px; color: var(--text-muted); }
 .phone-tool { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
 .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); display: inline-block; }
 .dot.live { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent); } .dot.lost { background: var(--warning); }
-.empty { display: grid; gap: 6px; justify-items: start; padding: 14px; border: 1px dashed var(--border-strong); border-radius: 8px; } .empty strong { font-size: 13px; }
+.empty { display: grid; gap: 6px; justify-items: start; padding: 14px; border: 1px dashed var(--border-strong); border-radius: 8px; } .empty strong { font-size: var(--text-base); }
 
 .devices { display: grid; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 8px; }
 .device { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; width: 100%; text-align: left; justify-content: stretch; padding: 6px 8px; border: 0; background: transparent; }
 .device:hover { background: var(--hover); } .device.on { background: var(--active); }
-.device span:nth-child(2) { display: grid; min-width: 0; } .device strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.device small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device span:nth-child(2) { display: grid; min-width: 0; } .device strong { font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device small { font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .more { justify-self: start; border: 0; background: transparent; font-size: 11.5px; color: var(--text-muted); padding: 4px 8px; }
-.badge { font-size: 11px; color: var(--success); }
+.badge { font-size: var(--text-xs); color: var(--success); }
 
 .identity { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); }
 .identity button, .identity select { background: var(--bg); } .identity .primary { background: var(--accent); }
-.who { display: flex; gap: 10px; align-items: center; } .who > div { display: grid; min-width: 0; } .who strong { font-size: 14px; } .who small { font-size: 11.5px; }
+.who { display: flex; gap: 10px; align-items: center; } .who > div { display: grid; min-width: 0; } .who strong { font-size: var(--text-md); } .who small { font-size: 11.5px; }
 .kind { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
 .reason { margin-top: -4px; font-size: 11.5px; color: var(--text-faint); }
 .abilities { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.abilities li { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--teal) 14%, transparent); color: var(--text); }
+.abilities li { font-size: var(--text-xs); padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--teal) 14%, transparent); color: var(--text); }
 .identify { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 12px; color: var(--text-muted); }
 .connect { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
 .settings { display: grid; gap: 6px; } .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
@@ -661,7 +661,7 @@ code { font-family: var(--font-mono, monospace); }
 .line { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; align-items: center; } .line input { font-family: var(--font-mono, monospace); }
 .tips { margin: 0; padding-left: 16px; display: grid; gap: 3px; font-size: 11.5px; color: var(--text-faint); line-height: 1.45; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.pinned { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; padding: 10px; border: 1px solid var(--border-strong); border-radius: 8px; } .pinned p { grid-column: 1/-1; } .pinned strong { font-size: 13px; }
+.pinned { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; padding: 10px; border: 1px solid var(--border-strong); border-radius: 8px; } .pinned p { grid-column: 1/-1; } .pinned strong { font-size: var(--text-base); }
 .difference { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; align-items: baseline; } .difference code { white-space: pre-wrap; overflow-wrap: anywhere; }
 figure polyline.prior { stroke: var(--text-muted); stroke-dasharray: 4 3; }
 article { display: grid; gap: 9px; border-top: 1px solid var(--border); padding-top: 12px; } article > button { justify-self: start; }

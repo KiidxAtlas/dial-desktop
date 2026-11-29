@@ -13,6 +13,9 @@ import { installLegacyKeyGuard } from "./macKeys";
 import { installTextInputDefaults } from "./textInputs";
 import { installAgentDesktop } from "./agentDesktop";
 import "./styles.css";
+// The shared s-* controls. Settings loads on first open, but the Changes panel, the context
+// meter and the activity list use these classes from the start.
+import "./components/settings/settings.css";
 
 installLegacyKeyGuard();
 installTextInputDefaults();

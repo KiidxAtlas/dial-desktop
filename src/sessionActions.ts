@@ -8,6 +8,7 @@ import type { OpenSnapshot, Session } from "./types";
 import { focusComposer, ui, type MenuItem } from "./ui";
 import { dismissType, isTypeSession, typeIdFor, typeState } from "./savedTypes";
 import { watch } from "vue";
+import { undoFollowUp } from "./undoReport";
 
 /** Start editing the name of session `id` in `place`. */
 export function startRename(id: string, place: "sidebar" | "title") {
@@ -57,10 +58,23 @@ function ageGroup(meta: string): string {
   return "Older";
 }
 
+/** What a session that is working or waiting is doing, for its sidebar row; `""` when it is idle.
+ *  The session on screen says what: its question, the approval it asks for, or its current step. */
+export function sessionStatus(s: Session, snap: Pick<OpenSnapshot, 'approvals' | 'question' | 'plan'>): string {
+  if (s.waiting) {
+    if (!s.selected) return "Waiting for you";
+    if (snap.question) return "Has a question for you";
+    return snap.approvals[0] ? `Approve: ${snap.approvals[0].summary}` : "Waiting for you";
+  }
+  if (!s.running) return "";
+  return (s.selected && snap.plan.find((t) => t.status === "in_progress")?.text) || "Working";
+}
+
 /**
- * Sessions as the sidebar groups them (Active, Pinned, then Recents by age: Today, Yesterday, This
- * week, Older), keeping those whose title matches `filter`. A type's own conversations are not
- * listed: they open with their type. Recents that all fall in one age stay one "Recents" group.
+ * Sessions as the sidebar groups them (Needs you, Working, Pinned, then Recents by age: Today,
+ * Yesterday, This week, Older), keeping those whose title matches `filter`. A type's own
+ * conversations are not listed: they open with their type. Recents that all fall in one age stay
+ * one "Recents" group.
  */
 export function sessionGroups(snap: SidebarSnapshot, filter = ""): { name: string; sessions: Session[] }[] {
   const f = filter.trim().toLowerCase();
@@ -79,12 +93,31 @@ export function sessionGroups(snap: SidebarSnapshot, filter = ""): { name: strin
   const aged = f || byAge.size < 2
     ? [{ name: "Recents", sessions: recents }]
     : ["Today", "Yesterday", "This week", "Older"].map((name) => ({ name, sessions: byAge.get(name) ?? [] }));
+  const order = stableBusyOrder(snap.sessions.filter((s) => listedSession(s, snap) && (s.running || s.waiting)));
+  const busy = order.filter((s) => matching.includes(s));
   return [
-    { name: "Active", sessions: matching.filter((s) => s.running || s.waiting) },
+    { name: "Needs you", sessions: busy.filter((s) => s.waiting) },
+    { name: "Working", sessions: busy.filter((s) => s.running && !s.waiting) },
     { name: "Pinned", sessions: matching.filter((s) => s.pinned && !s.running && !s.waiting) },
     ...aged,
     { name: "New session", sessions: blank ? [blank] : [] },
   ].filter((g) => g.sessions.length);
+}
+
+/** When each busy session started working, by id: the busy groups keep that order. */
+const busySince = new Map<string, number>();
+let busyTick = 0;
+
+/**
+ * Busy sessions in the order they started working. The list from the engine moves a session up
+ * when it is opened, so without this, clicking between working sessions reshuffles the group.
+ * A session keeps its place until it stops working (moving between Working and Needs you keeps it).
+ */
+function stableBusyOrder(busy: Session[]): Session[] {
+  const ids = new Set(busy.map((s) => s.id));
+  for (const id of busySince.keys()) if (!ids.has(id)) busySince.delete(id);
+  for (const s of busy) if (!busySince.has(s.id)) busySince.set(s.id, ++busyTick);
+  return [...busy].sort((a, b) => busySince.get(a.id)! - busySince.get(b.id)!);
 }
 
 /** The sidebar's sessions top to bottom: what ⌘1–9 and next/previous session step through. */
@@ -93,11 +126,26 @@ export function sessionOrder(snap: OpenSnapshot): Session[] {
 }
 
 /** Open `session` from the keyboard or a list. */
-export function goToSession(session: Session) {
+export async function goToSession(session: Session) {
   ui.transcriptJump = null;
   ui.settingsOpen = false;
   dismissType();
-  if (!session.selected) engine.resume(session.id);
+  const root = snapshot.value?.workspace?.root;
+  if (session.selected || !root) return;
+  const current = ui.opening;
+  if (current?.id === session.id && current.root === root) return;
+  ui.opening = { id: session.id, root };
+  const request = ui.opening;
+  try {
+    // The native command can acknowledge before publishing the conversation. Externally open
+    // sessions can hand off to Attach, with no matching snapshot in this window.
+    if (await engine.resume(session.id, root) && !session.openElsewhere && ui.opening === request) {
+      await snapshotSettles(s => s?.workspace?.root !== root || s.sessionId === session.id ||
+        s.connection.state === 'failed' || s.connection.state === 'ended', 5000);
+    }
+  } finally {
+    if (ui.opening === request) ui.opening = null;
+  }
 }
 
 /** Open the session `step` places below (or above, when negative) the open one, wrapping around. */
@@ -171,7 +219,10 @@ export async function editLastPrompt(snap: OpenSnapshot) {
     return current?.workspace?.root === snap.workspace.root && current.sessionId === snap.sessionId &&
       !current.turnRunning && lastPrompt(current) === entry && !draft.text && !draft.attachments.length && draftReady(draft);
   };
-  if (!await engine.undoTurn({ missingImages: original ? 0 : entry.images, stillCurrent })) return;
+  // The prompt leaves the conversation only when undo rewound it. A partial undo that kept the
+  // conversation leaves the prompt there, so the composer must stay as it is.
+  const undone = await engine.undoTurn({ missingImages: original ? 0 : entry.images, stillCurrent });
+  if (!undone || !undoFollowUp(undone).restore) return;
   // Preserve any typing that arrived while the native undo request was in flight.
   restoreInput(draft, original ?? { text: entry.text, attachments: [] });
   if (snapshot.value?.workspace?.root === snap.workspace.root && snapshot.value.sessionId === snap.sessionId) focusComposer();
@@ -223,10 +274,15 @@ export async function regenerateLast(snap: OpenSnapshot) {
     for (const file of content.attachments) if (file.path) await files.validateAttachment(file.path);
   } catch (error) { return showToast(`Cannot regenerate with these attachments: ${error}`); }
   if (!stillCurrent()) return;
-  if (!await engine.undoTurn({ missingImages: 0, stillCurrent, regenerate: true })) return;
-  if (!draftReady(draft)) {
+  // Resending needs a complete undo: a partial one may leave files or the turn behind. The prompt goes
+  // back to the draft only when the turn left the conversation, and nothing is sent after a partial one.
+  const undone = await engine.undoTurn({ missingImages: 0, stillCurrent, regenerate: true });
+  const follow = undone ? undoFollowUp(undone) : null;
+  if (!follow?.restore) return;
+  if (!follow.resend || !draftReady(draft)) {
     restoreInput(draft, content);
-    return showToast('The turn was undone. Its prompt is back in the original draft.');
+    if (follow.resend) showToast('The turn was undone. Its prompt is back in the original draft.');
+    return;
   }
   const finish = beginSend(draft, content);
   let sent = false;

@@ -132,6 +132,18 @@
   max-width: none;
   justify-content: flex-start;
 }
+/* Side-by-side choices keep their words whole: in a row too narrow for them beside the text,
+   they drop under it instead of running over it. */
+.s-row:not(.stacked):has(> .s-control > .s-seg) {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.s-row:not(.stacked):has(> .s-control > .s-seg) > .s-row-text {
+  flex-basis: 160px;
+}
+.s-row:not(.stacked):has(> .s-control > .s-seg) > .s-control {
+  max-width: 100%;
+}
 .s-dot {
   flex: none;
   width: 6px;

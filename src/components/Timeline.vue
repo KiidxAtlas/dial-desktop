@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { conversationFindOpen } from "../commands";
 import { entryKey, focusComposer, toggle, ui } from "../ui";
-import { engine, showToast } from "../bridge";
+import { engine, showToast, workspaceChange } from "../bridge";
+import { workspaceGitApi } from "../workspaceGitApi";
+import type { GitStatusView } from "../workspaceGit";
 import { engineCall } from "../engineTools";
 import { canCompact, canRetry, canUndo, copyText, editFromHere, editLastPrompt, promptOccurrence, regenerateBlocker, regenerateLast, sentImagesFor } from '../sessionActions';
 import { draftFor } from "../drafts";
@@ -14,16 +16,17 @@ import EmptyState from "./EmptyState.vue";
 import Icon from "./Icon.vue";
 import { pendingSave, saveMenu } from "../savedTypes";
 import WorkingIndicator from "./WorkingIndicator.vue";
-import { turnReviews } from "../turnReview";
+import { keepReviews, turnReviews, type Review } from "../turnReview";
 import RecordedTurns from './RecordedTurns.vue';
-import CodeBlock from "./CodeBlock.vue";
-import { showPanel } from "../workspace";
-import { phaseOf, toolRuns, type ToolRun as Run } from "../toolFolds";
+import TurnSummary from "./TurnSummary.vue";
+import { keepRuns, phaseOf, toolRuns, type ToolRun as Run } from "../toolFolds";
 import { cacheHitState, formatLastInference, turnProgress } from "../turnProgress";
 import { findOccurrences, transcriptCandidates } from '../chatFind';
 import FindText from './FindText.vue';
 import { viewAttachment } from '../imageViewer';
-import { renderLazily, rememberScroll, savedAnchor, savedScroll, scrollKey, type ScrollAnchor } from "../chatScroll";
+import { identityTurnsFor, openIdentityEditor, identities } from "../identities";
+import { identityMarks, type TurnSource } from "../identityTurns";
+import { estimatedHeight, readingOffsetChange, renderLazily, rememberScroll, savedAnchor, savedScroll, scrollKey, type ScrollAnchor } from "../chatScroll";
 
 const props = defineProps<{ snap: OpenSnapshot }>();
 const recorded = ref<InstanceType<typeof RecordedTurns> | null>(null);
@@ -35,7 +38,23 @@ const grouping = computed<OpenSnapshot['entries']>((previous) => {
   const entries = props.snap.entries;
   return previous?.length === entries.length && entries.every((e, i) => e === previous[i] || (!folds(e.kind) && e.kind === previous[i].kind)) ? previous : entries;
 });
-const reviews = computed(() => turnReviews(grouping.value, props.snap.turnRunning));
+// Runs and reviews that did not change keep their objects, so a new entry redraws only its own.
+const reviews = computed<Map<number, Review[]>>((previous) => keepReviews(previous, turnReviews(grouping.value, props.snap.turnRunning, props.snap.turnFiles, props.snap.workspace.root)));
+/** Git status for the project, so each turn card can say which of its files no longer differ, as
+ *  the Changes panel does. Refreshed when a turn ends and when files change; null outside git. */
+const gitView = ref<GitStatusView | null>(null);
+let gitRequest = 0;
+async function loadGitView() {
+  const root = props.snap.workspace.root, id = ++gitRequest;
+  const view = root ? await workspaceGitApi.status(root).catch(() => null) : null;
+  if (id === gitRequest && root === props.snap.workspace.root) gitView.value = view?.repo || view?.nestedRepos?.length ? view : null;
+}
+watch([() => props.snap.workspace.root, () => props.snap.turnRunning, () => (props.snap.changes ?? []).map((c) => c.revision).join()], ([, running]) => {
+  if (!running) void loadGitView();
+}, { immediate: true });
+watch(workspaceChange, ({ root }) => {
+  if (!props.snap.turnRunning && root === props.snap.workspace.root) void loadGitView();
+});
 function forkAt(index: number, prompt: string) {
   const snap = props.snap;
   if (!snap.sessionId) return;
@@ -47,27 +66,26 @@ function evidence(index: number, key: string) {
   ui.expanded.add(key);
   revealEntry(index);
 }
+function chooseCheckpoint(path: string) {
+  recorded.value?.chooseCheckpoint(path);
+}
 /** The entry being scrolled to; it always renders fully (see `renderLazily`). */
 const revealing = ref(-1);
 /**
- * Scroll entry `index` to the middle of the view. Older entries off screen are drawn at an
- * estimated height until seen, so the ones it passes can settle to their real height and move it;
- * it is centred again once they have.
+ * Reveal a search hit/receipt in the middle, or a prompt at the top. Older entries use
+ * estimated heights off screen; align the actual target again once nearby rows lay out.
  */
 let revealVersion = 0;
-function revealEntry(index: number, occurrence = false) {
+function revealEntry(index: number, kind: 'row' | 'occurrence' | 'prompt' = 'row') {
   const version = ++revealVersion;
   revealing.value = index;
-  const center = () => {
+  const align = () => {
     if (version !== revealVersion) return;
     const row = scroller.value?.querySelector<HTMLElement>(`[data-entry="${index}"]`);
-    (occurrence ? row?.querySelector('.find-current') ?? row : row)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    const target = kind === 'occurrence' ? row?.querySelector('.find-current') ?? row : row;
+    target?.scrollIntoView({ block: kind === 'prompt' ? 'start' : 'center', inline: 'nearest' });
   };
-  void nextTick(() => { center(); requestAnimationFrame(() => requestAnimationFrame(center)); });
-}
-function workingTree(path: string) {
-  ui.diffPath = path;
-  showPanel("changes");
+  void nextTick(() => { align(); requestAnimationFrame(() => requestAnimationFrame(align)); });
 }
 
 const scroller = ref<HTMLElement | null>(null);
@@ -75,6 +93,17 @@ const scroller = ref<HTMLElement | null>(null);
 const pinned = ref(true);
 const searchInput = ref<HTMLInputElement | null>(null);
 const query = ref("");
+/** What is searched for: `query` at once in a short conversation, and after a pause in typing in
+ * a long one, where each new list of matches redraws many rows. */
+const term = ref("");
+const FIND_PAUSE_ENTRIES = 200;
+let termTimer: ReturnType<typeof setTimeout> | undefined;
+watch(query, (q) => {
+  clearTimeout(termTimer);
+  if (!q.trim() || props.snap.entries.length < FIND_PAUSE_ENTRIES) term.value = q;
+  else termTimer = setTimeout(() => (term.value = q), 120);
+}, { flush: 'sync' });
+onBeforeUnmount(() => clearTimeout(termTimer));
 const activeMatch = ref(-1);
 const transcriptMatch = ref(-1);
 const transcriptHit = computed(() => {
@@ -97,7 +126,7 @@ function nextCandidate() {
   const rows = candidates.value;
   if (rows.length) visitCandidate(rows[(rows.indexOf(transcriptMatch.value) + 1) % rows.length]);
 }
-const matches = computed(() => conversationFindOpen.value ? findOccurrences(props.snap.entries, query.value) : []);
+const matches = computed(() => conversationFindOpen.value ? findOccurrences(props.snap.entries, term.value) : []);
 const current = computed(() => matches.value[activeMatch.value]);
 const matchNumber = computed(() => current.value ? activeMatch.value + 1 : 0);
 
@@ -105,10 +134,16 @@ function showMatch(index: number) {
   activeMatch.value = index;
   if (!current.value) return;
   pinned.value = false;
-  revealEntry(current.value.entry, true);
+  revealEntry(current.value.entry, 'occurrence');
 }
 
 function stepMatch(step: number) {
+  if (term.value !== query.value) {
+    // Enter before the pause ended: search now; the first match shows as the list changes.
+    clearTimeout(termTimer);
+    term.value = query.value;
+    return;
+  }
   const list = matches.value;
   if (list.length) showMatch((activeMatch.value + step + list.length) % list.length);
 }
@@ -147,7 +182,7 @@ function stepPrompt(step: 1 | -1) {
     return;
   }
   pinned.value = false;
-  el.scrollTo({ top: el.scrollTop + target.getBoundingClientRect().top - top, behavior: "smooth" });
+  revealEntry(Number(target.dataset.entry), 'prompt');
   target.classList.remove("flash");
   void target.offsetWidth;
   target.classList.add("flash");
@@ -195,7 +230,7 @@ onBeforeUnmount(() => {
   conversationFindOpen.value = false;
 });
 watch(searchInput, (el) => el?.focus());
-watch([query, matches], ([q, list], [old]) => {
+watch([term, matches], ([q, list], [old]) => {
   if (q !== old || activeMatch.value < 0 || activeMatch.value >= list.length) showMatch(list.length ? 0 : -1);
 }, { flush: 'post' });
 
@@ -220,7 +255,7 @@ function onScroll() {
     // end: follow again. Moving down further up (a smooth jump to the end) keeps the current state.
     if (distance <= 2) pinned.value = true;
     else if (el.scrollTop < lastTop - 1) pinned.value = false;
-    else if (distance < 48) pinned.value = true;
+    else if (el.scrollTop > lastTop && distance < 48) pinned.value = true;
     lastTop = el.scrollTop;
   }
   if (pinned.value) seen.value = props.snap.entries.length;
@@ -233,11 +268,25 @@ function onScroll() {
 /** Scrolling up by wheel, trackpad or keys stops following at once, before the scroll lands, so a
  * streamed update arriving meanwhile does not pull the view back to the end. */
 function onWheel(event: WheelEvent) {
+  if (!event.deltaY) return;
+  revealVersion++; // A pending second centering pass must yield to the reader.
+  const inner = event.target instanceof Element && event.target.closest<HTMLElement>('.code-viewport, .search-block pre');
+  if (inner && inner.scrollTop > 0 && event.deltaY < 0) return;
   if (event.deltaY < 0 && (scroller.value?.scrollTop ?? 0) > 0) pinned.value = false;
 }
 function onScrollKey(event: KeyboardEvent) {
+  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) revealVersion++;
   if (event.target instanceof HTMLElement && event.target.closest("input, textarea, [contenteditable]")) return;
   if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) pinned.value = false;
+}
+
+// Opening a disclosure is reading, not incoming output. Keep its header under the pointer
+// rather than letting the content resize pull the reader to the new bottom.
+function onDisclosure(event: MouseEvent) {
+  if (event.target instanceof Element && event.target.closest('[aria-expanded="false"], details:not([open]) > summary')) {
+    revealVersion++;
+    pinned.value = false;
+  }
 }
 
 /** Entries the reader has had in view; answers that arrived after scrolling up count as new. */
@@ -271,36 +320,60 @@ onBeforeUnmount(() => resizeObserver?.disconnect());
  */
 const nativeAnchoring = typeof CSS !== "undefined" && CSS.supports("overflow-anchor", "auto");
 const heights = new WeakMap<Element, number>();
-let watched = new WeakSet<Element>();
 let lazyObserver: ResizeObserver | null = null;
 function keepPlace(changes: ResizeObserverEntry[]) {
   const el = scroller.value;
   if (!el) return;
-  const top = el.getBoundingClientRect().top;
-  let shift = 0;
-  for (const change of changes) {
-    const height = change.borderBoxSize?.[0]?.blockSize ?? change.contentRect.height;
-    const was = heights.get(change.target);
-    heights.set(change.target, height);
-    if (was !== undefined && !pinned.value && change.target.getBoundingClientRect().bottom <= top) shift += height - was;
-  }
+  const shift = readingOffsetChange(el, changes, heights, pinned.value);
   if (shift) {
     el.scrollTop += shift;
     lastTop = el.scrollTop;
   }
 }
-function watchLazyRows() {
-  const el = scroller.value;
-  if (nativeAnchoring || !el) return;
-  lazyObserver ??= new ResizeObserver(keepPlace);
-  for (const row of el.querySelectorAll(".row.lazy")) {
-    if (watched.has(row)) continue;
-    watched.add(row);
-    lazyObserver.observe(row);
+/**
+ * Old answers start as their plain source (`Markdown`'s `defer`) and are parsed, highlighted and
+ * given their cards once within a few screens of the view, so opening a long conversation does
+ * not draw every answer in it.
+ */
+const near = reactive(new Set<number>());
+const canDefer = typeof IntersectionObserver !== "undefined";
+let nearObserver: IntersectionObserver | null = null;
+function watchNear(row: HTMLElement) {
+  if (!canDefer || !row.classList.contains("lazy") || !row.classList.contains("k-assistant")) return;
+  const root = row.closest(".scroller");
+  if (nearObserver?.root !== root) {
+    nearObserver?.disconnect();
+    nearObserver = new IntersectionObserver((changes) => {
+      for (const { target, isIntersecting } of changes) {
+        if (!isIntersecting) continue;
+        near.add(Number((target as HTMLElement).dataset.entry));
+        nearObserver?.unobserve(target);
+      }
+    }, { root, rootMargin: "1600px 0px" });
   }
+  nearObserver.observe(row);
 }
-watch([() => props.snap.entries.length, scroller], () => void nextTick(watchLazyRows), { flush: "post" });
-onBeforeUnmount(() => lazyObserver?.disconnect());
+function deferred(index: number) {
+  return canDefer && lazy(index) && !near.has(index);
+}
+// Observe rows for exactly their DOM lifetime. In particular, a removed row's final zero-size
+// notification must not move the transcript, and appending a row need not rescan the column.
+const vAnchorRow = {
+  mounted(row: HTMLElement) {
+    watchNear(row);
+    if (nativeAnchoring) return;
+    lazyObserver ??= new ResizeObserver(keepPlace);
+    lazyObserver.observe(row);
+  },
+  beforeUnmount(row: HTMLElement) {
+    nearObserver?.unobserve(row);
+    lazyObserver?.unobserve(row);
+  },
+};
+onBeforeUnmount(() => {
+  lazyObserver?.disconnect();
+  nearObserver?.disconnect();
+});
 
 /** The first entry at least partly in view, and where its top sits relative to the view's top. */
 function topAnchor(el: HTMLElement): ScrollAnchor | null {
@@ -338,6 +411,17 @@ function lastIndex(test: (entry: OpenSnapshot["entries"][number]) => boolean) {
 }
 /** The last prompt can be undone (files included) once its turn has ended. */
 const lastUser = computed(() => lastIndex((e) => e.kind === "user"));
+/** Answers an Identity shaped: its name above the first, what it drew on under the last. */
+const idMarks = computed(() => identityMarks(props.snap.entries, identityTurnsFor(props.snap.workspace.root, props.snap.sessionId), props.snap.turnRunning));
+const SOURCE_ICONS = { agents: "sparkle", file: "file", link: "globe", doc: "book" } as const satisfies Record<TurnSource["kind"], string>;
+function sourceTitle(source: TurnSource): string {
+  return source.inContext ? `${source.label}: in this answer's context` : `${source.label}: read during this answer`;
+}
+/** Edit the Identity named on an answer, if it still exists. */
+function editMarked(id: string) {
+  if (identities.list.some((item) => item.id === id)) void openIdentityEditor(id);
+  else showToast("That Identity was deleted");
+}
 const undoable = computed(() => props.snap.connection.state === "live" && canUndo(props.snap));
 /** The last turn failed: its error row offers to send the prompt again. */
 const lastError = computed(() => (canRetry(props.snap) ? lastIndex((e) => e.kind === "error") : -1));
@@ -345,6 +429,22 @@ const lastError = computed(() => (canRetry(props.snap) ? lastIndex((e) => e.kind
 const lastAnswer = computed(() =>
   props.snap.turnRunning ? -1 : lastIndex((e) => e.kind === "assistant" && !!e.text.trim()),
 );
+/** The last answer with text in each finished turn. The notes Dial writes between tool calls are
+    not answers: their actions wait for the pointer or the keyboard. A running turn has none yet. */
+const closingAnswers = computed(() => {
+  const closing = new Set<number>();
+  const entries = props.snap.entries;
+  let wanted = !props.snap.turnRunning;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.kind === "user") wanted = true;
+    else if (wanted && entry.kind === "assistant" && entry.text.trim()) {
+      closing.add(i);
+      wanted = false;
+    }
+  }
+  return closing;
+});
 
 /** The reply "Read aloud" was pressed on, while it is being read. */
 const readingEntry = ref(-1);
@@ -372,7 +472,7 @@ function savePosition(key: string | null) {
 function saveReadingPosition() { savePosition(positionKey.value); }
 function applyRestore() {
   const el = scroller.value;
-  if (restoreTop === null || !el?.clientHeight || props.snap.historyLoading || !props.snap.entries.length) return;
+  if (restoreTop === null || !el?.clientHeight || !props.snap.entries.length) return;
   el.scrollTop = restoreTop;
   lastTop = el.scrollTop;
   restoreTop = null;
@@ -382,7 +482,11 @@ function applyRestore() {
   restoreAnchor = null;
   if (anchor && placeAnchor(el, anchor)) {
     const key = positionKey.value, version = revealVersion;
-    requestAnimationFrame(() => requestAnimationFrame(() => { if (!pinned.value && key === positionKey.value && version === revealVersion && scroller.value === el) placeAnchor(el, anchor); }));
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      // Lazy layout may itself have changed scrollTop. Only intervening navigation or user
+      // input cancels the correction, not the browser's own scroll anchoring.
+      if (!pinned.value && key === positionKey.value && version === revealVersion && scroller.value === el) placeAnchor(el, anchor);
+    }));
   }
 }
 
@@ -398,21 +502,23 @@ watch(
     // Before Vue patches the DOM for the next session, this still measures the old one.
     savePosition(previous);
     revealVersion++;
-    lazyObserver?.disconnect();
-    watched = new WeakSet();
     conversationFindOpen.value = false;
     query.value = "";
     activeMatch.value = -1;
     restoreTop = transcriptHit.value ? null : savedScroll(key);
     restoreAnchor = restoreTop === null ? null : savedAnchor(key);
     revealing.value = -1;
+    near.clear();
     pinned.value = restoreTop === null;
     seen.value = props.snap.entries.length;
     selection.value = null;
     void nextTick(() => {
       if (key !== positionKey.value) return;
       if (restoreTop !== null) applyRestore();
-      else if (pinned.value && scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight;
+      else if (pinned.value && scroller.value) {
+        scroller.value.scrollTop = scroller.value.scrollHeight;
+        lastTop = scroller.value.scrollTop;
+      }
     });
   },
 );
@@ -490,7 +596,7 @@ function openLocalContextSettings() {
   ui.settingsTab = "";
   ui.settingsOpen = true;
 }
-const runs = computed(() => toolRuns(grouping.value, props.snap.sessionId));
+const runs = computed<Map<number, Run>>((previous) => keepRuns(previous, toolRuns(grouping.value, props.snap.sessionId)));
 /** Entries drawn by their run's line rather than as rows of their own. */
 const inRun = computed(() => {
   const out = new Set<number>();
@@ -501,6 +607,12 @@ const inRun = computed(() => {
 function rowKey({ index, entry }: Run['items'][number]) {
   return entry.kind === 'tool' ? entry.key : entry.kind === 'received' ? entryKey(props.snap.sessionId, 'received', index) : '';
 }
+// Recompute disclosure state on run/search/expansion changes, not on each text delta.
+const openRuns = computed(() => {
+  const open = new Set<number>();
+  for (const run of runs.value.values()) if (!folded(run)) open.add(run.start);
+  return open;
+});
 /** A run opens when it was opened, one of its rows is expanded, or a search lands in it. */
 function folded(run: Run) {
   if (ui.expanded.has(run.key) || run.items.some((item) => ui.expanded.has(rowKey(item)))) return false;
@@ -531,6 +643,15 @@ function lazy(index: number) {
 function lazyRun(run: Run) {
   return lazy(run.end) && !targets.value.some((t) => t >= run.start && t <= run.end);
 }
+/** A lazy message's height before it is first laid out; entries keep their objects, so each is
+ * measured once however often the transcript redraws. */
+const rowHeights = new WeakMap<object, string>();
+function rowHeight(entry: OpenSnapshot["entries"][number]) {
+  if (entry.kind !== "user" && entry.kind !== "assistant" && entry.kind !== "received") return undefined;
+  let height = rowHeights.get(entry);
+  if (!height) rowHeights.set(entry, height = `${estimatedHeight(entry.text)}px`);
+  return height;
+}
 /** "Regenerate" on the last answer: why not, or `""` when it can. */
 const regenerateNote = computed(() => regenerateBlocker(props.snap));
 </script>
@@ -544,7 +665,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
       ref="searchInput" v-model="query" placeholder="Find in conversation" aria-label="Find in conversation"
       @keydown.enter.prevent="stepMatch($event.shiftKey ? -1 : 1)"
     />
-    <span class="match-count" role="status">{{ query.trim() ? (matches.length ? `${matchNumber} of ${matches.length}` : 'No matches') : '' }}</span>
+    <span class="match-count" role="status">{{ term.trim() ? (matches.length ? `${matchNumber} of ${matches.length}` : 'No matches') : '' }}</span>
     <button aria-label="Previous occurrence" title="Previous occurrence" :disabled="!matches.length" @click="stepMatch(-1)"><Icon name="arrowUp" :size="14" /></button>
     <button aria-label="Next occurrence" title="Next occurrence" :disabled="!matches.length" @click="stepMatch(1)"><Icon name="arrowDown" :size="14" /></button>
     <button aria-label="Close conversation search" title="Close conversation search" @click="closeFind"><Icon name="cross" :size="14" /></button>
@@ -555,13 +676,13 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
     <button v-if="candidates.length > 1" class="btn btn-secondary" @click="nextCandidate">{{ transcriptMatch < 0 ? 'Show first' : `Next (${candidates.indexOf(transcriptMatch) + 1}/${candidates.length})` }}</button>
     <button class="btn btn-secondary" @click="ui.transcriptJump = null">Dismiss</button>
   </div>
-  <div v-if="!empty" ref="scroller" class="scroller" tabindex="-1" @scroll.passive="onScroll" @wheel.passive="onWheel" @keydown="onScrollKey" @mouseup="onSelect" @keyup.shift="onSelect">
+  <div v-if="!empty" :key="positionKey ?? undefined" ref="scroller" class="scroller" tabindex="-1" @scroll.passive="onScroll" @wheel.passive="onWheel" @keydown="onScrollKey" @pointerdown.capture="revealVersion++" @click.capture="onDisclosure" @mouseup="onSelect" @keyup.shift="onSelect">
     <div class="column">
       <template v-for="(entry, index) in snap.entries" :key="entry.kind === 'tool' ? entry.key : index">
-        <div v-if="runs.get(index)" class="row k-run" :data-run="index" :class="{ lazy: lazyRun(runs.get(index)!) }">
-          <ToolRun :run="runs.get(index)!" :open="!folded(runs.get(index)!)" :session="snap.sessionId" :match="highlighted" :occurrence="current" :stalled="stalled" @toggle="toggleFold(runs.get(index)!, $event)" />
+        <div v-if="runs.get(index)" v-anchor-row class="row k-run" :data-run="index" :class="{ lazy: lazyRun(runs.get(index)!) }">
+          <ToolRun :run="runs.get(index)!" :open="openRuns.has(index)" :session="snap.sessionId" :match="highlighted" :occurrence="current" :stalled="stalled" @toggle="toggleFold" />
         </div>
-        <div v-else-if="!inRun.has(index)" class="row" :class="[`k-${entry.kind}`, { 'current-match': index === highlighted, lazy: lazy(index) }]" :data-entry="index">
+        <div v-else-if="!inRun.has(index)" v-anchor-row class="row" :class="[`k-${entry.kind}`, { 'current-match': index === highlighted, lazy: lazy(index) }]" :style="lazy(index) ? { '--row-height': rowHeight(entry) } : undefined" :data-entry="index">
           <div v-if="entry.kind === 'user'" class="user">
             <div class="bubble">
               <div class="user-text" :class="{ clamped: highlighted !== index && isLongPrompt(entry.text) && !ui.expanded.has(entryKey(snap.sessionId, 'prompt', index)) }"><FindText v-if="current?.entry === index" :text="entry.text" :match="current" /><template v-else>{{ entry.text }}</template></div>
@@ -600,6 +721,13 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
           </div>
 
           <template v-else-if="entry.kind === 'assistant'">
+            <button
+              v-if="idMarks.get(index)?.label"
+              class="id-mark"
+              :style="{ '--id-accent': idMarks.get(index)!.turn.accent || 'var(--accent)' }"
+              :title="`Answered as ${idMarks.get(index)!.turn.name}. Edit this Identity`"
+              @click="editMarked(idMarks.get(index)!.turn.id)"
+            ><span class="glyph">{{ idMarks.get(index)!.turn.icon || "✦" }}</span>{{ idMarks.get(index)!.turn.name }}</button>
             <div v-if="entry.reasoning" class="reasoning">
               <button class="thinking" :aria-expanded="reasoningOpen(index)" @click="toggleThought(index)">
                 <span>{{ entry.streaming && !entry.text ? "Thinking…" : `Thought · ${words(entry.reasoning)}` }}</span>
@@ -615,11 +743,22 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
             </div>
             <div v-if="entry.abandoned" class="aside">Discarded attempt</div>
             <div v-if="current?.entry === index && current.field === 'text'" class="search-source"><small>Markdown source · Find match</small><FindText :text="entry.text" :match="current" /></div>
-            <Markdown v-show="current?.entry !== index || current.field !== 'text'" :class="{ abandoned: entry.abandoned }" :text="entry.text" :streaming="entry.streaming" :workspace-root="snap.workspace.root" />
+            <Markdown v-show="current?.entry !== index || current.field !== 'text'" :class="{ abandoned: entry.abandoned }" :text="entry.text" :streaming="entry.streaming" :workspace-root="snap.workspace.root" :defer="deferred(index)" />
+            <div
+              v-if="idMarks.get(index)?.drewOn"
+              class="drew-on"
+              :style="{ '--id-accent': idMarks.get(index)!.turn.accent || 'var(--accent)' }"
+              :aria-label="`${idMarks.get(index)!.turn.name} drew on`"
+            >
+              <span class="drew-label">Drew on</span>
+              <span v-for="(source, n) in idMarks.get(index)!.drewOn" :key="`${source.kind}:${source.label}`" class="drew-chip" :class="{ read: !source.inContext }" :title="sourceTitle(source)" :style="{ animationDelay: `${n * 70}ms` }">
+                <Icon :name="SOURCE_ICONS[source.kind]" :size="11" />{{ source.label }}
+              </span>
+            </div>
             <div
               v-if="!entry.streaming && entry.text.trim()"
               class="actions"
-              :class="{ shown: index === lastAnswer }"
+              :class="{ shown: index === lastAnswer, mid: !closingAnswers.has(index) }"
             >
               <button
                 class="act save"
@@ -691,45 +830,28 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
             </button>
           </div>
         </div>
-        <details v-for="review in reviews.get(index)" :key="review.start" class="turn-review">
-          <summary>
-            <Icon class="review-chevron" name="chevronRight" :size="12" />
-            <span>Tool receipts</span>
-            <span class="review-counts">{{ review.files.length }} files · {{ review.checks.length }} verification calls</span>
-          </summary>
-          <section class="review-section">
-            <h4>Verification calls</h4>
-            <p v-if="!review.checks.length">No explicit verification calls in this transcript.</p>
-            <button v-for="call in review.checks" :key="call.tool.key" class="check-row" title="Show recorded output" @click="evidence(call.index, call.tool.key)">
-              <span class="check-target">{{ call.tool.target || call.tool.label }}</span>
-              <span class="check-state" :class="call.tool.state">{{ call.tool.state === 'running' ? 'unknown' : call.tool.state }}</span>
-              <Icon name="chevronRight" :size="12" />
-            </button>
-          </section>
-          <section v-if="review.files.length" class="review-section"><h4>Files</h4>
-          <details v-for="file in review.files" :key="file.path">
-            <summary :title="file.path"><Icon class="review-chevron" name="chevronRight" :size="12" />{{ file.path.startsWith(snap.workspace.root + '/') ? file.path.slice(snap.workspace.root.length + 1) : file.path }}</summary>
-            <div v-for="call in file.calls" :key="call.tool.key">
-              <CodeBlock v-if="call.tool.output?.caption === 'diff' && call.tool.changedPaths.length === 1" caption="Recorded change · this turn" :text="call.tool.output.text" lang="diff" :max-height="280" />
-              <p v-else>No separate recorded patch for this file.</p>
-              <button class="btn btn-secondary" @click="evidence(call.index, call.tool.key)">Show tool receipt · {{ call.tool.state }}</button>
-            </div>
-            <button v-if="recorded" class="btn btn-secondary" @click="recorded.chooseCheckpoint(file.path)">Review retained checkpoint…</button>
-            <button class="btn btn-secondary" @click="workingTree(file.path)">Compare current working tree</button>
-          </details>
-          </section>
-        </details>
+        <TurnSummary
+          v-for="review in reviews.get(index)"
+          :key="review.start"
+          :review="review"
+          :root="snap.workspace.root"
+          :git="gitView"
+          :undoable="review.start === lastUser && undoable"
+          :checkpoints="!!recorded"
+          @evidence="evidence"
+          @checkpoint="chooseCheckpoint"
+        />
       </template>
 
       <RecordedTurns ref="recorded" v-if="snap.connection.state === 'live' && snap.sessionId && !snap.turnRunning && !snap.historyLoading" :key="JSON.stringify([snap.workspace.root, snap.sessionId])" :root="snap.workspace.root" :session="snap.sessionId" />
       <!-- While Dial waits on you, the request card under the conversation says so; no second line here. -->
       <WorkingIndicator v-if="progress && !progress.waiting && !stalled" :key="JSON.stringify([snap.workspace.root, snap.sessionId])" :label="progressLabel" :detail="progress.detail" :meta="progress.meta" :fraction="progress.fraction" :waiting="progress.waiting" :can-wrap-up="progress.thinking && snap.connection.state === 'live'" :wrapping-up="wrappingUp" :cache-state="progress.cacheState" @wrap-up="wrapUpThinking" />
-      <div v-if="!pinned && !matches.length" class="jump">
-        <button :class="{ wide: unseen }" :title="unseen ? 'Jump to the new replies' : 'Jump to the latest message'" aria-label="Jump to the latest message" @click="jumpToEnd">
-          <Icon name="arrowDown" :size="16" />
-          <span v-if="unseen">{{ unseen === 1 ? "1 new reply" : `${unseen} new replies` }}</span>
-        </button>
-      </div>
+    </div>
+    <div v-if="!pinned && !matches.length" class="jump">
+      <button :class="{ wide: unseen }" :title="unseen ? 'Jump to the new replies' : 'Jump to the latest message'" aria-label="Jump to the latest message" @click="jumpToEnd">
+        <Icon name="arrowDown" :size="16" />
+        <span v-if="unseen">{{ unseen === 1 ? "1 new reply" : `${unseen} new replies` }}</span>
+      </button>
     </div>
   </div>
   <Teleport to="body">
@@ -754,41 +876,8 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 .history-loading {
   margin: auto;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: var(--text-base);
 }
-.turn-review {
-  margin: 12px 0 4px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--glass-soft);
-  color: var(--text-muted);
-  font-size: var(--text-sm);
-}
-.review-section { padding: 8px 12px; border-top: 1px solid var(--border); min-width: 0; }
-.review-section h4 { margin: 0 0 4px; font-size: inherit; font-weight: 600; }
-.review-section p { margin: 4px 0; }
-.review-counts { margin-left: auto; color: var(--text-muted); }
-.check-row { display: flex; width: 100%; align-items: baseline; gap: 8px; text-align: left; padding: 5px 0; }
-.check-target { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); }
-.check-state.succeeded { color: var(--success); } .check-state.failed { color: var(--danger); }
-.turn-review summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  cursor: pointer;
-  list-style: none;
-  border-radius: inherit;
-  overflow-wrap: anywhere;
-}
-.turn-review summary::-webkit-details-marker { display: none; }
-.turn-review summary:hover { background: var(--hover); color: var(--text); }
-.review-chevron { flex: none; color: var(--text-faint); transition: transform 140ms var(--ease); }
-details[open] > summary > .review-chevron { transform: rotate(90deg); }
-.review-section summary { padding: 6px 0; font-family: var(--font-mono); }
-.review-section .btn { margin: 4px 0; max-width: 100%; height: auto; min-height: 28px; white-space: normal; }
-.check-row:hover { background: var(--hover); }
-.review-section details > div { padding-inline-start: 14px; }
 .search-preview {
   display: flex;
   align-items: center;
@@ -836,10 +925,26 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
 .scroller {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior-y: none;
   scrollbar-gutter: stable both-edges;
 }
 /* Focused only from code (closing find), to keep arrow-key scrolling; no ring needed. */
 .scroller:focus { outline: none; }
+/* Text scrolling under the title bar fades out instead of being cut mid-line. At the very top
+   the fade lies over the column's own padding, so nothing changes there. Not over artwork,
+   where there is no flat colour to fade to. */
+.scroller::before {
+  content: "";
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: block;
+  height: var(--space-lg);
+  margin-bottom: calc(-1 * var(--space-lg));
+  background: linear-gradient(var(--bg), transparent);
+  pointer-events: none;
+}
+.has-backdrop .scroller::before { display: none; }
 .column {
   max-width: var(--content);
   margin: 0 auto;
@@ -848,11 +953,14 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
 .row {
   margin-top: 18px;
 }
-/* Older entries render only near the view; `auto` keeps the height they had once seen, and the
-   newest ones (where streaming, scroll-to-end and editing happen) always render. */
+/* Leave the same inset that the previous/next prompt shortcuts measure. */
+.row.k-user { scroll-margin-top: 8px; }
+/* Older entries render only near the view; `auto` keeps the height they had once seen (before
+   that, a message's estimate from its text), and the newest ones (where streaming, scroll-to-end
+   and editing happen) always render. */
 .row.lazy {
   content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
+  contain-intrinsic-size: auto var(--row-height, 120px);
   /* Skipped rows clip their paint; leave room for the action buttons that hang out to the left. */
   margin-inline: -8px;
   padding-inline: 8px;
@@ -891,12 +999,26 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
   -webkit-user-select: text;
   cursor: text;
 }
+/* Dimmed, not hidden, so the actions can be found without hovering; the latest ones are full. */
 .actions {
   display: flex;
   gap: 2px;
   margin-top: 4px;
-  opacity: 0;
+  opacity: 0.45;
   transition: opacity 120ms var(--ease);
+}
+/* A note between tool calls keeps its actions out of sight until it is pointed at or tabbed
+   into; a turn's answer shows where they are. The row keeps their room (the next row closes
+   up to it), so nothing moves when they appear. */
+.actions.mid {
+  margin-top: 0;
+  opacity: 0;
+}
+.row:has(> .actions.mid) + .row {
+  margin-top: 2px;
+}
+@media (hover: none) {
+  .actions.mid { opacity: 0.45; }
 }
 .row:hover .actions,
 .row:focus-within .actions,
@@ -945,20 +1067,23 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
 .error .copy-error:hover {
   opacity: 1;
 }
-/* The round button keeps to the right edge of the column, low in the gap above the composer,
-   so it covers the ends of at most a line or two instead of the middle of what's being read.
-   The "new replies" pill stays centred: it's a notice worth seeing. */
+/* The round button stands in the empty margin beside the column when the window has one, and
+   otherwise at the column's right edge, low in the gap above the composer, so it covers the
+   ends of at most a line or two instead of the middle of what's being read. Percentages here
+   are of the scroller's width. The "new replies" pill stays centred: it's a notice worth seeing. */
 .jump {
   position: sticky;
   bottom: 8px;
   display: flex;
   justify-content: flex-end;
   height: 0;
+  padding-right: max(var(--space-xl), calc((100% - var(--content)) / 2 - 20px));
   overflow: visible;
   pointer-events: none;
 }
 .jump:has(.wide) {
   justify-content: center;
+  padding-right: 0;
 }
 .jump button {
   display: grid;
@@ -1038,17 +1163,22 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
   color: var(--text-faint);
 }
 .reasoning {
-  margin-bottom: 8px;
+  margin-bottom: 4px;
 }
 .thinking {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 13px;
+  min-height: 28px;
+  margin-left: -6px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-base);
   color: var(--text-faint);
-  transition: color 120ms var(--ease);
+  transition: color 120ms var(--ease), background 120ms var(--ease);
 }
 .thinking:hover {
+  background: var(--hover);
   color: var(--text-muted);
 }
 .thought-preview {
@@ -1073,7 +1203,7 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
   margin: 6px 0 4px;
   padding-left: 14px;
   border-left: 1px solid var(--border-strong);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   line-height: 1.6;
   color: var(--text-faint);
   white-space: pre-wrap;
@@ -1088,7 +1218,7 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--warning) 8%, transparent);
   color: var(--warning);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   user-select: text;
   -webkit-user-select: text;
 }
@@ -1113,7 +1243,7 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--danger) 9%, transparent);
   color: var(--danger);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   white-space: pre-wrap;
   user-select: text;
   -webkit-user-select: text;
@@ -1139,5 +1269,50 @@ details[open] > summary > .review-chevron { transform: rotate(90deg); }
   gap: 6px;
   user-select: none;
   -webkit-user-select: none;
+}
+/* An Identity's answer: its name above, the resources it drew on below. */
+.id-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.id-mark:hover { color: var(--text); }
+.id-mark .glyph { font-size: 13px; color: var(--id-accent); letter-spacing: 0; }
+.drew-on {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.drew-label { color: var(--text-faint); }
+.drew-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--id-accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent) 40%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: rise 300ms var(--ease) both;
+}
+.drew-chip svg { flex: none; color: var(--id-accent); }
+.drew-chip.read { box-shadow: inset 0 0 0 1.5px var(--id-accent); }
+@media (prefers-reduced-motion: reduce) {
+  .drew-chip { animation: none; }
 }
 </style>

@@ -24,18 +24,38 @@ pub(crate) fn has_compaction_truncation(messages: &[Value]) -> bool {
             || message["dial_compaction_files"] == true
             || message["dial_compaction_critical"] == true
             || !message["dial_snapcompact"].is_null()
-            || message["content"]
+            || (message["dial_structured_text"] != true && message["content"]
                 .as_str()
-                .is_some_and(|text| text.starts_with(COMPACTION_FRAME))
+                .is_some_and(|text| text.starts_with(COMPACTION_FRAME)))
     })
 }
 
-/// Replay `messages` into a scratch Conversation so harness user-role records stay aligned
-/// with the exact row indices produced by `load_snapshot` / `load_history`.
-fn replay_received_from(messages: &[Value]) -> HashMap<usize, (String, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub(crate) struct TurnFiles {
+    paths: Vec<String>,
+    incomplete: Option<String>,
+}
+
+fn record_turn_files(files: &mut HashMap<usize, TurnFiles>, conversation: &Conversation, senders: &HashMap<usize, (String, bool)>, value: &Value) {
+    if let Ok(receipt) = serde_json::from_value(value.clone())
+        && let Some(index) = conversation.entries().iter().enumerate().rposition(|(i, entry)| {
+            matches!(entry, Entry::User(_)) && !senders.contains_key(&i)
+        })
+    {
+        files.insert(index, receipt);
+    }
+}
+
+/// Project side metadata with the same row order used by load_snapshot and load_history.
+fn replay_metadata(messages: &[Value]) -> (HashMap<usize, (String, bool)>, HashMap<usize, TurnFiles>) {
     let mut replay = Conversation::default();
+    let mut files = HashMap::new();
     let mut senders = HashMap::new();
     for message in messages {
+        if message["role"] == "dial_turn_files" {
+            record_turn_files(&mut files, &replay, &senders, &message["file_changes"]);
+            continue;
+        }
         let index = replay.entries().len();
         let sender = journal_sender(message).map(str::to_owned);
         replay.apply(&Message::Event(dial_client::Event {
@@ -46,7 +66,7 @@ fn replay_received_from(messages: &[Value]) -> HashMap<usize, (String, bool)> {
             senders.insert(index, (from, true));
         }
     }
-    senders
+    (senders, files)
 }
 
 /// Mail is display data, not a prompt. Never classify a person's text by a bracketed prefix.
@@ -95,8 +115,7 @@ pub struct SessionSummary {
     pub messages: u64,
     pub pinned: bool,
     pub current: bool,
-    /// Another Dial process (a terminal, another window) holds the session; resuming it here
-    /// would make the engine open a copy instead.
+    /// Another Dial process holds the journal. Attach there rather than opening a writer.
     pub open_elsewhere: bool,
 }
 
@@ -114,7 +133,7 @@ impl SessionSummary {
         let title = text("title")
             .or_else(|| text("first_message"))
             .unwrap_or_else(|| "Untitled session".to_owned());
-        let updated = match &entry["updated"] {
+        let updated = match entry.get("last_conversation_activity").unwrap_or(&entry["updated"]) {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
             _ => String::new(),
@@ -247,6 +266,9 @@ pub struct ModelOption {
     pub context_window: Option<u64>,
     pub reasoning: bool,
     pub vision: Option<bool>,
+    /// Native audio and video input, as the catalog or provider declares it.
+    pub audio: Option<bool>,
+    pub video: Option<bool>,
     /// Configured by the user: the main model, a favorite, a profile or a role.
     pub configured: bool,
     /// Discovered in a downloaded local model store.
@@ -257,6 +279,27 @@ pub struct ModelOption {
     pub catalog_only: bool,
     pub local_engine: Option<EngineChoice>,
     pub memory_fit: Option<MemoryFit>,
+}
+
+/// Native audio and video input a route accepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaInput {
+    pub audio: bool,
+    pub video: bool,
+}
+
+impl MediaInput {
+    /// `media_input` of a `ready` frame or switch result, tagged with the model it describes.
+    pub fn reported(value: &Value, model: &str) -> Option<(String, Self)> {
+        let input = value.get("media_input").filter(|v| v.is_object())?;
+        Some((
+            model.to_owned(),
+            Self {
+                audio: input["audio"].as_bool() == Some(true),
+                video: input["video"].as_bool() == Some(true),
+            },
+        ))
+    }
 }
 
 /// Memory-fit estimate reported by the engine for a downloaded local model.
@@ -307,6 +350,8 @@ impl ModelOption {
             context_window: value["context_window"].as_u64(),
             reasoning: value["reasoning"].as_bool().unwrap_or_default(),
             vision: value["vision"].as_bool(),
+            audio: value["audio"].as_bool(),
+            video: value["video"].as_bool(),
             configured,
             local: sources.iter().any(|source| source == "local"),
             listed,
@@ -366,6 +411,7 @@ pub struct Model {
     /// record came from the session journal (`true`) or a live arrival notice (`false`).
     /// The wire client retains the text but not its provenance. Index only rows it actually appended.
     pub(crate) received_from: HashMap<usize, (String, bool)>,
+    pub(crate) turn_files: HashMap<usize, TurnFiles>,
     pub sessions: Vec<SessionSummary>,
     /// Ignore late pages from a history refresh superseded by a new one.
     session_page: Option<(RequestId, u64)>,
@@ -386,8 +432,15 @@ pub struct Model {
     pub toast: Option<String>,
     /// Whether the model the engine started with takes images (`ready.image_input`).
     pub ready_image_input: Option<bool>,
+    /// Native media the engine's active route accepts, and the model id it was reported for
+    /// (`ready.media_input` or a model switch result); `None` from an engine without native media.
+    pub media_input: Option<(String, MediaInput)>,
     /// Whether the engine takes the structured `type_context` on `send` (`ready.features`).
     pub type_context_supported: bool,
+    /// Whether the engine accepts transient `client_context` on `send` (`ready.features`).
+    pub client_context_supported: bool,
+    /// Whether the engine accepts `identity_context` on `send`/`retry`/`live_listen` (`ready.features`).
+    pub identity_context_supported: bool,
     /// Whether a model switch can ask the engine to start its own local inference server.
     pub prepare_local_model_supported: bool,
     /// The settings reference (`settings_schema`'s `settings`), once loaded.
@@ -659,7 +712,7 @@ impl Model {
         {
             return Err("There is no prompt to retry".into());
         }
-        Ok(Command::Retry)
+        Ok(Command::Retry { client_context: None, identity_context: None })
     }
 
     /// The request that summarizes the conversation to free context; not while a turn runs.
@@ -868,7 +921,7 @@ impl Model {
                     self.conversation
                         .push_turn(text, images.len() + inline_images.len(), id);
                 }
-                if command == Command::Retry {
+                if matches!(command, Command::Retry { .. }) {
                     self.conversation.expect_turn(id);
                 }
                 if purpose == Purpose::Recover {
@@ -904,7 +957,7 @@ impl Model {
                         .values()
                         .any(|purpose| *purpose == Purpose::ApplySettings);
                 }
-                if matches!(command, Command::Send { .. } | Command::Retry) && !self.conversation.turn_running() {
+                if matches!(command, Command::Send { .. } | Command::Retry { .. }) && !self.conversation.turn_running() {
                     self.apply_after_turn(&mut follow);
                 }
                 self.toast = Some(format!("Could not {}: {error}", describe(&command)));
@@ -964,14 +1017,20 @@ impl Model {
     fn connect(&mut self, ready: &Ready) {
         self.voice.reset();
         self.conversation.new_connection(ready);
-        if self.conversation.entries().is_empty() { self.received_from.clear(); }
+        if self.conversation.entries().is_empty() {
+            self.received_from.clear();
+            self.turn_files.clear();
+        }
         self.pending.clear();
         self.pending_notes.clear();
         self.recovering = false;
         self.reset_history_pages();
         self.applying_settings = false;
         self.ready_image_input = ready.raw["image_input"].as_bool();
+        self.media_input = MediaInput::reported(&ready.raw, &ready.model);
         self.type_context_supported = ready.raw["features"]["type_context"].as_bool() == Some(true);
+        self.client_context_supported = ready.raw["features"]["client_context"].as_bool() == Some(true);
+        self.identity_context_supported = ready.raw["features"]["identity_context"].as_bool() == Some(true);
         self.prepare_local_model_supported = crate::engine::supports_local_preparation(ready);
         self.session_messages_supported = ready.raw["methods"]
             .as_array()
@@ -991,6 +1050,7 @@ impl Model {
             && matches!(message, Message::Event(e) if e.kind == "active_session")
         {
             self.received_from.clear();
+            self.turn_files.clear();
             self.pending_notes.clear();
         }
         match message {
@@ -1029,7 +1089,12 @@ impl Model {
                                         .into_iter()
                                         .filter(|s| !self.deleted.contains(&s.id) && seen.insert(s.id.clone()))
                                         .collect();
-                                    self.sessions = keep_session_order(&self.sessions, fresh);
+                                    // Older engines only report journal writes; preserve their legacy ordering workaround.
+                                    self.sessions = if page["sessions"].as_array().is_some_and(|rows| rows.iter().any(|r| r["last_conversation_activity"].is_string())) {
+                                        fresh
+                                    } else {
+                                        keep_session_order(&self.sessions, fresh)
+                                    };
                                 }
                             }
                             Err(error) => {
@@ -1045,8 +1110,8 @@ impl Model {
                             self.toast = Some("The engine's recovery snapshot was incomplete; the view may be out of date".into());
                         } else {
                             let messages = snapshot["messages"].as_array();
-                            self.received_from = messages
-                                .map(|rows| replay_received_from(rows))
+                            (self.received_from, self.turn_files) = messages
+                                .map(|rows| replay_metadata(rows))
                                 .unwrap_or_default();
                             if let Some(messages) = messages {
                                 if has_compaction_truncation(messages) {
@@ -1138,7 +1203,7 @@ impl Model {
                                                 .or_else(|| self.conversation.session_id().map(str::to_owned));
                                             self.conversation.load_history(sid.as_deref(), &messages);
                                         }
-                                        self.received_from = replay_received_from(&messages);
+                                        (self.received_from, self.turn_files) = replay_metadata(&messages);
                                         if !has_compaction_truncation(&messages)
                                             && let Some(id) = self.conversation.session_id()
                                         {
@@ -1148,13 +1213,12 @@ impl Model {
                                 }
                             }
                             Err(error) => {
-                                let from_truncation = self.history_page_from_truncation;
+                                // A refused or failed page never reaches the view or the read cache:
+                                // say so, including on the older-engine fallback path.
                                 self.reset_history_pages();
                                 self.recovering = false;
-                                if !from_truncation {
-                                    self.toast =
-                                        Some(format!("Could not reload the session: {error}"));
-                                }
+                                self.toast =
+                                    Some(format!("Could not reload the session: {error}"));
                             }
                         }
                     }
@@ -1229,7 +1293,10 @@ impl Model {
                         self.settings_changed = true;
                     }
                     // A switch can change the model, its reasoning levels and the approval mode.
-                    (Purpose::SetModel | Purpose::SetThinking | Purpose::SetApproval, Ok(_)) => {
+                    (Purpose::SetModel | Purpose::SetThinking | Purpose::SetApproval, Ok(result)) => {
+                        if let Some(model) = result["model"].as_str() {
+                            self.media_input = MediaInput::reported(&result, model);
+                        }
                         follow.push(Command::State);
                     }
                     // Titles and activity change when a turn settles; a session switch can also
@@ -1395,7 +1462,11 @@ impl Model {
                             self.rename_after_switch = None;
                         }
                         let reason = if error.code.as_deref() == Some("busy") {
-                            "Dial is still working; stop the turn first".to_owned()
+                            if error.message.starts_with("agent busy;") {
+                                "Dial is still working; stop the turn first".to_owned()
+                            } else {
+                                error.message.clone() // Another writer may own the journal, not this turn.
+                            }
                         } else {
                             error.to_string()
                         };
@@ -1413,6 +1484,12 @@ impl Model {
                 self.connection = Some(Connection::Ended);
             }
             Message::Event(event) => match event.kind.as_str() {
+                "turn_files" if event.body["session_id"].as_str().is_none_or(|s| Some(s) == self.conversation.session_id()) => {
+                    record_turn_files(&mut self.turn_files, &self.conversation, &self.received_from, &event.body["file_changes"]);
+                }
+                "replay_message" if event.body["message"]["role"] == "dial_turn_files" => {
+                    record_turn_files(&mut self.turn_files, &self.conversation, &self.received_from, &event.body["message"]["file_changes"]);
+                }
                 "model_progress" if self.conversation.turn_running()
                     && event.body["session_id"].as_str().is_none_or(|s| Some(s) == self.conversation.session_id())
                     && event.request_id().is_some_and(|id| matches!(self.pending.get(&id), Some(Purpose::Turn | Purpose::Listen))) => {
@@ -1572,29 +1649,74 @@ fn replay_images(message: &mut Value) {
     }
 }
 
-/// What `undo` did, in a sentence: how many files it put back, and any trouble.
-fn undo_summary(result: &Value) -> String {
-    let count = |key: &str| match &result["files"][key] {
+/// A count from a reply field: a list's length, or the number an older engine sent instead.
+fn count(value: &Value) -> u64 {
+    match value {
         Value::Array(items) => items.len() as u64,
         Value::Number(n) => n.as_u64().unwrap_or_default(),
         _ => 0,
-    };
-    let files = count("restored") + count("removed");
-    let mut summary = match files {
-        0 => "Undid the last turn".to_owned(),
-        1 => "Undid the last turn and restored 1 file".to_owned(),
-        n => format!("Undid the last turn and restored {n} files"),
-    };
-    let trouble = ["rollback_error", "rewind_error"]
+    }
+}
+
+/// Whether the undo rewound the conversation (`dropped` counts messages, not turns).
+fn undo_rewound(result: &Value) -> bool {
+    count(&result["dropped"]) > 0
+}
+
+/// How far an undo got: the engine's `outcome`, or, from an engine that predates it, the same
+/// reading of the reply's fields.
+fn undo_outcome(result: &Value) -> &str {
+    if let Some(outcome) = result["outcome"].as_str() {
+        return outcome;
+    }
+    let files = &result["files"];
+    let changed = count(&files["restored"]) + count(&files["removed"]) > 0;
+    if !changed && !undo_rewound(result) {
+        return "no_change";
+    }
+    let failed = ["rollback_error", "rewind_error", "cleanup_error"]
+        .iter()
+        .any(|key| result[*key].as_str().is_some_and(|s| !s.is_empty()));
+    let incomplete = count(&files["warnings"]) + count(&files["unrestorable"]) > 0;
+    if failed || incomplete { "partial" } else { "complete" }
+}
+
+/// What `undo` did, in a sentence: whether it finished, whether the conversation was rewound or
+/// kept, how many files it put back, and any trouble. The model owns this notice.
+fn undo_summary(result: &Value) -> String {
+    let files = count(&result["files"]["restored"]) + count(&result["files"]["removed"]);
+    let error = ["rollback_error", "rewind_error", "cleanup_error"]
         .iter()
         .find_map(|key| result[*key].as_str().filter(|s| !s.is_empty()));
-    if let Some(error) = trouble {
-        summary.push_str(&format!(" ({error})"));
-    } else if count("unrestorable") > 0 {
-        summary.push_str(&format!(
-            "; {} could not be restored",
-            count("unrestorable")
-        ));
+    let warning = result["files"]["warnings"].as_array().and_then(|items| items.first()).and_then(Value::as_str);
+    let rewound = undo_rewound(result);
+    let restored = match files {
+        0 => String::new(),
+        1 => "; restored 1 file".to_owned(),
+        n => format!("; restored {n} files"),
+    };
+    let mut summary = match undo_outcome(result) {
+        // Nothing changed: a warning or error must not read as a clean "Nothing to undo".
+        "no_change" if error.is_some() || warning.is_some() => {
+            "Undo changed nothing; the conversation was kept".to_owned()
+        }
+        "no_change" => "Nothing to undo".to_owned(),
+        "partial" => format!(
+            "Undo did not finish; the conversation was {}{restored}",
+            if rewound { "rewound" } else { "kept" }
+        ),
+        _ => match files {
+            0 => "Undid the last turn".to_owned(),
+            1 => "Undid the last turn and restored 1 file".to_owned(),
+            n => format!("Undid the last turn and restored {n} files"),
+        },
+    };
+    if let Some(detail) = error.or(warning) {
+        summary.push_str(&format!(" ({detail})"));
+    }
+    let unrestorable = count(&result["files"]["unrestorable"]);
+    if unrestorable > 0 {
+        summary.push_str(&format!("; {unrestorable} could not be restored"));
     }
     summary
 }
@@ -1637,10 +1759,10 @@ fn describe(command: &Command) -> &'static str {
         Command::Export(_) => "export the session",
         Command::Undo => "undo the last turn",
         Command::Steer { .. } => "add to the running turn",
-        Command::Retry => "retry the prompt",
+        Command::Retry { .. } => "retry the prompt",
         Command::Compact => "compact the conversation",
         Command::LiveStart { .. } => "start voice mode",
-        Command::LiveListen => "listen",
+        Command::LiveListen { .. } => "listen",
         Command::LiveMute(_) => "mute voice replies",
         Command::LiveStop => "end voice mode",
         Command::LiveSpeak(_) => "read aloud",

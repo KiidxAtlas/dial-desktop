@@ -8,12 +8,12 @@ fn messages(text: &str) -> Vec<Value> {
 fn a_kept_copy_shows_at_once_and_the_engine_copy_replaces_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut previews = Previews::new(Some(dir.path().to_owned()));
-    previews.begin("/p", "s1");
+    assert!(!previews.begin("/p", "s1"));
     assert!(previews.shown("/p", Some("s1")).is_none(), "nothing kept yet");
 
     previews.update("/p", "s1", &messages("old"));
     let mut later = Previews::new(Some(dir.path().to_owned()));
-    later.begin("/p", "s1");
+    assert!(later.begin("/p", "s1"));
     assert_eq!(later.shown("/p", Some("s1")).unwrap().model.conversation.entries().len(), 2);
 
     later.update("/p", "s1", &[messages("new"), messages("more")].concat());

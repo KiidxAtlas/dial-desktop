@@ -58,9 +58,12 @@ watchEffect(() => emit('meta', `step ${index.value + 1} of ${total.value}${items
         </ul>
       </div>
     </Transition>
-    <nav class="nav">
-      <button type="button" :disabled="index === 0" @click="index--">← prev</button>
-      <button type="button" class="next" :disabled="index === total - 1" @click="index++">next →</button>
+    <!-- The way through the guide is its main control: real buttons, and Next says where it goes. -->
+    <nav v-if="total > 1" class="nav" aria-label="Guide steps">
+      <button v-if="index > 0" type="button" class="btn btn-secondary" @click="index--"><span aria-hidden="true">←</span> Back</button>
+      <button v-if="index < total - 1" type="button" class="btn btn-secondary next" :title="app.steps[index + 1].title" @click="index++">
+        <span class="truncate">Next: {{ app.steps[index + 1].title }}</span> <span aria-hidden="true">→</span>
+      </button>
     </nav>
   </div>
 </template>
@@ -74,27 +77,27 @@ watchEffect(() => emit('meta', `step ${index.value + 1} of ${total.value}${items
 .progress button.on::before { background: var(--accent); }
 .progress button:hover::before { background: color-mix(in srgb, var(--accent) 75%, transparent); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.step { padding: 10px 16px 14px; }
+.step { padding: 4px 16px 14px; }
 h4 { display: flex; align-items: baseline; gap: 10px; margin: 0 0 6px; font-size: 1em; font-weight: 600; }
 .num { font: 500 var(--text-xs) / 1 var(--font-mono); color: var(--accent); }
 .text { color: var(--text-muted); }
-.checklist { display: grid; gap: 4px; margin: 10px 0 0; padding: 0; list-style: none; }
-.checklist label { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; }
+/* Rows hang into the margin by their padding, so the boxes line up with the text above. */
+.checklist { display: grid; gap: 2px; margin: 10px -8px 0; padding: 0; list-style: none; }
+.checklist label { display: flex; align-items: center; gap: 10px; padding: 4px 8px; border-radius: var(--radius-sm); line-height: 1.45; cursor: pointer; }
 .checklist label:hover { background: var(--hover); }
 .checklist input { position: absolute; opacity: 0; pointer-events: none; }
 .box {
   flex: none; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 5px;
-  font-size: 11px; color: transparent; box-shadow: inset 0 0 0 1.5px var(--border-strong);
+  font-size: var(--text-xs); color: transparent; box-shadow: inset 0 0 0 1.5px var(--border-strong);
   transition: background 0.15s var(--ease), color 0.15s var(--ease), box-shadow 0.15s var(--ease);
 }
 .checklist input:focus-visible + .box { outline: 2px solid var(--focus-border); outline-offset: 2px; }
 .ticked .box { color: var(--on-accent); background: var(--accent); box-shadow: none; }
 .ticked span:last-child { color: var(--text-faint); text-decoration: line-through; text-decoration-color: var(--border-strong); }
-.nav { display: flex; justify-content: space-between; padding: 4px 8px; border-top: 1px solid var(--border); font: var(--text-xs) / 1.4 var(--font-mono); }
-.nav button { padding: 5px 8px; border-radius: var(--radius-sm); color: var(--text-muted); }
-.nav button.next { color: var(--accent); }
-.nav button:hover:not(:disabled) { background: var(--hover); }
-.nav button:disabled { color: var(--text-faint); opacity: 0.5; cursor: default; }
+.nav { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.nav .btn { flex: none; min-width: 0; height: 28px; }
+.nav .btn.next { flex: 0 1 auto; margin-left: auto; }
+.nav .btn.next > :last-child { color: var(--accent); }
 .swap-enter-active, .swap-leave-active { transition: opacity 0.16s var(--ease), transform 0.16s var(--ease); }
 .swap-enter-from { opacity: 0; transform: translateX(6px); }
 .swap-leave-to { opacity: 0; }

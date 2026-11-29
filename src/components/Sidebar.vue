@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import type { OpenSnapshot, Session, TranscriptHit, Workspace } from "../types";
-import { engine, folders, hiddenSessions } from "../bridge";
+import { engine, folders, hiddenSessions, snapshot } from "../bridge";
 import { commandKey, shortcutLabel } from "../keysGuard";
 import { useTranscriptSearch } from "../transcriptSearch";
 import { hasQueuedFollowUp } from "../queue";
@@ -9,16 +9,19 @@ import RecentlyDeleted from "./RecentlyDeleted.vue";
 import { engineUpdateAvailable, installEngine, needsEngineInstall, updateEngine, updates } from "../updates";
 import { focusComposer, openMenu, ui } from "../ui";
 import { clickKind, pickAfter } from "../picking";
-import { copyText, finishRename, goToSession, sessionGroups, sessionItems, startRename } from "../sessionActions";
+import { copyText, finishRename, goToSession, sessionGroups, sessionItems, sessionStatus, startRename } from "../sessionActions";
 import { isTypeSession } from "../savedTypes";
 import { clearRecentProjects, forgetProject, loadRecentProjects, projectItems, recentProjects as recent } from "../projects";
 import Icon from "./Icon.vue";
 import Logo from "./Logo.vue";
 import SidebarTypes from "./types/SidebarTypes.vue";
+import SidebarIdentities from "./identities/SidebarIdentities.vue";
+import type { SidebarView } from "../sidebarView";
 
-const props = defineProps<{ snap: OpenSnapshot }>();
+const props = defineProps<{ snap: SidebarView }>();
 
 const live = computed(() => props.snap.connection.state === "live");
+const openingId = computed(() => ui.opening?.root === props.snap.workspace.root ? ui.opening.id : null);
 const searchMessages = ref(false);
 const { results, searching, searchError, canExpand, loadMore, searchTranscripts } = useTranscriptSearch(
   () => props.snap.workspace.root, () => ui.sessionFilter, computed(() => searchMessages.value && live.value), engine.searchTranscripts,
@@ -26,6 +29,7 @@ const { results, searching, searchError, canExpand, loadMore, searchTranscripts 
 const visibleHits = computed(() => results.value?.hits.filter(hit => !isTypeSession(hit.session_id) && !hiddenSessions.has(hit.session_id)) ?? []);
 /** The title filter's last row: search every message for the same words. */
 async function searchAllMessages() {
+  if (!live.value || !ui.sessionFilter.trim()) return;
   searchMessages.value = true;
   await nextTick();
   searchTranscripts();
@@ -57,7 +61,7 @@ const jumpNumber = computed(() => new Map(sessions.value.slice(0, 9).map((s, i) 
 const mac = navigator.platform.toLowerCase().includes("mac");
 const mod = mac ? "⌘" : "Ctrl+";
 
-// ⇧⌘F: focus the session search; Esc in it clears the search, then leaves it.
+// ⇧⌘F focuses search. Esc clears the query, returns from messages to sessions, then leaves.
 const searchInput = ref<HTMLInputElement | null>(null);
 watch(
   () => ui.focusSearch,
@@ -76,6 +80,7 @@ function onSearchKey(event: KeyboardEvent) {
   event.preventDefault();
   event.stopPropagation();
   if (ui.sessionFilter) ui.sessionFilter = "";
+  else if (searchMessages.value) searchMessages.value = false;
   else (event.target as HTMLInputElement).blur();
 }
 
@@ -152,8 +157,7 @@ function newSession() {
 // Picking several sessions (see `picking.ts`); a plain click opens the session.
 const anchor = ref<string | null>(null);
 
-function click(event: MouseEvent, session: Session) {
-  const kind = clickKind(event);
+function pick(session: Session, kind: ReturnType<typeof clickKind>) {
   const ids = sessions.value.map((s) => s.id);
   const current = props.snap.sessions.find((s) => s.selected)?.id ?? null;
   const next = pickAfter({ picked: ui.picked, anchor: anchor.value }, ids, session.id, kind, current);
@@ -163,7 +167,7 @@ function click(event: MouseEvent, session: Session) {
   if (kind === "open") goToSession(session);
 }
 
-const pickedSessions = computed(() => props.snap.sessions.filter((s) => ui.picked.has(s.id)));
+const pickedSessions = computed(() => sessions.value.filter((s) => ui.picked.has(s.id)));
 
 async function remove(list: { id: string; title: string }[]) {
   // Moving rows to Recently Deleted also removes them from the selection.
@@ -188,7 +192,8 @@ function menuFor(event: MouseEvent, s: Session, anchor?: HTMLElement | null) {
     ]);
     return;
   }
-  openMenu(event, sessionItems(props.snap, s, "sidebar"), anchor);
+  // The session menu reads the whole conversation (export, compact…), which the sidebar is not handed.
+  openMenu(event, sessionItems(snapshot.value as OpenSnapshot, s, "sidebar"), anchor);
 }
 
 // Editing a session's name in its row.
@@ -215,19 +220,19 @@ function onRenameKey(event: KeyboardEvent, s: Session) {
 }
 const renamingHere = (id: string) => ui.renaming?.id === id && ui.renaming.place === "sidebar";
 
-// Sessions that left the list (deleted, or from another folder) cannot stay picked.
-watch(
-  () => props.snap.sessions,
-  (list) => {
-    for (const id of [...ui.picked]) if (!list.some((s) => s.id === id)) ui.picked.delete(id);
-  },
-);
+// Bulk actions apply only to rows still visible in the current list, never hidden matches.
+watch([sessions, searchMessages], ([list, messages]) => {
+  if (!ui.picked.size && !anchor.value) return;
+  const visible = new Set(messages ? [] : list.map(s => s.id));
+  for (const id of ui.picked) if (!visible.has(id)) ui.picked.delete(id);
+  if (anchor.value && !visible.has(anchor.value)) anchor.value = null;
+}, { immediate: true });
 
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement | null;
   const typing = target?.closest("input, textarea, select, [contenteditable]");
-  if (typing || !ui.picked.size || event.defaultPrevented) return;
-  if ((event.key === "Delete" || event.key === "Backspace") && !event.metaKey && !event.ctrlKey && !event.altKey) {
+  if (typing || event.defaultPrevented || event.isComposing) return;
+  if (ui.picked.size && (event.key === "Delete" || event.key === "Backspace") && !event.metaKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault();
     remove(pickedSessions.value);
   } else if (commandKey(event, mac) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "a") {
@@ -252,7 +257,7 @@ function onKey(event: KeyboardEvent) {
         <span class="plus"><Icon name="plus" :size="13" /></span>
         New session
       </button>
-      <form class="item search" @submit.prevent="searchTranscripts">
+      <form class="item search" @submit.prevent="searchAllMessages">
         <Icon name="search" :size="16" />
         <input ref="searchInput" v-model="ui.sessionFilter" :placeholder="searchMessages ? 'Search messages' : 'Search'" :aria-label="searchMessages ? 'Search messages' : 'Search sessions'" spellcheck="false" @keydown="onSearchKey" />
         <!-- Typing filters titles; the list's last row offers every message. In message mode this
@@ -266,6 +271,7 @@ function onKey(event: KeyboardEvent) {
       </form>
     </nav>
 
+    <div class="sidebar-content">
     <nav v-if="searchMessages" class="list" aria-label="Transcript search results">
       <p v-if="!live" class="empty">Message search needs the Dial engine running.</p>
       <p v-else-if="!ui.sessionFilter.trim()" class="empty">Type to search every message in this project.</p>
@@ -293,19 +299,23 @@ function onKey(event: KeyboardEvent) {
           class="session"
           :class="{
             selected: s.selected && !ui.settingsOpen && !ui.typeOpen,
+            opening: openingId === s.id,
             picked: ui.picked.has(s.id),
             editing: renamingHere(s.id),
+            busy: s.running || s.waiting,
+            waiting: s.waiting,
           }"
           role="button"
           tabindex="0"
           :aria-pressed="ui.picked.has(s.id)"
-          :title="`${s.title}\n${s.waiting ? 'Waiting for you' : s.running ? 'Working' : s.meta}`"
-          @click="renamingHere(s.id) || click($event, s)"
+          :aria-busy="openingId === s.id || undefined"
+          :title="`${s.title}\n${sessionStatus(s, snap) || s.meta}`"
+          @click="renamingHere(s.id) || pick(s, clickKind($event))"
           @dblclick="startRename(s.id, 'sidebar')"
           @contextmenu="menuFor($event, s)"
-          @keydown.self.enter="goToSession(s)"
+          @keydown.self.enter.prevent="pick(s, 'open')"
           @keydown.self.f2.prevent="startRename(s.id, 'sidebar')"
-          @keydown.self.space.prevent="ui.picked.has(s.id) ? ui.picked.delete(s.id) : ui.picked.add(s.id)"
+          @keydown.self.space.prevent="pick(s, 'toggle')"
         >
           <input
             v-if="renamingHere(s.id)"
@@ -318,7 +328,10 @@ function onKey(event: KeyboardEvent) {
             @blur="finishRename(s.id, s.title, ($event.target as HTMLInputElement).value)"
           />
           <template v-else>
-            <span class="truncate">{{ s.title }}</span>
+            <span class="name">
+              <span class="truncate">{{ s.title }}</span>
+              <span v-if="s.running || s.waiting" class="doing truncate">{{ sessionStatus(s, snap) }}</span>
+            </span>
             <small v-if="hasQueuedFollowUp(snap.workspace.root, s.id)" title="Follow-up queued for this session">Queued</small>
             <kbd v-if="ui.jumpHints && jumpNumber.has(s.id)" class="jump-hint">{{ mod }}{{ jumpNumber.get(s.id) }}</kbd>
             <i v-if="s.waiting" class="activity waiting" />
@@ -340,7 +353,10 @@ function onKey(event: KeyboardEvent) {
       </button>
     </nav>
 
+    <SidebarIdentities />
+
     <SidebarTypes />
+    </div>
 
     <Transition name="pop">
       <div v-if="ui.picked.size" class="picking">
@@ -510,7 +526,7 @@ function onKey(event: KeyboardEvent) {
   height: 34px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   color: var(--text-muted);
   text-align: left;
   transition:
@@ -616,12 +632,36 @@ function onKey(event: KeyboardEvent) {
   color: var(--text);
   font: inherit;
 }
+.sidebar-content { display: contents; }
+/* In a short window the optional sections scroll with the sessions instead of squeezing them. */
+@media (max-height: 520px) {
+  .sidebar-content {
+    display: block;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .sidebar-content .list { overflow: visible; }
+  .sidebar-content > :deep(section > .rows) { max-height: none; overflow: visible; }
+  .sidebar .actions { margin-bottom: 6px; }
+}
 .list {
   flex: 1;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 1px;
+}
+/* More sessions below fade out instead of being cut mid-row. The strip is also the list's end
+   space, so at the end of the list it covers nothing. */
+.list::after {
+  content: "";
+  position: sticky;
+  bottom: 0;
+  flex: none;
+  height: 14px;
+  background: linear-gradient(transparent, var(--sidebar));
+  pointer-events: none;
 }
 .empty {
   margin: 4px 10px;
@@ -637,15 +677,29 @@ function onKey(event: KeyboardEvent) {
   height: 32px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   color: var(--text-muted);
   cursor: default;
   transition:
     background 120ms var(--ease),
     color 120ms var(--ease);
 }
-.session span {
+/* A session at work or waiting gets a second line saying which, so the list reads as a board. */
+.session.busy {
+  height: 46px;
+}
+.session .name {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.session .doing {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+.session.waiting .doing {
+  color: var(--warning);
 }
 .session:hover,
 .session:focus-visible {
@@ -658,6 +712,14 @@ function onKey(event: KeyboardEvent) {
 .session.selected {
   background: var(--active);
   color: var(--text);
+}
+/* Keep the visible session selected while showing which one is still opening. */
+.session.opening {
+  box-shadow: inset 2px 0 0 var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .session.opening { animation: none; }
 }
 .session.picked {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
@@ -742,8 +804,8 @@ function onKey(event: KeyboardEvent) {
   right: 5px;
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--radius-sm);
   color: var(--text-faint);
   opacity: 0;
@@ -809,7 +871,7 @@ function onKey(event: KeyboardEvent) {
   border-radius: 50%;
   background: var(--raised);
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
 }
 .project-text {
@@ -820,7 +882,7 @@ function onKey(event: KeyboardEvent) {
   line-height: 1.3;
 }
 .name {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   color: var(--text);
 }
@@ -935,7 +997,7 @@ function onKey(event: KeyboardEvent) {
   padding: 0 8px;
   border-radius: var(--radius-sm);
   text-align: left;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-muted);
 }
 .menu-row:hover {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // The model switcher in the composer, like `/model` in a terminal agent: search, pick, and set
 // how hard the model thinks. The choice applies to this session.
-import { computed, nextTick, onBeforeUnmount, ref, toRef, watch } from "vue";
+import { computed, nextTick, ref, toRef, watch } from "vue";
 import type { LocalModelRemoval, ModelOption, OpenSnapshot } from "../types";
 import { engine, models, settings, settingsPage, showToast } from "../bridge";
 import { engineCall, loadModes, modes } from "../engineTools";
@@ -13,7 +13,7 @@ import Icon from "./Icon.vue";
 import ModesMenu from "./ModesMenu.vue";
 const props = defineProps<{ snap: OpenSnapshot }>();
 
-const root = ref<HTMLElement | null>(null);
+const dialog = ref<HTMLDialogElement | null>(null);
 const search = ref<HTMLInputElement | null>(null);
 const query = ref("");
 const active = ref(0);
@@ -189,6 +189,7 @@ function open() {
 }
 
 function close(refocus = true) {
+  dialog.value?.close();
   ui.modelPickerOpen = false;
   query.value = "";
   expandedProviders.value = new Set();
@@ -330,39 +331,36 @@ function onKey(event: KeyboardEvent) {
 }
 
 function scrollActive() {
-  nextTick(() => root.value?.querySelector(".row.active")?.scrollIntoView({ block: "nearest" }));
+  nextTick(() => dialog.value?.querySelector(".row.active")?.scrollIntoView({ block: "nearest" }));
 }
 
-function onOutside(event: MouseEvent) {
-  if (root.value && !root.value.contains(event.target as Node)) close(false);
+function backdropClick(event: MouseEvent) {
+  const panel = dialog.value;
+  if (!panel || event.target !== panel) return;
+  const { top, bottom, left, right } = panel.getBoundingClientRect();
+  if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) close();
 }
 
-watch(
-  () => ui.modelPickerOpen,
-  (isOpen) => {
-    if (isOpen) {
-      void engine.discoverModels();
-      const index = flat.value.findIndex(isCurrent);
-      active.value = index < 0 ? 0 : index;
-      nextTick(() => {
-        search.value?.focus();
-        scrollActive();
-      });
-      document.addEventListener("mousedown", onOutside);
-    } else {
-      modesPage.value = false;
-      document.removeEventListener("mousedown", onOutside);
-    }
-  },
-);
+// A native dialog stays above the conversation as the composer moves at turn start.
+watch(dialog, (panel) => {
+  if (!panel) {
+    modesPage.value = false;
+    return;
+  }
+  panel.showModal();
+  void engine.discoverModels();
+  active.value = Math.max(0, flat.value.findIndex(isCurrent));
+  search.value?.focus({ preventScroll: true });
+  scrollActive();
+}, { flush: 'post' });
 watch([query, filter], () => (active.value = 0));
-onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
 </script>
 
 <template>
-  <div ref="root" class="picker">
+  <div class="picker">
     <button
       class="trigger"
+      aria-haspopup="dialog"
       :disabled="!usable"
       :title="snap.loadingLocalModel ? `Loading ${snap.loadingLocalModel}` : current && snap.connection.state === 'live' ? `${current.label} · ${current.provider || 'unknown provider'}/${current.modelId}\n${selectedRoute(current, models)}. ${lastRequestLabel(current, lastRequest)}.` : `Model and session modes · ${current?.label ?? 'Choose model'}`" :aria-expanded="ui.modelPickerOpen"
       @click.stop="ui.modelPickerOpen ? close() : open()"
@@ -382,8 +380,15 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
       {{ name }}
     </button>
 
-    <Transition name="pop">
-      <div v-if="ui.modelPickerOpen" class="menu" @click.stop @keydown.esc.stop="close()">
+      <dialog v-if="ui.modelPickerOpen" ref="dialog" class="menu" aria-labelledby="model-picker-title" @click.stop="backdropClick" @cancel.prevent="close()" @keydown.esc.stop.prevent="close()">
+        <header class="picker-head">
+          <span class="picker-glyph"><Icon name="chip" :size="20" /></span>
+          <div>
+            <h2 id="model-picker-title">{{ modesPage ? 'Session modes' : 'Choose a model' }}</h2>
+            <p>{{ modesPage ? 'How Dial works in this conversation.' : snap.turnRunning ? 'Your choice applies to the next turn.' : 'For this conversation only.' }}</p>
+          </div>
+          <button class="refresh dismiss" aria-label="Close picker" @click="close()"><Icon name="cross" :size="16" /></button>
+        </header>
         <div v-if="snap.connection.state === 'live'" class="filters tabs" role="group" aria-label="Session settings">
           <button :aria-pressed="!modesPage" @click="modesPage = false; nextTick(() => search?.focus())">Model</button>
           <button :aria-pressed="modesPage" @click="showModes">Session modes</button>
@@ -403,14 +408,13 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
             {{ warming ? 'Loading…' : 'Pre-warm' }}
           </button>
         </div>
-        <p v-if="snap.turnRunning" class="empty">Changes apply to this session after the running turn.</p>
-        <label class="search">
-          <Icon name="search" :size="14" />
-          <input ref="search" v-model="query" placeholder="Search models" spellcheck="false" @keydown="onKey" />
+        <div class="search">
+          <Icon name="search" :size="15" />
+          <input ref="search" v-model="query" aria-label="Search models" placeholder="Search models" spellcheck="false" @keydown="onKey" />
           <button class="refresh" title="Reload the model list" @click="engine.refreshModels()">
             <Icon name="refresh" :size="13" />
           </button>
-        </label>
+        </div>
         <!-- One row of filters: where models come from, then each provider. -->
         <div class="providers" role="group" aria-label="Show models from">
           <button :aria-pressed="filter === 'all'" @click="filter = 'all'">All</button>
@@ -448,6 +452,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
             <div v-for="m in group.rows" :key="`${m.provider}/${m.modelId}`" class="model-line">
               <button
                 class="row"
+                :aria-current="isCurrent(m) || undefined"
                 :class="{ active: flat[active] === m, current: isCurrent(m) }"
                 @mouseenter="active = flat.indexOf(m)"
                 @click="choose(m)"
@@ -457,6 +462,8 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
                 <span class="tags">
                   <span v-if="fitBadge(m)" class="tag fit" :class="fitBadge(m)!.tone" :title="fitBadge(m)!.tip">{{ fitBadge(m)!.label }}</span>
                   <span v-if="m.reasoning" class="tag" title="Supports reasoning"><Icon name="brain" :size="11" /></span>
+                  <span v-if="m.video" class="tag" title="Takes video files directly"><Icon name="monitor" :size="11" /></span>
+                  <span v-if="m.audio" class="tag" title="Takes audio files directly"><Icon name="volume" :size="11" /></span>
                   <span v-if="context(m)" class="tag">{{ context(m) }}</span>
                 </span>
                 <Icon v-if="isCurrent(m)" class="tick" name="check" :size="14" />
@@ -523,8 +530,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
           <span class="keys"><kbd>↑↓</kbd> <kbd>↵</kbd> <kbd>esc</kbd></span>
         </div>
         </template>
-      </div>
-    </Transition>
+      </dialog>
   </div>
 </template>
 
@@ -596,26 +602,44 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   flex: none;
 }
 .menu {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + var(--pop-gap));
-  z-index: 30;
-  width: 420px;
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(480px, calc(100vw - 32px));
+  max-height: min(620px, calc(100dvh - 64px));
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+.menu[open] {
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
   background: var(--raised);
   box-shadow: var(--shadow-pop);
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
+.menu::backdrop { background: rgb(0 0 0 / 28%); }
+.menu > * { flex: none; }
+.menu > .modes-list { flex: 0 1 auto; }
+.picker-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 8px; }
+.picker-head h2 { margin: 0; font-size: 16px; line-height: 1.3; }
+.picker-head p { margin: 2px 0 0; font-size: var(--text-sm); color: var(--text-muted); }
+.picker-glyph { display: grid; place-items: center; width: 34px; height: 34px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+.dismiss { margin-left: auto; }
 .search {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
+  margin: 8px 12px 4px;
+  padding: 4px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   color: var(--text-faint);
 }
+.search:focus-within { border-color: var(--focus-border); }
 .search input {
   flex: 1;
   min-width: 0;
@@ -624,7 +648,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   background: none;
   color: var(--text);
   font: inherit;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 .refresh {
   display: grid;
@@ -669,7 +693,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
 .providers {
   display: flex;
   gap: 4px;
-  padding: 5px 8px;
+  padding: 6px 12px 9px;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
   scrollbar-width: none;
@@ -693,6 +717,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   background: var(--hover);
   border-color: var(--border-strong);
 }
+.providers button[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
 .providers .count { color: var(--text-faint); }
 .expand-row {
   display: block;
@@ -712,6 +737,9 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
 .model-details { border-top: 1px solid var(--border); padding: 8px 12px; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .model-details p { margin: 4px 0; color: var(--text-faint); }
 .list {
+  flex: 0 1 auto;
+  min-height: min(96px, 20dvh);
+  overscroll-behavior: contain;
   max-height: 340px;
   overflow-y: auto;
   padding: 4px 6px 6px;
@@ -748,12 +776,10 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   background: var(--hover);
   color: var(--text);
 }
+/* Section labels read like the command palette's: small, faint, sentence case. */
 .group {
   padding: 10px 8px 4px;
   font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--text-faint);
 }
 .row {
@@ -763,15 +789,16 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   grid-template-rows: auto auto;
   column-gap: 10px;
   width: 100%;
-  padding: 6px 8px;
+  padding: 8px 10px;
   border-radius: var(--radius-sm);
   text-align: left;
 }
 .row.active {
   background: var(--hover);
 }
+.row.current { box-shadow: inset 3px 0 var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .name {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 .current .name {
   color: var(--text);
@@ -803,7 +830,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   grid-row: 1 / 3;
   grid-column: 3;
   align-self: center;
-  color: var(--text);
+  color: var(--accent);
 }
 .thinking {
   display: flex;
@@ -877,16 +904,5 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   border-radius: 4px;
   background: var(--hover);
   font: inherit;
-}
-.pop-enter-active,
-.pop-leave-active {
-  transition:
-    opacity 140ms var(--ease),
-    transform 140ms var(--ease);
-}
-.pop-enter-from,
-.pop-leave-to {
-  opacity: 0;
-  transform: translateY(4px);
 }
 </style>

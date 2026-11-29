@@ -1,6 +1,7 @@
 // Keep a burst of related activity (the tool calls between two messages, with the coordination
 // messages and status lines that arrive among them) on one line, including while it runs. The
 // line summarizes the burst; its rows open beneath it.
+import type { Review } from "./turnReview";
 import type { Entry, ToolEntry } from "./types";
 
 type ReceivedEntry = Extract<Entry, { kind: "received" }>;
@@ -131,6 +132,22 @@ export function toolRuns(entries: readonly Entry[], session: string | null = nul
   return out;
 }
 
+/**
+ * `next`, keeping each run of `previous` that still folds the same rows. A new entry rebuilds
+ * every run; without this each one is a new object, and its line is redrawn, although only the
+ * last can have changed.
+ */
+export function keepRuns(previous: Map<number, ToolRun> | undefined, next: Map<number, ToolRun>): Map<number, ToolRun> {
+  if (!previous) return next;
+  for (const [start, run] of next) {
+    const old = previous.get(start);
+    const same = old && old.key === run.key && old.end === run.end && old.items.length === run.items.length
+      && old.items.every((item, i) => item.index === run.items[i].index && item.entry === run.items[i].entry);
+    if (same) next.set(start, old);
+  }
+  return next;
+}
+
 export function runActivity(run: ToolRun) {
   let active: ToolEntry | undefined;
   let failed = 0;
@@ -209,6 +226,37 @@ export function progressFraction(text: string | null | undefined): number | null
   return total > 0 && done <= total ? done / total : null;
 }
 
+/** Test results for the progress bar; remaining tests haven't finished yet. */
+export interface ProgressCounts { total: number; passed: number; skipped: number; failed: number; remaining: number }
+
+/** A plain fraction is not a result. It either qualifies a result ("3 of 5 skipped")
+ *  or counts all completed tests ("10/12 done, 2 skipped, 1 failed"). */
+export function progressCounts(text: string | null | undefined): ProgressCounts | null {
+  const line = text ?? "";
+  const of = /(\d+)\s*(?:of|\/)\s*(\d+)(\s+(?:[a-z]+\s+)?(passed|failed|skipped)\b)?/i.exec(line);
+  if (!of) return null;
+  const [done, total] = [Number(of[1]), Number(of[2])];
+  if (!(total > 0 && done <= total)) return null;
+  const rest = line.slice(0, of.index) + line.slice(of.index + of[0].length);
+  const count = (word: string) => {
+    if (of[4]?.toLowerCase() === word) return done;
+    const m = new RegExp(`(\\d+)\\s+(?:[a-z]+\\s+)?${word}`, "i").exec(rest);
+    return m ? Number(m[1]) : null;
+  };
+  const passCount = count("passed"), failCount = count("failed"), skipCount = count("skipped");
+  if (passCount === null && failCount === null && skipCount === null) return null;
+  const failed = failCount ?? 0, skipped = skipCount ?? 0;
+  const passed = passCount ?? (of[4] ? 0 : done - failed - skipped);
+  const reported = passed + failed + skipped;
+  if (passed < 0 || reported > total) return null;
+  return { total, passed, skipped, failed, remaining: total - Math.max(done, reported) };
+}
+
+/** "8 passed · 1 failed · 3 remaining". */
+export function progressCountsLabel({ passed, skipped, failed, remaining }: ProgressCounts): string {
+  return [`${passed} passed`, skipped && `${skipped} skipped`, failed && `${failed} failed`, remaining && `${remaining} remaining`].filter(Boolean).join(" · ");
+}
+
 export interface FileChange {
   path: string;
   /** Lines added and removed, when the calls reported them. */
@@ -258,4 +306,45 @@ export function toolFiles(tools: ToolEntry[]): FileChange[] {
 /** Images the run's calls wrote or viewed, each once. */
 export function runImages(run: ToolRun): string[] {
   return [...new Set(run.tools.flatMap((t) => t.images))];
+}
+
+// ── A finished turn ──
+
+export interface TurnSummary {
+  /** Files the turn changed, in first-change order, with the line counts its calls reported. */
+  files: FileChange[];
+  /** Lines added and removed across those files; `null` when no call reported any. */
+  added: number | null;
+  removed: number | null;
+  /** Verification calls by how they ended; one still running or never reported counts as unknown. */
+  passed: number;
+  failed: number;
+  unknown: number;
+}
+
+/** What a finished turn's receipts add up to, for the line that heads its summary. */
+export function turnSummary(review: Review): TurnSummary {
+  const calls = new Map<number, ToolEntry>();
+  for (const file of review.files) for (const call of file.calls) calls.set(call.index, call.tool);
+  const recorded = new Map(toolFiles([...calls].sort(([a], [b]) => a - b).map(([, tool]) => tool)).map(file => [file.path, file]));
+  const files = review.files.map(({ path, calls: receipts }) => {
+    const source = receipts.flatMap(({ tool }) => tool.changedPaths).find(p => p === path || p.replace(/\\/g, '/').endsWith(`/${path}`));
+    return { added: null, removed: null, ...recorded.get(source ?? path), path };
+  });
+  const total = (pick: (file: FileChange) => number | null) =>
+    files.some((f) => pick(f) !== null) ? files.reduce((n, f) => n + (pick(f) ?? 0), 0) : null;
+  let passed = 0, failed = 0, unknown = 0;
+  for (const { tool } of review.checks) {
+    if (tool.state === "succeeded") passed++;
+    else if (tool.state === "failed") failed++;
+    else unknown++;
+  }
+  return { files, added: total((f) => f.added), removed: total((f) => f.removed), passed, failed, unknown };
+}
+
+/** "2 passed, 1 failed", or that the turn ran no verification call at all. */
+export function checksLabel({ passed, failed, unknown }: Pick<TurnSummary, "passed" | "failed" | "unknown">): string {
+  const parts = [failed && `${failed} failed`, passed && `${passed} passed`, unknown && `${unknown} unknown`].filter(Boolean);
+  if (!parts.length) return "No checks run";
+  return `${plural(passed + failed + unknown, "check")}: ${parts.join(", ")}`;
 }

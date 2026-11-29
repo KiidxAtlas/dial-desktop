@@ -101,10 +101,11 @@ export function setProjectPref(name: string, root: string, value: unknown) {
   }
 }
 
-/** Whether the inspector shows a panel that wants the wide width. */
+/** Whether the inspector shows a panel that wants the wide width (a docked terminal shows under all of them). */
 export function isWide(): boolean {
   return (
     WIDE.includes(ui.inspectorTab) ||
+    ui.terminalDocked ||
     (ui.inspectorTab === "files" && (!!ui.filePath || !!ui.fileLines)) ||
     (ui.inspectorTab === "changes" && !!ui.diffPath)
   );
@@ -289,18 +290,30 @@ export function previewUrlsIn(text: string): string[] {
 // Only consume a URL immediately following a server startup label, not links in source or errors.
 const SERVER_ANNOUNCEMENT = /^\s*(?:[➜-]\s*)?(?:Local:|(?:Server )?(?:running|listening) (?:on|at):?|Starting development server at)\s+(https?:\/\/\S+)/i;
 
+/** Each call's announced addresses. An entry object never changes once published (a call that
+ *  reports more arrives as a new object), so its output is read once, not on every snapshot. */
+const announced = new WeakMap<Entry, string[]>();
+function announcedBy(entry: Extract<Entry, { kind: "tool" }>): string[] {
+  let urls = announced.get(entry);
+  if (urls) return urls;
+  urls = [];
+  const text = [entry.output?.text, entry.progress].filter(Boolean).join("\n");
+  for (const line of text.replace(ANSI, "").split("\n")) {
+    const address = SERVER_ANNOUNCEMENT.exec(line)?.[1];
+    if (!address) continue;
+    const [url] = previewUrlsIn(address);
+    if (url && /^https?:\/\/[^/]*:\d{2,5}(?:\/|$)/i.test(url) && !urls.includes(url)) urls.push(url);
+  }
+  announced.set(entry, urls);
+  return urls;
+}
+
 /** Local dev-server addresses in the session's tool output, oldest first. */
 export function previewUrls(entries: Entry[]): string[] {
   const out: string[] = [];
   for (const entry of entries) {
     if (entry.kind !== "tool") continue;
-    const text = [entry.output?.text, entry.progress].filter(Boolean).join("\n");
-    for (const line of text.replace(ANSI, "").split("\n")) {
-      const address = SERVER_ANNOUNCEMENT.exec(line)?.[1];
-      if (!address) continue;
-      const [url] = previewUrlsIn(address);
-      if (url && /^https?:\/\/[^/]*:\d{2,5}(?:\/|$)/i.test(url) && !out.includes(url)) out.push(url);
-    }
+    for (const url of announcedBy(entry)) if (!out.includes(url)) out.push(url);
   }
   return out;
 }
@@ -311,7 +324,8 @@ const seen = new Set<string>();
 /** Follow the session on screen: list its previews, and open a newly started one. */
 export function trackPreviews(snap: OpenSnapshot) {
   const urls = previewUrls(snap.entries);
-  workspace.previews = urls;
+  // The same list keeps its array, so the Browser panel is not redrawn for every snapshot.
+  if (urls.length !== workspace.previews.length || urls.some((url, i) => url !== workspace.previews[i])) workspace.previews = urls;
   if (snap.sessionId !== seenSession) {
     // Opening a session shows its history; only servers started from now on open by themselves.
     seenSession = snap.sessionId;

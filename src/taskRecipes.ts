@@ -6,7 +6,7 @@ import { ui } from "./ui";
 import { addToPrompt } from "./workspace";
 import { appearance } from "./appearance";
 
-interface TaskRecipe { id: string; title: string; detail: string; prompt: string; needs?: "cards" | "diagrams" }
+export interface TaskRecipe { id: string; title: string; detail: string; prompt: string; needs?: "cards" | "diagrams" }
 
 const ALL: TaskRecipe[] = [
   {
@@ -52,6 +52,34 @@ const ALL: TaskRecipe[] = [
 /** The recipes in effect: one whose answer the Appearance settings would not draw is left out. */
 export function taskRecipes(): TaskRecipe[] {
   return ALL.filter((r) => !r.needs || appearance[r.needs]);
+}
+
+/** What a new session can tell about its project before the first message. */
+export interface ProjectFacts {
+  /** Paths with uncommitted changes; 0 outside a repository. */
+  changed: number;
+  /** Names at the project's root; `null` when they could not be read. */
+  entries: string[] | null;
+}
+
+/** A root entry that marks a folder as a software project with something to build or test. */
+const CODE_MARKER = /^(?:src|lib|app|tests?|spec|__tests__|package\.json|Cargo\.toml|pyproject\.toml|setup\.py|requirements\.txt|go\.mod|pom\.xml|build\.gradle(?:\.kts)?|Gemfile|composer\.json|CMakeLists\.txt|Makefile|Package\.swift|.+\.(?:sln|csproj|xcodeproj))$/i;
+
+/**
+ * The recipes ordered for a new session in this project: reviewing its uncommitted changes first
+ * when it has some (the label says how many), then the code tasks when it holds code, then the
+ * rest in their usual order. Every recipe stays in the list.
+ */
+export function projectStarters(facts: ProjectFacts, recipes: TaskRecipe[] = taskRecipes()): TaskRecipe[] {
+  const lead: TaskRecipe[] = [];
+  const take = (id: string, title?: string) => {
+    const recipe = recipes.find((r) => r.id === id);
+    if (recipe) lead.push(title ? { ...recipe, title } : recipe);
+  };
+  if (facts.changed > 0) take("review-changes", `Review ${facts.changed} uncommitted ${facts.changed === 1 ? "change" : "changes"}`);
+  if (facts.entries?.some((name) => CODE_MARKER.test(name))) ["map-codebase", "fix-test", "add-tests"].forEach((id) => take(id));
+  else if (facts.entries?.length) take("map-codebase");
+  return [...lead, ...recipes.filter((r) => !lead.some((l) => l.id === r.id))];
 }
 
 export function canUseTaskRecipes(snap: Snapshot) {

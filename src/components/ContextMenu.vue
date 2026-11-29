@@ -166,7 +166,7 @@ button[role="menuitem"] {
   height: 30px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text);
   text-align: left;
 }

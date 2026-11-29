@@ -87,7 +87,7 @@ const title = computed(() => {
       @click.stop="open = !open"
     >
       <span class="bar" aria-hidden="true"><span v-if="share !== null" class="fill" :style="{ width: `${Math.max(share * 100, 4)}%` }" /></span>
-      <span v-if="share !== null && share >= 0.5" class="pct">{{ Math.round(share * 100) }}%</span>
+      <span v-if="share !== null" class="pct">{{ Math.round(share * 100) }}%</span>
     </button>
     <section v-if="open" class="context-panel" aria-label="Context window">
       <header>

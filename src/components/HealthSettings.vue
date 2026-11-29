@@ -272,7 +272,7 @@ pre {
   align-items: center;
   gap: 8px;
   margin: 0 0 var(--space-md);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   color: var(--text-muted);
 }
 .health-summary .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--text-faint); }

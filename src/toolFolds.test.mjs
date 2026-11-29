@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { phaseOf, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, toolRuns } from "./toolFolds.ts";
+import { keepRuns, phaseOf, progressCounts, progressCountsLabel, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, toolRuns } from "./toolFolds.ts";
 
 const tool = (key, label, state = "succeeded", check = false, extra = {}) =>
   ({ kind: "tool", key, label, target: key, state, check, changedPaths: [], images: [], output: null, ...extra });
@@ -70,6 +70,24 @@ test("progress lines that state a count read as a fraction", () => {
   assert.equal(progressFraction(null), null);
 });
 
+test("test progress separates passed, failed and remaining", () => {
+  assert.deepEqual(progressCounts("8 of 12 tests passed"), { total: 12, passed: 8, skipped: 0, failed: 0, remaining: 4 });
+  assert.deepEqual(progressCounts("10/12 done, 1 failed"), { total: 12, passed: 9, skipped: 0, failed: 1, remaining: 2 });
+  assert.deepEqual(progressCounts("7 passed, 2 failed (9 of 12)"), { total: 12, passed: 7, skipped: 0, failed: 2, remaining: 3 });
+  assert.deepEqual(progressCounts("3 of 5 failed"), { total: 5, passed: 0, skipped: 0, failed: 3, remaining: 2 });
+  assert.equal(progressCounts("step 3/10"), null);
+  assert.equal(progressCounts("9 passed of 0"), null);
+  assert.equal(progressCountsLabel(progressCounts("10/12 done, 1 failed")), "9 passed · 1 failed · 2 remaining");
+  assert.equal(progressCountsLabel(progressCounts("12 of 12 tests passed")), "12 passed");
+});
+
+test("skipped tests are completed, not passed or remaining", () => {
+  for (const line of ["10/12 done, 2 skipped, 1 failed", "7 passed, 2 skipped, 1 failed (10 of 12)"]) {
+    assert.equal(progressCountsLabel(progressCounts(line)), "7 passed · 2 skipped · 1 failed · 2 remaining");
+  }
+  assert.equal(progressCountsLabel(progressCounts("3 of 3 tests skipped")), "0 passed · 3 skipped");
+});
+
 test("changed files carry the line counts their calls reported", () => {
   const diff = "--- a/r.rs\n+++ b/r.rs\n@@ -1 +1,2 @@\n-old\n+new\n+more";
   const run = toolRuns([
@@ -95,4 +113,27 @@ test("each call names its phase for the live line; checks verify, unknown tools 
     ["browser_click", "Working"]];
   for (const [label, phase] of phases) assert.equal(phaseOf({ label, check: false }), phase);
   assert.equal(phaseOf({ label: "Custom", check: true }), "Verifying");
+});
+
+test("a new entry keeps the runs that did not change, and replaces one that grew or whose call changed", () => {
+  const a = tool("a", "Read"), b = tool("b", "Run", "running"), c = tool("c", "Read");
+  const before = toolRuns([a, { kind: "assistant" }, b]);
+  assert.equal(keepRuns(undefined, before), before);
+  // An answer after the last run: both runs are the same objects.
+  const answered = keepRuns(before, toolRuns([a, { kind: "assistant" }, b, { kind: "assistant" }]));
+  assert.equal(answered.get(0), before.get(0));
+  assert.equal(answered.get(2), before.get(2));
+  // The last run grows: it is new, the first is kept.
+  const grown = keepRuns(before, toolRuns([a, { kind: "assistant" }, b, c]));
+  assert.equal(grown.get(0), before.get(0));
+  assert.notEqual(grown.get(2), before.get(2));
+  assert.deepEqual(grown.get(2).tools, [b, c]);
+  // A call that finished is a new entry object, so its run is new.
+  const done = { ...b, state: "succeeded" };
+  const finished = keepRuns(before, toolRuns([a, { kind: "assistant" }, done]));
+  assert.equal(finished.get(0), before.get(0));
+  assert.equal(finished.get(2).tools[0], done);
+  // Another session's run at the same place is not this one.
+  const r = received();
+  assert.notEqual(keepRuns(toolRuns([r], "s1"), toolRuns([r], "s2")).get(0).key, "fold:s1:received:0");
 });

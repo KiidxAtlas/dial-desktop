@@ -6,12 +6,15 @@ import { engine, files, showToast, snapshot, workspaceFiles } from "../bridge";
 import * as attachments from "../attachments";
 import { clipboardAction, MAX_ATTACHMENTS, MAX_FILE_BYTES } from '../attachmentFormats';
 import { viewAttachment } from "../imageViewer";
+import { installMediaTool, loadMediaTools, mediaKind, mediaTools, missingMediaTools } from "../mediaTools";
+import { sendsNatively } from "../attachmentFormats";
 import { openMenu, ui } from "../ui";
 import { beginSend, draftFor } from "../drafts";
 import { draftReady, readingFiles, restoreInput } from '../draftInput';
 import { startupDestination } from '../startupPrompt';
 import { canCompact, promptHistory } from "../sessionActions";
 import { sendInType, typeIdFor, typeSessionOnScreen, types } from "../savedTypes";
+import { activeIdentityId } from "../identities";
 import { canUseTaskRecipes, taskRecipes } from "../taskRecipes";
 import { engineCall, engineCommands, loadEngineCommands } from "../engineTools";
 import { matchSlash, slashCommands, type SlashCommand } from "../slashCommands";
@@ -25,6 +28,7 @@ import { denyKeyLabel, isDenyKey, mayAnswerFrom } from "../approvalKeys";
 import Icon from "./Icon.vue";
 import ModelPicker from "./ModelPicker.vue";
 import ApprovalMenu from "./ApprovalMenu.vue";
+import IdentityPicker from "./identities/IdentityPicker.vue";
 import QuestionCard from "./QuestionCard.vue";
 import ContextMeter from "./ContextMeter.vue";
 import VoicePanel from "./VoicePanel.vue";
@@ -32,6 +36,22 @@ import VoicePanel from "./VoicePanel.vue";
 const props = defineProps<{ snap: OpenSnapshot }>();
 const input = ref<HTMLTextAreaElement | null>(null);
 const draft = computed(() => draftFor(props.snap));
+/** Tools the attached video or audio needs that aren't installed. */
+const mediaMissing = computed(() => missingMediaTools(draft.value.attachments.map((a) => a.name), mediaTools.report));
+/** Attached video and audio, prepared on send unless the user turns it off (the one approval). */
+const mediaAttached = computed(() => draft.value.attachments.filter((a) => !a.url && mediaKind(a.name)));
+/** Attached media the active model takes as the file itself, so nothing needs preparing. */
+const mediaNative = computed(() => mediaAttached.value.length > 0 && mediaAttached.value.every((a) => sendsNatively(a.name, props.snap.model)));
+const mediaLabel = computed(() => {
+  if (mediaNative.value) return "Send the file to the model";
+  const frames = props.snap.model?.acceptsImages !== false && mediaAttached.value.some((a) => mediaKind(a.name) === "video");
+  const speech = !mediaMissing.value.some((t) => t.id === "whisper-cpp");
+  return frames && speech ? "Send frames and a transcript" : frames ? "Send frames" : speech ? "Send a transcript" : "Prepare video and audio on send";
+});
+function setMediaPrepare(on: boolean) {
+  draft.value.attachments = draft.value.attachments.map((a) => (mediaKind(a.name) && !a.url ? { ...a, skipMedia: !on } : a));
+}
+watch(() => draft.value.attachments.some((a) => mediaKind(a.name)), (media) => { if (media) void loadMediaTools(); }, { immediate: true });
 const approvalMenu = ref<InstanceType<typeof ApprovalMenu> | null>(null);
 const queue = computed(() => queueFor(props.snap));
 const selected = ref(0);
@@ -244,11 +264,11 @@ async function send() {
   focus();
   let accepted = false;
   try {
-    const scope = { workspaceRoot: props.snap.workspace.root, sessionId: props.snap.sessionId, typeId: typeIdFor(props.snap.sessionId) };
+    const scope = { workspaceRoot: props.snap.workspace.root, sessionId: props.snap.sessionId, typeId: typeIdFor(props.snap.sessionId), identityId: activeIdentityId(props.snap.workspace.root, props.snap.sessionId) };
     if (starting.value) {
       const sessionId = await startupDestination(props.snap, () => ui.typeOpen ? null : snapshot.value, lifetime.signal);
       if (!sessionId) { showToast('Startup prompt was not sent. It is still in its draft.'); return; }
-      accepted = await engine.send(text, attached, { ...scope, sessionId, typeId: typeIdFor(sessionId) });
+      accepted = await engine.send(text, attached, { ...scope, sessionId, typeId: typeIdFor(sessionId), identityId: activeIdentityId(props.snap.workspace.root, sessionId) ?? scope.identityId });
       return;
     }
     // In an open type, a prompt or steer goes to the type's own conversation.
@@ -593,11 +613,24 @@ onMounted(focus);
             <button v-if="a.url" class="preview-thumb" :aria-label="`Preview ${a.name}`" :title="`Preview ${a.name}`" @click="viewAttachment({ name: a.name, url: a.url! })">
               <img :src="a.url" alt="" />
             </button>
-            <template v-else><Icon name="file" :size="15" /><span class="truncate">{{ a.name }}</span></template>
+            <template v-else><Icon :name="mediaKind(a.name) === 'video' ? 'monitor' : mediaKind(a.name) === 'audio' ? 'volume' : 'file'" :size="15" /><span class="truncate">{{ a.name }}</span></template>
             <button class="remove" :aria-label="`Remove ${a.name}`" :title="`Remove ${a.name}`" @click="draft.attachments = draft.attachments.filter((file) => file.key !== a.key)">
               <Icon name="cross" :size="11" />
             </button>
           </div>
+        </div>
+        <div v-if="mediaAttached.length" class="media-missing" :role="mediaMissing.length ? 'status' : undefined" @click.stop>
+          <template v-if="!mediaNative && mediaMissing.some((t) => t.id === 'ffmpeg')">
+            <Icon name="help" :size="13" />
+            <span>Dial can't look inside video or audio until FFmpeg is installed.</span>
+          </template>
+          <label v-else class="media-toggle" :title="mediaNative ? 'This model takes the audio or video itself; files over 14 MiB get frames and a transcript instead' : snap.model?.acceptsImages === false ? 'This model cannot view images, so only speech is transcribed' : 'Frames go to the model as images; the transcript is saved next to the file'">
+            <input type="checkbox" :checked="mediaAttached.some((a) => !a.skipMedia)" @change="setMediaPrepare(($event.target as HTMLInputElement).checked)" />
+            {{ mediaLabel }}
+          </label>
+          <button v-for="tool in mediaNative ? [] : mediaMissing" :key="tool.id" :disabled="!!mediaTools.installing" :title="`Install ${tool.name} ${tool.why}`" @click="installMediaTool(tool)">
+            {{ mediaTools.installing === tool.id ? `Setting up ${tool.name}…` : `Set up ${tool.name}` }}
+          </button>
         </div>
         <textarea
           ref="input"
@@ -624,6 +657,7 @@ onMounted(focus);
           </button>
           <ModelPicker ref="modelPicker" :snap="snap" />
           <ApprovalMenu ref="approvalMenu" :snap="snap" />
+          <IdentityPicker :snap="snap" />
           <span v-if="sendingTo" class="sending-to" :title="`Prompts go to ${sendingTo}'s own conversation, not the chat that was on screen`">
             Sending to <strong class="truncate">{{ sendingTo }}</strong>
           </span>
@@ -742,22 +776,29 @@ onMounted(focus);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 10%, transparent), 0 8px 28px rgb(0 0 0 / 22%);
 }
 /* A request right above the prompt box joins it as one panel: no gap, one shared edge, so the
-   two read as "answer this, or type instead" and take less height than two floating cards. */
-.card.approval:has(+ .composer) {
+   two read as "answer this, or type instead" and take less height than two floating cards.
+   A question joins it the same way, in its own neutral edge. */
+.card.approval:has(+ .composer),
+.card.question:has(+ .composer) {
   margin-bottom: calc(-1 * var(--space-sm));
   border-bottom: none;
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
   box-shadow: none;
 }
-.card.approval + .composer {
-  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-strong));
+.card.approval + .composer,
+.card.question + .composer {
   border-top-color: var(--border);
   border-top-left-radius: 0;
   border-top-right-radius: 0;
   padding-top: 10px;
 }
-.card.approval + .composer:focus-within {
+.card.approval + .composer {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-strong));
+  border-top-color: var(--border);
+}
+.card.approval + .composer:focus-within,
+.card.question + .composer:focus-within {
   border-color: var(--focus-border);
   border-top-color: var(--border);
 }
@@ -774,7 +815,7 @@ onMounted(focus);
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 14px;
+  font-size: var(--text-md);
   color: var(--text-muted);
 }
 .card-head strong {
@@ -806,7 +847,7 @@ onMounted(focus);
 }
 .sending-to strong { min-width: 0; color: var(--accent); font-weight: 600; }
 .waiting { margin-top: 8px; font-size: var(--text-sm); color: var(--text-muted); }
-.waiting summary { cursor: pointer; color: var(--text-faint); }
+.waiting summary { cursor: pointer; color: var(--text-faint); line-height: 24px; }
 .waiting summary:hover { color: var(--text); }
 .waiting ol { margin: 6px 0 0; padding: 0; list-style: none; max-height: 120px; overflow-y: auto; }
 .waiting li { display: flex; gap: 6px; min-width: 0; }
@@ -891,6 +932,27 @@ onMounted(focus);
 .file-chip { display: inline-flex; align-items: center; align-self: center; gap: 6px; width: auto; max-width: min(100%, 220px); height: auto; padding: 7px 12px; font-size: var(--text-sm); }
 .file-chip svg { flex: none; }
 .preview-thumb { display: block; width: 100%; height: 100%; padding: 0; border-radius: inherit; cursor: zoom-in; }
+.media-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 0 2px 6px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+.media-missing svg { flex: none; color: var(--warning); }
+.media-missing button {
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+.media-missing button:hover:not(:disabled) { background: var(--hover); }
+.media-missing button:disabled { opacity: 0.6; }
+.media-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); }
+.media-toggle input { margin: 0; accent-color: var(--accent); }
 .thumb img {
   width: 100%;
   height: 100%;
@@ -1124,8 +1186,10 @@ textarea::placeholder {
 .send:hover:not(:disabled) {
   background: var(--accent-hover);
 }
+/* Nothing to send: a quiet neutral, not a washed-out accent. */
 .send:disabled {
-  opacity: 0.35;
+  background: var(--active);
+  color: var(--text-faint);
 }
 .send.stop {
   background: var(--text);

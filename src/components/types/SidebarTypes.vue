@@ -145,7 +145,7 @@ function menu(event: MouseEvent, t: Summary) {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: 24px;
   color: var(--text-faint);
   font-size: var(--text-xs);
   text-align: left;
@@ -157,8 +157,8 @@ function menu(event: MouseEvent, t: Summary) {
 .add {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 6px;
   color: var(--text-faint);
 }
@@ -195,7 +195,7 @@ function menu(event: MouseEvent, t: Summary) {
 .glyph {
   width: 18px;
   flex: none;
-  font-size: 14px;
+  font-size: var(--text-md);
   text-align: center;
 }
 .name {
@@ -203,7 +203,7 @@ function menu(event: MouseEvent, t: Summary) {
 }
 .count {
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 .hint {

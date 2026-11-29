@@ -54,7 +54,10 @@ Under `npm run dev` the app runs from `src-tauri/`, so pass the workspace explic
 
 For layout work there is also a browser preview: `npm run preview:ui` writes the design-preview
 fixtures as JSON and serves the real UI with a stand-in backend at
-`http://localhost:1420/dev/ui-preview.html`. It takes `?state=session|idle|approvals|long|offline|empty|question`,
+`http://localhost:1420/` (or `/dev/ui-preview.html`). Ordinary browsers and the Browser panel
+show fixture data, not the live session; the native app window still connects to the engine.
+With Vite already running, `npm run preview:ui -- --fixtures` prepares the data without starting
+another server. The preview takes `?state=session|idle|approvals|long|offline|empty|question`,
 `&theme=light|dark`, and `&check`, which outlines anything running past the edge of its pane
 (`__uiCheck()` in the console returns the same list). It uses port 1420, so stop `npm run dev` first.
 
@@ -81,7 +84,7 @@ keys keep working in text fields and the terminal (except <kbd>Ctrl</kbd>+<kbd>`
 In a window too narrow for the sidebar, the side panel and the conversation together, the sidebar
 steps aside while the side panel is open; showing it again (<kbd>⌘/Ctrl</kbd>+<kbd>B</kbd>) closes the side panel.
 
-Running sessions and sessions waiting for a reply appear under **Active** in the sidebar. Open
+Sessions waiting for a reply appear under **Needs you** in the sidebar, running ones under **Working**. Open
 one there to return to its running conversation. To browse local chat models that Dial already
 detects on disk, open the composer’s model picker and choose **Downloaded**. Model details show
 the source, folder and size. Use **Get models…** to download a library model, or reload the list
@@ -163,7 +166,8 @@ continues. Local builds without the release config do not contact Azure.
 
 ## What it does today
 
-- **Sessions sidebar**: the project's session history (pinned first, most recent next) with search.
+- **Sessions sidebar**: the project's session history with search: sessions that need you first,
+  then working ones, pinned ones and the rest by age. A working or waiting row says so under its title.
   Click any session to open it, even while another one is working: the busy session keeps running
   in its own `dial rpc` process in the background (one engine per running session, as the protocol
   asks), and clicking it again brings it back. A pulsing dot marks running sessions, an amber dot
@@ -174,8 +178,9 @@ continues. Local builds without the release config do not contact Azure.
   the open session starts a fresh one. <kbd>⌘/Ctrl</kbd>-click picks several sessions and <kbd>Shift</kbd>-click a
   range; then delete them together from the bar above the list or with <kbd>Delete</kbd>
   (several at once are confirmed first, and can be undone the same way; <kbd>Esc</kbd> clears the
-  pick, <kbd>⌘/Ctrl</kbd>+<kbd>A</kbd> picks every listed session).
-  Switch the sidebar search from **Titles** to **Messages** to search saved conversations in the project.
+  pick, <kbd>⌘/Ctrl</kbd>+<kbd>A</kbd> picks every listed session). Filtering drops hidden rows from the pick.
+  Type in the sidebar to filter session titles. Press <kbd>Enter</kbd> or choose **Search all messages**
+  to search saved conversations in the project; the **Messages** chip returns to titles.
   **Show more matches** expands the results up to 1,000. Pick a hit to open its conversation:
   Desktop jumps to a unique matching message, lets you step through identical messages, or shows
   the saved snippet if there’s no exact match in the displayed history.
@@ -203,8 +208,9 @@ continues. Local builds without the release config do not contact Azure.
   <kbd>⌥⌘I</kbd> toggles the side panel, <kbd>⇧⌘B</kbd> the browser, <kbd>⇧⌘E</kbd> the files,
   <kbd>Ctrl</kbd>+<kbd>`</kbd> the terminal, <kbd>⌘+</kbd>/<kbd>⌘−</kbd>/<kbd>⌘0</kbd> zoom.
   Search for a **Task recipe** by name (for example, **Review my changes** or **Fix a failing
-  test**) to add an editable prompt to the current draft. The same recipes are available on an
-  empty conversation. They preserve existing draft content and attachments and never send on their own.
+  test**) to add an editable prompt to the current draft. A new session offers them under the
+  prompt box, ordered for the project (reviewing uncommitted changes first when there are some),
+  next to **Continue** for the latest session. They preserve existing draft content and attachments and never send on their own.
 - **File attachments:** paste copied files into the composer, drop them onto the chat, or use **Attach files**. A prompt can carry up to 10 files, 64 MiB each, including PDFs and files without an extension. On send, documents are copied into a new `.dial-attachments-*` directory in the open project. It contains its own Git ignore rule. Dial can read these copies with its normal tools; what it can extract depends on the file format and installed readers. Keep the directory for follow-ups or delete it when it is no longer needed.
 - **Appearance** (Settings → Appearance): light, dark or the system's theme, and the zoom level.
   Saved on this computer. A pane over background artwork keeps the dark palette so text stays
@@ -221,6 +227,10 @@ continues. Local builds without the release config do not contact Azure.
   marked "Restart" take effect once the engine restarts: a banner offers **Restart engine now**
   (disabled while a turn runs). The changed list has **Reset all shown**, which asks first.
   Credentials are never shown here; their rows link to **Settings › Providers**.
+  The engine's **Memory** and **Connections** tabs are a second tab on the Memory and Integrations
+  pages, and **Learning**, **Advanced** and **Experimental** sit under **More**. **Overview** lists
+  what needs a look (an update, a stopped engine, no model), the quick settings, and this setup's
+  model, versions and count of changed settings.
   With an engine whose `get_settings` reports each value's `scope`, rows carry a **This project**
   or **Everywhere** badge for the layer that saved them, and a project value says "Overridden by
   this project" while the page saves Everywhere. Resets then remove the value from the layer that
@@ -301,7 +311,8 @@ continues. Local builds without the release config do not contact Azure.
   asked for them, existing blocks show as plain code, and their starter prompts are hidden. The
   change restarts an idle session into itself; a running turn finishes first. Engines older than
   the flag start without the guidance, so cards and diagrams then appear only when asked for.
-  Hover a message to copy it (the last answer keeps its copy button in view); the last prompt also
+  Each message's actions (copy and more) sit under it, dimmed until you point at or tab to the
+  message; the last prompt's and answer's stay at full strength. The last prompt also
   offers undo, and edit (undo, then restore the draft). Editing the most recent local submission
   restores its attachments when Desktop can identify the original row. For replayed image turns,
   Desktop warns before a text-only edit so you can cancel without losing the turn. Earlier prompts
@@ -324,7 +335,7 @@ continues. Local builds without the release config do not contact Azure.
   Use the search button or <kbd>⌘/Ctrl</kbd>+<kbd>F</kbd> to find text in the open conversation,
   including reasoning and tool input or output. <kbd>Enter</kbd> and <kbd>Shift</kbd>+<kbd>Enter</kbd>
   step through individual occurrences, even within the same message.
-  Click the ring by the send button to view context usage, set the current model’s token limit, or change the local-model default for this project. The local default is also in **Settings → Overview → Local model context window**, where you can save it for every project instead. Choose **Auto** to follow the model or server capacity. To summarize history without changing the limit, choose **Compact conversation** or type `/compact`.
+  Click the context meter by the send button (a small bar with the share of the window in use) to view context usage, set the current model’s token limit, or change the local-model default for this project. The local default is also in **Settings → Overview → Local model context window**, where you can save it for every project instead. Choose **Auto** to follow the model or server capacity. To summarize history without changing the limit, choose **Compact conversation** or type `/compact`.
   In **Settings → Overview → Default thinking level**, choose a level for new sessions or restore the inherited default. The choices come from the saved default model, even if this chat uses a different one. The composer’s reasoning controls still change only this session.
 - **Composer**: unsent text and images are saved locally per project and session, including across
   restarts. Enter clears the composer immediately and shows “Sending…” while it waits. If Dial rejects a submission or disconnects before confirming it, the draft remains
@@ -354,6 +365,8 @@ continues. Local builds without the release config do not contact Azure.
   Click an alert to return to its session while Dial is running.
   Alerts do not show prompts, session names, or project names. macOS uses the installed
   app bundle; Linux needs a notification daemon with action support for click-through.
+  While they are off, Desktop offers them once: after a turn has run for a minute, or when you
+  return to a request that arrived while the window was in the background.
 - **Images**: paste a screenshot, drop a PNG, JPEG, GIF or WebP, or pick it with **Attach files**. Dial sends the image shown in the draft to a vision-capable model; you don’t need to provide a path or ask it to open a file. If the selected model is text-only, choose a vision-capable model or remove the image before sending. On macOS, the attach menu also offers native clipboard image paste and can convert TIFF screenshots to PNG. Relative Markdown image links in replies preview supported images inside the open project.
 - **Side panel** (drag its left edge to resize; the width is remembered per kind of panel):
   - **Plan** and **Changes** are always visible as tabs. The panel dropdown has separate **Workers** and **Peers** entries, alongside **Activity**, **Files**, **Terminal**, **Browser**, and **App**.
@@ -398,7 +411,8 @@ continues. Local builds without the release config do not contact Azure.
     folders and reads up to 512 KB per file); picking a `path:line` result opens the file at that
     line. Open folders are remembered per project.
   - **Terminal**: your own login shells in the project folder (a real terminal, xterm.js over a
-    PTY), kept running while you switch panels; **+** opens another shell tab and closing a tab
+    PTY), kept running while you switch panels. **Keep the terminal below the other panels** docks
+    it under whichever panel is open (remembered); **+** opens another shell tab and closing a tab
     asks first. Find in the output with <kbd>⌘F</kbd> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>
     elsewhere); links open in the browser and project paths in Files. Send the selection or screen to the prompt. The
     "Dial's commands" view lists the commands the agent ran with their output, each with **Copy command** and
@@ -430,7 +444,7 @@ continues. Local builds without the release config do not contact Azure.
   dropped engine is shown as stopped, and tool calls it left running are marked as having
   unknown outcomes, never as succeeded.
 
-- **Turn review**: turns with reported file changes or explicit checks have an expandable review. Inspect recorded edit hunks and check receipts there; missing patches or checks aren't reconstructed. **Compare current working tree** opens today's Git diff separately.
+- **Turn summary**: a finished turn with reported file changes or explicit checks ends with a card: the files it changed with line counts, how its checks ended (or **No checks run**), **Review changes** and, for the last turn, **Undo turn**. **Receipts** opens the recorded edit hunks and check receipts; missing patches or checks aren't reconstructed. **Compare current working tree** opens today's Git diff separately.
 - **Quick-open** (⌘/Ctrl+P): search project paths without expanding folders; Enter opens the selected file in Files.
 - **Open project in new window…** in the palette starts an independent Desktop process without stopping the original project's engines or terminals.
 - **Fork before a prompt**: hover a user message in an idle live session and choose the fork action. Desktop verifies the selected occurrence against the saved history and branches only the copy, even when prompts repeat. Files are not rewound.
@@ -467,7 +481,7 @@ Not yet: agent screenshots of the Browser panel on Linux (macOS and Windows are 
 | `src/backgrounds.ts` | Background artwork painters (still and animated), the saved preference, the user's image |
 | `src/markdown.ts` | markdown-it rendering and Shiki highlighting (JavaScript regex engine, no WebAssembly) |
 | `src/attachments.ts` | The draft's file attachments (picker, paste, drop) |
-| `src/components/` | `Sidebar`, `TopBar`, `Timeline`, `ToolRow`, `Composer` (+ approvals, attachments, `ContextMeter`), `QuestionCard`, `Inspector` (+ `workspace/BrowserPane`, `FilesPane`, `DiffPane`, `TerminalPane`), `Settings` (+ `SettingRow`, `AppearanceSettings`, `BackgroundSettings`), `ContextMenu`, `Palette`, `Shortcuts`, `EmptyState`, `Toasts` |
+| `src/components/` | `Sidebar`, `TopBar`, `Timeline` (+ `TurnSummary`), `ToolRow`, `Composer` (+ approvals, attachments, `ContextMeter`), `QuestionCard`, `Inspector` (+ `workspace/BrowserPane`, `FilesPane`, `DiffPane`, `TerminalPane`), `Settings` (+ `SettingRow`, `AppearanceSettings`, `BackgroundSettings`), `ContextMenu`, `Palette`, `Shortcuts`, `EmptyState` (+ `EmptyStarters`), `Toasts` |
 | `src/styles.css` | Design tokens (palette, spacing, radii, type) and shared styles |
 
 The data flow is one-way: engine updates are folded into the `Model` on the Rust side, turned into a

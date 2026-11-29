@@ -5,10 +5,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { ref } from "vue";
 import { showToast, snapshot } from "./bridge";
 
-/** Call an engine method the desktop allows in the open project; throws a readable message. */
-export async function engineCall<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, root = snapshot.value?.workspace?.root): Promise<T> {
+/** The session a call was made for. Sent only with calls that must never reach another session. */
+export interface SessionScope { sessionId: string | null }
+
+/** Call an engine method the desktop allows in the open project; throws a readable message. With
+ *  `scope`, the app refuses the call unless that session is still the one shown when it is sent. */
+export async function engineCall<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, root = snapshot.value?.workspace?.root, scope?: SessionScope): Promise<T> {
   if (!root) throw new Error("Open a folder first");
-  return invoke<T>("engine_call", { workspaceRoot: root, method, params: params ?? {} });
+  return invoke<T>("engine_call", { workspaceRoot: root, method, params: params ?? {}, ...(scope ? { expectSession: scope } : {}) });
 }
 
 /** Like `engineCall`, but a failure becomes a toast and `null`. */

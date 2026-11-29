@@ -59,7 +59,9 @@ function onKey(event: KeyboardEvent) {
   flex: 1 0 auto;
   padding: 6px 12px;
   border-radius: var(--radius-sm);
-  font: 500 var(--text-sm) / 1.3 var(--font-mono);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.3;
   color: var(--text-muted);
   white-space: nowrap;
   transition: background 0.15s var(--ease), color 0.15s var(--ease);

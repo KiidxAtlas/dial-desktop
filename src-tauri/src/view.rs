@@ -518,6 +518,9 @@ pub struct ModelView {
     pub thinking_settable: bool,
     /// Whether the model takes image attachments; `None` while unknown.
     pub accepts_images: Option<bool>,
+    /// Whether audio and video go to the model as files (not frames and a transcript).
+    pub accepts_audio: bool,
+    pub accepts_video: bool,
 }
 impl ModelView {
     /// The model `model` reports, labelled from the model list when it is loaded.
@@ -541,7 +544,17 @@ impl ModelView {
                 .and_then(|m| m.vision)
                 .or_else(|| model.ready_image_input.filter(|_| started_with == Some(id)))
         };
+        // The engine's report covers the route as well as the model; it wins over catalog rows.
+        let media = |id: &str| {
+            model
+                .media_input
+                .as_ref()
+                .filter(|(reported, _)| reported == id)
+                .map(|(_, input)| *input)
+                .unwrap_or_default()
+        };
         if let Some(current) = &model.current_model {
+            let native = media(&current.model_id);
             return Some(Self {
                 label: label(&current.provider, &current.model_id),
                 provider: current.provider.clone(),
@@ -555,6 +568,8 @@ impl ModelView {
                 levels: current.levels.clone(),
                 thinking_settable: current.thinking_settable,
                 accepts_images: accepts_images(&current.provider, &current.model_id),
+                accepts_audio: native.audio,
+                accepts_video: native.video,
             });
         }
         match model.connection() {
@@ -571,6 +586,8 @@ impl ModelView {
                 levels: Vec::new(),
                 thinking_settable: false,
                 accepts_images: model.ready_image_input,
+                accepts_audio: media(id).audio,
+                accepts_video: media(id).video,
             }),
             _ => None,
         }
@@ -587,6 +604,8 @@ pub struct ModelOptionView {
     pub context_window: Option<u64>,
     pub reasoning: bool,
     pub vision: bool,
+    pub audio: bool,
+    pub video: bool,
     pub configured: bool,
     pub local: bool,
     pub listed: bool,
@@ -604,6 +623,8 @@ impl From<&ModelOption> for ModelOptionView {
             context_window: m.context_window,
             reasoning: m.reasoning,
             vision: m.vision == Some(true),
+            audio: m.audio == Some(true),
+            video: m.video == Some(true),
             configured: m.configured,
             local: m.local,
             listed: m.listed,
@@ -642,6 +663,7 @@ pub struct Snapshot {
     pub sessions: Vec<SessionView>,
     /// Shared with the previous snapshot where unchanged (see [`EntryViews`]).
     pub entries: Vec<Arc<EntryView>>,
+    pub(crate) turn_files: HashMap<usize, crate::model::TurnFiles>,
     pub approvals: Vec<ApprovalView>,
     /// The open question, if the agent is waiting for an answer.
     pub question: Option<QuestionView>,
@@ -798,6 +820,7 @@ impl Snapshot {
             can_send: model.can_send(),
             sessions,
             entries,
+            turn_files: model.turn_files.clone(),
             approvals,
             question: conversation.question().map(question_view),
             plan,
@@ -950,7 +973,7 @@ pub struct EntryViews {
 
 impl EntryViews {
     /// The rows for `entries`, rebuilding only the ones that changed.
-    fn build(&mut self, model: &Model, workspace: &Workspace) -> Vec<Arc<EntryView>> {
+    pub(crate) fn build(&mut self, model: &Model, workspace: &Workspace) -> Vec<Arc<EntryView>> {
         let entries = model.conversation.entries();
         if self.workspace.as_ref() != Some(workspace) {
             self.workspace = Some(workspace.clone());
@@ -1051,6 +1074,7 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
         can_send,
         sessions,
         entries,
+        turn_files,
         approvals,
         question,
         plan,
@@ -1084,6 +1108,7 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
     field!(local_load_failure, "localLoadFailure");
     field!(can_send, "canSend");
     field!(sessions, "sessions");
+    field!(turn_files, "turnFiles");
     field!(approvals, "approvals");
     field!(question, "question");
     field!(plan, "plan");

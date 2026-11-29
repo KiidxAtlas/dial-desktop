@@ -42,6 +42,6 @@ li { display: flex; align-items: center; gap: 12px; border: 1px dashed var(--bor
 li.done { border-style: solid; background: var(--surface); color: var(--text); }
 .mark { flex: none; display: grid; place-items: center; width: 20px; height: 20px; font: 12px var(--font-mono); }
 .done .mark { color: var(--accent); }
-strong { display: block; font-size: 13px; }
+strong { display: block; font-size: var(--text-base); }
 li div span { font-size: var(--text-sm); color: var(--text-muted); overflow-wrap: anywhere; }
 </style>

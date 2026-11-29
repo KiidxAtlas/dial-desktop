@@ -1,9 +1,9 @@
 //! Instant session previews: the saved conversation of a session shown while its engine opens it.
 //!
 //! Opening a session waits for an engine to `resume` it and replay its history. Meanwhile the
-//! window shows the last copy Desktop kept on this computer, then the copy the running engine
-//! reads with `session_messages` (no resume, no new engine). The preview is read-only: the
-//! snapshot stays `history_loading` until the engine has opened the session.
+//! window shows the last copy Desktop kept on this computer, or on a miss the copy the running
+//! engine reads with `session_messages`. The preview is read-only: the snapshot stays
+//! `history_loading` until the engine has recovered the live conversation.
 //!
 //! Copies live in Desktop's private folder, one file per session under a folder per project,
 //! and hold the engine's message records as JSON. They are bounded in size and count and are
@@ -41,10 +41,14 @@ impl Previews {
         Self { dir: app_dir.map(|dir| dir.join("session-previews")), shown: None }
     }
 
-    /// Start showing session `id` of project `root` from the kept copy, when there is one.
-    pub fn begin(&mut self, root: &str, id: &str) {
+    /// Show the kept copy. A hit needs no separate `session_messages` RPC before resume:
+    /// recovery will supply the authoritative rows and update the copy.
+    pub fn begin(&mut self, root: &str, id: &str) -> bool {
         let messages = self.load(root, id);
-        self.shown = Some(Shown { root: root.to_owned(), id: id.to_owned(), model: preview_model(messages.as_deref().unwrap_or_default()) });
+        let model = preview_model(messages.as_deref().unwrap_or_default());
+        let cached = !model.conversation.entries().is_empty();
+        self.shown = Some(Shown { root: root.to_owned(), id: id.to_owned(), model });
+        cached
     }
 
     /// The engine read session `id`: keep the copy and show it if that session is being opened.
@@ -80,16 +84,19 @@ impl Previews {
 
     fn file(&self, root: &str, id: &str) -> Option<PathBuf> {
         let safe = !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        Some(self.dir.as_ref()?.join(format!("{:016x}", fnv1a(root.as_bytes()))).join(format!("{id}.json"))).filter(|_| safe)
+        if !safe {
+            return None;
+        }
+        Some(self.dir.as_ref()?.join(format!("{:016x}", fnv1a(root.as_bytes()))).join(format!("{id}.json")))
     }
 
     fn load(&self, root: &str, id: &str) -> Option<Vec<Value>> {
         let bytes = fs::read(self.file(root, id)?).ok()?;
-        let saved: Value = serde_json::from_slice(&bytes).ok()?;
+        #[derive(serde::Deserialize)]
+        struct Saved { root: String, session_id: String, messages: Vec<Value> }
+        let saved: Saved = serde_json::from_slice(&bytes).ok()?;
         // A different project folder with the same hash must not show another project's session.
-        (saved["root"] == root && saved["session_id"] == id)
-            .then(|| saved["messages"].as_array().cloned())
-            .flatten()
+        (saved.root == root && saved.session_id == id).then_some(saved.messages)
             .filter(|messages| !crate::model::has_compaction_truncation(messages))
     }
 

@@ -25,6 +25,9 @@ pub struct LocalLoadFailure {
 #[cfg(test)]
 mod tests;
 
+/// Refusal for a call made for a session that is no longer the one shown.
+pub const SCOPE_CHANGED: &str = "The active session changed while this side answer was in progress; open that session to see it.";
+
 /// One engine and what it showed.
 pub struct Tab {
     pub model: Model,
@@ -110,7 +113,7 @@ impl Tab {
             Command::Resume(id) => Some(id.clone()),
             _ => None,
         };
-        let starts_turn = matches!(command, Command::Send { .. } | Command::Retry);
+        let starts_turn = matches!(command, Command::Send { .. } | Command::Retry { .. });
         let creates = command == Command::NewSession;
         self.engine
             .as_ref()
@@ -264,11 +267,11 @@ impl Tab {
                 self.opening = None;
             }
             Update::Requested {
-                command: Command::Send { .. } | Command::Retry,
+                command: Command::Send { .. } | Command::Retry { .. },
                 ..
             }
             | Update::RequestFailed {
-                command: Command::Send { .. } | Command::Retry,
+                command: Command::Send { .. } | Command::Retry { .. },
                 ..
             } => {
                 self.turn_queued = false;
@@ -304,6 +307,15 @@ impl Tab {
 
     pub fn opening_session(&self) -> bool {
         self.creating || self.opening.is_some()
+    }
+
+    /// Whether a call made for `expected` may reach this engine now. A session change still queued
+    /// (`opening`, `creating`) refuses it, since the engine may already be on the new session.
+    pub fn check_scope(&self, expected: Option<&str>) -> Result<(), String> {
+        if self.opening_session() || self.session() != expected {
+            return Err(SCOPE_CHANGED.into());
+        }
+        Ok(())
     }
 
     /// The session this engine refused to open while busy, once.

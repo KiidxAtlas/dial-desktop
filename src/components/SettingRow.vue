@@ -5,6 +5,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import type { Choice, Setting, SettingScope } from "../types";
 import { resetTitle, sourceBadge } from "../settingScope";
 import { models } from "../bridge";
+import { APPROVAL_MODES } from "../approvalModes";
 import { usableModels } from "../modelPicker";
 import { ROW_TEXT, settingFeedback } from "../settingsFeedback";
 import { ui } from "../ui";
@@ -57,9 +58,17 @@ const selected = computed(() => {
 function choose(v: string) {
   save(autoBool.value && v === "on" ? true : autoBool.value && v === "off" ? false : v);
 }
+/** Plain names for choices the engine lists by value only, the same words the composer uses. */
+const NAMES: Record<string, Record<string, string>> = {
+  approval: Object.fromEntries(APPROVAL_MODES.map((m) => [m.mode, m.label])),
+  "sandbox.mode": { off: "Off", dev: "Dev", strict: "Strict" },
+};
 const options = computed<Choice[]>(() => {
   if (c.value.type !== "select") return [];
-  const known = c.value.options;
+  const names = NAMES[s.value.key];
+  const known = names
+    ? c.value.options.map((o) => (o.label === o.value && names[o.value] ? { ...o, label: names[o.value] } : o))
+    : c.value.options;
   return known.some((o) => o.value === selected.value) || !selected.value ? known : [{ value: selected.value, label: selected.value }, ...known];
 });
 
@@ -71,7 +80,7 @@ function chooseImage(id: string) {
   else save(id);
 }
 /** Few short choices read best side by side. */
-const segmented = computed(() => options.value.length <= 4 && options.value.reduce((n, o) => n + o.label.length, 0) <= 30);
+const segmented = computed(() => options.value.length <= 4 && options.value.reduce((n, o) => n + o.label.length, 0) <= 36);
 
 // ── Numbers ──────────────────────────────────────────────────────────────────
 
@@ -303,7 +312,7 @@ const folderList = computed(() => /(write|paths|dirs|folders|roots)$/.test(s.val
   width: 240px;
 }
 .count {
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   white-space: nowrap;
 }
 .override {

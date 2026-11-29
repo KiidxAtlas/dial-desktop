@@ -255,7 +255,7 @@ button {
   height: 36px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   color: var(--text-muted);
   text-align: left;
 }
@@ -302,12 +302,12 @@ kbd {
 .slash {
   flex: none;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
 }
 .none {
   margin: 14px 10px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-faint);
 }
 .fade-enter-active,

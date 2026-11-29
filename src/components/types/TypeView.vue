@@ -126,7 +126,7 @@ const ask = (text: string) => void sendInType(props.id, text);
 }
 .fresh p {
   margin: 0 0 6px;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   line-height: 1.55;
 }
 .ideas {
@@ -146,6 +146,6 @@ const ask = (text: string) => void sendInType(props.id, text);
   gap: 12px;
   margin: auto;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: var(--text-base);
 }
 </style>

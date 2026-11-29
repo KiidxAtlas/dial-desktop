@@ -14,6 +14,9 @@ import { attachmentPayload } from './attachmentFormats';
 import type { KeyProvider } from './providerKeys';
 import { LastSubmission } from './promptEdit';
 import { nameFailure, saveRejected, settleSaves, startSave } from './settingsFeedback';
+import { ui } from './ui';
+import type { UndoReply } from './undoReport';
+import { activeIdentityId, recordIdentityTurn } from "./identities";
 import type {
   Answer,
   ApprovalMode,
@@ -353,12 +356,47 @@ export async function purgeSessions(root: string, sessions: Deletable[]) {
   }
 }
 
+function activeFileSelection(): string | null {
+  const MAX_BYTES = 2048;
+  const bound = (raw: string): string | null => {
+    const text = raw.trim();
+    if (!text) return null;
+    if (new TextEncoder().encode(text).length <= MAX_BYTES) return text;
+    let end = Math.min(text.length, MAX_BYTES);
+    while (end > 0 && new TextEncoder().encode(text.slice(0, end)).length > MAX_BYTES) end -= 16;
+    return text.slice(0, Math.max(0, end)).trim() || null;
+  };
+  const editor = document.querySelector<HTMLTextAreaElement>('.files textarea.editor');
+  if (editor && editor.selectionEnd > editor.selectionStart) {
+    return bound(editor.value.slice(editor.selectionStart, editor.selectionEnd));
+  }
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) return null;
+  const anchor = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+  if (!anchor?.closest('.files, .diff')) return null;
+  return bound(sel.toString());
+}
+
+function currentUiFocus() {
+  const panel = ui.inspectorOpen && !ui.settingsOpen ? ui.inspectorTab : null;
+  const selection = panel === 'files' || panel === 'changes' ? activeFileSelection() : null;
+  const activeFile = panel === 'changes' && ui.diffPath
+    ? { path: ui.diffPath, dirty: true, ...(selection ? { selection } : {}) }
+    : panel === 'files' && ui.filePath
+      ? { path: ui.filePath, lines: ui.fileLines ? [ui.fileLines.start, ui.fileLines.end] : null, ...(selection ? { selection } : {}) }
+      : null;
+  return panel || activeFile ? { activePanel: panel, activeFile } : null;
+}
+
 export const engine = {
-  async send(text: string, attachments: Attachment[], scope: { workspaceRoot: string; sessionId: string | null; typeId?: string | null }) {
+  async send(text: string, attachments: Attachment[], scope: { workspaceRoot: string; sessionId: string | null; typeId?: string | null; identityId?: string | null }) {
     const settle = lastSubmission.start(snapshot.value, scope, text, attachments);
+    const uiFocus = currentUiFocus();
+    const identityId = scope.identityId !== undefined ? scope.identityId : activeIdentityId(scope.workspaceRoot, scope.sessionId);
     try {
-      const displayed = await invoke<string | null>('send_prompt', { ...scope, text, ...attachmentPayload(attachments, snapshot.value?.model?.acceptsImages) });
+      const displayed = await invoke<string | null>('send_prompt', { ...scope, identityId, text, uiFocus, ...attachmentPayload(attachments, snapshot.value?.model?.acceptsImages, snapshot.value?.model) });
       settle?.(displayed ?? undefined);
+      if (identityId) void recordIdentityTurn(scope.workspaceRoot, scope.sessionId, identityId, displayed ?? text);
       return true;
     } catch (error) {
       settle?.();
@@ -372,7 +410,7 @@ export const engine = {
       await invoke("send_to_worker", {
         workspaceRoot: scope.workspaceRoot,
         text,
-        ...attachmentPayload(attachments, snapshot.value?.model?.acceptsImages),
+        ...attachmentPayload(attachments, snapshot.value?.model?.acceptsImages, snapshot.value?.model),
       });
       return true;
     } catch (error) {
@@ -456,11 +494,13 @@ export const engine = {
       showToast(`Could not open the save dialog: ${error}`);
     }
   },
-  /** Confirm before undoing; only report success after the engine accepts the undo. `regenerate`
-   * words the confirmation for undoing so the same prompt can be sent again. */
-  async undoTurn(edit?: { missingImages: number; stillCurrent: () => boolean; regenerate?: boolean }): Promise<boolean> {
+  /** Confirm before undoing, then undo. Resolves to the engine's reply, or `null` when nothing was
+   * undone or the engine's answer is already shown by the model's Undo toast. Refusals before the
+   * request are the only toast here. `regenerate` words the confirmation for undoing so the same
+   * prompt can be sent again. */
+  async undoTurn(edit?: { missingImages: number; stillCurrent: () => boolean; regenerate?: boolean }): Promise<UndoReply | null> {
     const current = snapshot.value;
-    if (!current?.workspace) return false;
+    if (!current?.workspace) return null;
     const { sessionId } = current;
     const workspaceRoot = current.workspace.root;
     const regenerate = !!edit?.regenerate;
@@ -476,19 +516,23 @@ export const engine = {
         cancelLabel: 'Cancel',
       },
     ).catch(() => false);
-    return confirmed && (!edit || edit.stillCurrent()) && await call('undo_turn', { workspaceRoot, sessionId });
+    if (!confirmed || (edit && !edit.stillCurrent())) return null;
+    const reply = await invoke<any>('undo_turn', { workspaceRoot, sessionId }).catch((error) => {
+      showToast(String(error));
+      return null;
+    });
+    return reply ? (reply as UndoReply) : null;
   },
   /** Add guidance to the running turn; Dial reads it at its next step. */
   steer: (text: string, scope: { workspaceRoot: string; sessionId: string | null; typeId?: string | null }) => call("steer", { ...scope, text }),
   /** Send the last prompt again after its turn failed. */
-  retryTurn: () => call("retry_turn"),
+  retryTurn: () => call("retry_turn", { identityId: activeIdentityId(), uiFocus: currentUiFocus() }),
   /** Summarize the conversation so far to free context. */
   compact: () => call("compact_session"),
   /** Start voice mode, or talk again while it waits. */
-  voiceStart: () => call("voice_start"),
+  voiceStart: () => call("voice_start", { identityId: activeIdentityId(), uiFocus: currentUiFocus() }),
   /** Talk over the reply being read, or stop recording. */
-  voiceTap: () => call("voice_tap"),
-  /** Stop the turn voice mode started from a misheard request; voice then waits for a tap. */
+  voiceTap: () => call("voice_tap", { identityId: activeIdentityId(), uiFocus: currentUiFocus() }),
   voiceCancel: () => call("voice_cancel"),
   voiceMute: (muted: boolean) => call("voice_mute", { muted }),
   voiceStop: () => call("voice_stop"),

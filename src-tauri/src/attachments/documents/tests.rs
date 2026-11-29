@@ -5,6 +5,7 @@ fn pasted(name: &str, bytes: &[u8]) -> Document {
         name: name.into(),
         path: None,
         data: Some(STANDARD.encode(bytes)),
+        prepare: None,
     }
 }
 
@@ -21,6 +22,7 @@ fn mixed_sources_are_readable_by_the_paths_in_the_actual_send_request() {
             name: "résumé.pdf".into(),
             path: Some(source.to_str().unwrap().into()),
             data: None,
+            prepare: None,
         },
         pasted("../../résumé.pdf", pdf),
         pasted("keep @secrets `x`", &binary),
@@ -31,7 +33,10 @@ fn mixed_sources_are_readable_by_the_paths_in_the_actual_send_request() {
         text,
         images: vec![],
         inline_images: vec![],
+        media: Vec::new(),
         type_context: None,
+        client_context: None,
+        identity_context: None,
     }
     .request();
     assert_eq!(method, "send");
@@ -73,21 +78,25 @@ fn invalid_batches_leave_no_partial_copies() {
             name: "folder".into(),
             path: Some(root.path().to_str().unwrap().into()),
             data: None,
+            prepare: None,
         },
         Document {
             name: "too-large".into(),
             path: Some(source.path().to_str().unwrap().into()),
             data: None,
+            prepare: None,
         },
         Document {
             name: "malformed".into(),
             path: None,
             data: Some("?".into()),
+            prepare: None,
         },
         Document {
             name: "ambiguous".into(),
             path: Some("file".into()),
             data: Some(String::new()),
+            prepare: None,
         },
     ] {
         assert!(stage(root.path(), String::new(), vec![pasted("good", b"ok"), doc]).is_err());
@@ -103,4 +112,33 @@ fn invalid_batches_leave_no_partial_copies() {
         !text.trim().is_empty() && batch.is_some(),
         "files alone make a valid prompt"
     );
+}
+
+#[test]
+fn native_media_is_staged_for_the_send_request_not_prepared() {
+    let root = tempfile::tempdir().unwrap();
+    let mut clip = pasted("memo.wav", b"RIFF....WAVE");
+    clip.prepare = Some(Prepare::Native);
+    let mut odd = pasted("clip.mkv", b"matroska");
+    odd.prepare = Some(Prepare::Native);
+    let staged = stage_prepared(root.path(), "Listen".into(), vec![clip, odd], None).unwrap();
+    assert_eq!(staged.media.len(), 1, "mkv is not a native type");
+    assert!(staged.media[0].ends_with(".wav"));
+    assert_eq!(fs::read(root.path().join(&staged.media[0])).unwrap(), b"RIFF....WAVE");
+    assert!(staged.text.contains(&format!("`{}`", staged.media[0])));
+    assert!(staged.frames.is_empty());
+    let (_, _, params) = crate::engine::Command::Send {
+        text: staged.text,
+        images: vec![],
+        inline_images: vec![],
+        media: staged.media.clone(),
+        type_context: None,
+        client_context: None,
+        identity_context: None,
+    }
+    .request();
+    assert_eq!(params["media"], serde_json::json!(staged.media));
+    let mut later = pasted("memo.wav", b"x");
+    later.prepare = Some(Prepare::Native);
+    assert_eq!(later.without_native().prepare, Some(Prepare::Frames));
 }

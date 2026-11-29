@@ -58,9 +58,10 @@ function escape(text: string) {
 }
 
 /** Highlighted code by language and text. A streamed answer is re-rendered about once a frame, and
- * highlighting its finished code blocks again each time was the costliest part of that. */
+ * highlighting its finished code blocks again each time was the costliest part of that. Bounded by
+ * size alone: a long conversation holds many small blocks, and a count limit below that number
+ * made every return to it highlight them all again. */
 const highlighted = new Map<string, { html: string | null; bytes: number }>();
-const HIGHLIGHT_CACHE = 300;
 const HIGHLIGHT_CACHE_BYTES = 4 * 1024 * 1024;
 const MAX_HIGHLIGHT_BYTES = 128 * 1024;
 let highlightedBytes = 0;
@@ -89,7 +90,7 @@ export function highlight(code: string, lang: string): string | null {
   if (bytes <= HIGHLIGHT_CACHE_BYTES) {
     highlighted.set(key, { html, bytes });
     highlightedBytes += bytes;
-    while (highlighted.size > HIGHLIGHT_CACHE || highlightedBytes > HIGHLIGHT_CACHE_BYTES) {
+    while (highlightedBytes > HIGHLIGHT_CACHE_BYTES) {
       const oldestKey = highlighted.keys().next().value;
       if (oldestKey === undefined) break;
       const oldest = highlighted.get(oldestKey);
@@ -100,11 +101,16 @@ export function highlight(code: string, lang: string): string | null {
   return html;
 }
 
-/** A code block with a header (`label`, default the language, and a copy button). `plain` skips
- * highlighting, for a block that is still being written. */
-export function codeBlock(code: string, lang: string, label = lang.trim() || "text", plain = false, lineAnchors = false): string {
-  const body = (plain ? null : highlight(code, lang)) ?? `<pre class="plain"><code>${lineAnchors
+/** The code surface, separate from its header and scroll viewport so live updates can replace
+ * its markup without replacing the element the reader is scrolling. */
+export function codeSurface(code: string, lang: string, plain = false, lineAnchors = false): string {
+  return (plain ? null : highlight(code, lang)) ?? `<pre class="plain"><code>${lineAnchors
     ? code.split("\n").map(line => `<span class="line">${escape(line)}</span>`).join("\n") : escape(code)}</code></pre>`;
+}
+
+/** A captioned block for rendered Markdown. */
+export function codeBlock(code: string, lang: string, label = lang.trim() || "text", plain = false, lineAnchors = false): string {
+  const body = codeSurface(code, lang, plain, lineAnchors);
   return `<div class="code-block"><div class="code-head"><span>${escape(label)}</span><button type="button" class="copy" data-copy>Copy</button></div>${body}</div>`;
 }
 

@@ -151,13 +151,13 @@ const result = computed(() => {
   box-shadow: inset 0 0 0 1.5px var(--text-faint);
 }
 .label {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 560;
   white-space: nowrap;
 }
 .target {
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
 }
 .chevron {
@@ -178,7 +178,7 @@ const result = computed(() => {
   display: flex;
   gap: 8px;
   padding-left: 16px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-faint);
 }
 .failed .result {
@@ -193,9 +193,13 @@ const result = computed(() => {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* Padded to a 27px target; the negative margin keeps the row's height. */
 .result .ask {
   flex: none;
   align-self: flex-start;
+  margin: -4px -6px -4px 0;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
   color: var(--text-muted);
   text-decoration: underline;
   text-underline-offset: 2px;

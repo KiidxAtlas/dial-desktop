@@ -50,7 +50,24 @@ test('picked and pasted images send their preview bytes in order; only documents
   }
   assert.throws(() => attachmentPayload(draft, false), /choose a vision-capable model/i);
   assert.deepEqual(attachmentPayload(draft.slice(2), false), { documents, images: [], inlineImages: [] });
+  const clip = { key: 'c', name: 'Demo.MP4', url: null, path: '/Demo.MP4', data: null };
+  const memo = { key: 'm', name: 'memo.m4a', url: null, path: null, data: 'AP8=' };
+  assert.deepEqual(attachmentPayload([clip, memo], true).documents.map(d => d.prepare), ['frames', 'transcript']);
+  assert.deepEqual(attachmentPayload([clip], false).documents.map(d => d.prepare), ['transcript'], 'no frames for a model without vision');
+  assert.deepEqual(attachmentPayload([{ ...clip, skipMedia: true }], true).documents, [{ name: 'Demo.MP4', path: '/Demo.MP4', data: null }]);
   for (const url of ['file:///photo.png', 'data:image/png;base64,']) {
     assert.throws(() => attachmentPayload([{ ...draft[0], url }], true), /attach it again/i);
   }
+});
+
+test('video and audio go natively only to a model that takes that kind', () => {
+  const docs = (native, acceptsImages = true) => attachmentPayload([
+    { key: 'a', name: 'clip.mp4', url: null, path: '/x/clip.mp4', data: null },
+    { key: 'b', name: 'memo.m4a', url: null, path: '/x/memo.m4a', data: null },
+    { key: 'c', name: 'old.mkv', url: null, path: '/x/old.mkv', data: null },
+    { key: 'd', name: 'skip.wav', url: null, path: '/x/skip.wav', data: null, skipMedia: true },
+  ], acceptsImages, native).documents.map(d => d.prepare);
+  assert.deepEqual(docs({ acceptsAudio: true, acceptsVideo: true }), ['native', 'native', 'frames', undefined]);
+  assert.deepEqual(docs({ acceptsAudio: true, acceptsVideo: false }), ['frames', 'native', 'frames', undefined]);
+  assert.deepEqual(docs(undefined, false), ['transcript', 'transcript', 'transcript', undefined]);
 });

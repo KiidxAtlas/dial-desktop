@@ -29,19 +29,34 @@ watch(() => props.label, () => {
   ], { duration: 180, easing: "ease-out" });
 }, { flush: "post" });
 
-// Keep animation updates local so they don't revisit the transcript's rows.
+// Keep animation updates local so they don't revisit the transcript's rows. The glyph steps
+// eight times a second; where it stands still (reduced motion, or waiting on the user) only the
+// elapsed time changes, so one update a second is enough.
 const GLYPHS = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 const frame = ref(0);
 const elapsed = ref(0);
-let timer: ReturnType<typeof setInterval>;
-onMounted(() => {
-  const started = Date.now();
+// Read in `onMounted`: there is no window to ask while the transcript renders on a server.
+let still: MediaQueryList | undefined;
+const started = Date.now();
+let timer: ReturnType<typeof setInterval> | undefined;
+function tick() {
+  clearInterval(timer);
+  const animated = !still?.matches && !props.waiting;
   timer = setInterval(() => {
-    frame.value = (frame.value + 1) % GLYPHS.length;
+    if (animated) frame.value = (frame.value + 1) % GLYPHS.length;
     elapsed.value = Math.floor((Date.now() - started) / 1000);
-  }, 120);
+  }, animated ? 120 : 1000);
+}
+watch(() => props.waiting, () => { if (still) tick(); });
+onMounted(() => {
+  still = matchMedia("(prefers-reduced-motion: reduce)");
+  tick();
+  still.addEventListener("change", tick);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  still?.removeEventListener("change", tick);
+});
 
 const elapsedLabel = computed(() => {
   const s = elapsed.value;
@@ -82,7 +97,7 @@ const elapsedLabel = computed(() => {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 18px;
-  font-size: 14px;
+  font-size: var(--text-md);
 }
 .glyph {
   width: 14px;
@@ -105,16 +120,16 @@ const elapsedLabel = computed(() => {
 }
 .hint {
   font-variant-numeric: tabular-nums;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-faint);
 }
 .metric {
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 .meta {
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
 }

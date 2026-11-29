@@ -9,7 +9,7 @@ import { engine, folders, openExternal, sessionToolsApi, setupApi, showToast, sn
 import { workspaceGitApi, type ReviewTarget } from "./workspaceGitApi";
 import { copyText } from "./sessionActions";
 import { addToPrompt } from "./workspace";
-import { applySaved, engineCall, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand } from "./engineTools";
+import { applySaved, engineCall, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand, type SessionScope } from "./engineTools";
 import { openSession, startRename } from "./sessionActions";
 import { editQueued, queueFor, removeQueued } from "./queue";
 import { showPanel, showSidebar } from "./workspace";
@@ -17,6 +17,7 @@ import { ui, type SettingsTab } from "./ui";
 import { saveSchedule, typedSchedule } from "./schedules";
 import { collabView, contextView, costView, statusView } from "./commandViews";
 import type { OpenSnapshot } from "./types";
+import { undoText } from "./undoReport";
 
 // ── The command panel ─────────────────────────────────────────────────────────
 
@@ -46,10 +47,11 @@ async function call(
   params: Record<string, unknown> = {},
   render?: (reply: any) => Partial<CommandResult> | null,
   root?: string,
+  scope?: SessionScope,
 ) {
   showResult({ title, busy: true });
   try {
-    const reply = await engineCall<any>(method, params, root);
+    const reply = await engineCall<any>(method, params, root, scope);
     if (commandResult.value?.title !== title) return reply;
     const shown = render ? render(reply) : { text: describe(reply) };
     if (shown === null) commandResult.value = null;
@@ -111,9 +113,15 @@ export function openTaskTerminal(task: TerminalTask, root: string) {
   showPanel("terminal");
 }
 
+const PROJECT_TERMINAL_COMMANDS = new Set(["/git", "/wt", "/changes", "/commit", "/setup", "/update", "/providers", "/peers", "/relay", "/schedule", "/learn", "/autoresearch", "/understanding", "/usage", "/code-history", "/gc", "/marketplace", "/changelog"]);
+
 export function runInTerminal(command: string) {
   const root = snapshot.value?.workspace?.root;
   if (!root) return showToast("Open a project first");
+  // This launcher starts an independent engine. Only project/global commands may use it;
+  // never let a missing method (including on an older engine) silently change the target chat.
+  const name = command.trim().split(/\s+/, 1)[0];
+  if (!PROJECT_TERMINAL_COMMANDS.has(name)) return showToast(`${name} cannot run against this conversation from a separate terminal. Run it in the owning session instead.`);
   openTaskTerminal({ kind: "slash", command: command.trim() }, root);
 }
 
@@ -169,6 +177,7 @@ export interface RunContext {
   /** Everything typed after the command name. */
   rest: string;
   args: string[];
+  rpc?: EngineCommand["rpc"];
 }
 
 type Handler = (c: RunContext) => unknown;
@@ -198,35 +207,108 @@ function toggle(name: string): Handler {
   };
 }
 
-async function sessionByPrefix(prefix: string) {
-  const page = await engineCall<{ sessions: { session_id: string; title: string }[] }>("list_sessions", { limit: 500, include_empty: true });
-  const found = page.sessions.filter((s) => s.session_id.startsWith(prefix));
-  if (found.length !== 1) throw new Error(found.length ? `${found.length} sessions start with ${prefix}; type more of the id` : `No session starts with ${prefix}`);
-  return found[0];
+async function sessionByPrefix(prefix: string, root: string) {
+  try {
+    return await engineCall<{ session_id: string }>("resolve_session", { prefix }, root);
+  } catch (error) {
+    if (!/unknown_method|unknown RPC method|does not support.*resolve_session/i.test(String(error))) throw error;
+    // Older engines can prove uniqueness only if a single reply covers the whole project.
+    const page = await engineCall<{ sessions: { session_id: string }[]; total: number; next_offset?: number | null }>("list_sessions", { limit: 500, include_empty: true }, root);
+    if (page.next_offset != null || page.sessions.length !== page.total) throw new Error("Update the engine to open a session by prefix in this project, or select it in the sidebar.");
+    const found = page.sessions.filter(s => s.session_id.startsWith(prefix));
+    if (found.length !== 1) throw new Error(found.length ? "Session id prefix is ambiguous; use a longer id" : `No session starts with ${prefix}`);
+    return found[0];
+  }
 }
 
-async function sideAnswer(title: string) {
-  // The answer streams in the engine; poll its latest answer until it settles.
-  let last = "";
-  for (let i = 0; i < 240 && commandResult.value?.title === title; i++) {
+/** The side answer one `/btw` run follows. Engine thread ids restart at "1" in every session, so the
+ *  identity is the workspace and session that asked, plus the thread id, the exchange slot it will be
+ *  saved at, its question, and the thread's anchor (the session branch it was asked from). */
+interface SideTarget { root: string; session: string | null; thread: string; index: number; question: string; anchor: string | null }
+interface SideListReply {
+  threads?: { id: string; anchor?: string | null; exchanges?: { question: string; answer: string; outcome: string }[] }[];
+  streaming?: { thread_id: string; question: string; answer: string } | null;
+}
+
+/** Bumped by each accepted `/btw`; a poller stops once a newer one has started. */
+let sideRun = 0;
+
+/** The target of an accepted `ask`, from its reply's projection; null when the reply names none. */
+function sideTarget(snap: OpenSnapshot, reply: any): SideTarget | null {
+  const live = reply?.state?.streaming as SideListReply["streaming"];
+  if (typeof live?.thread_id !== "string" || typeof live?.question !== "string") return null;
+  const thread = (reply.state.threads as SideListReply["threads"])?.find((t) => t.id === live.thread_id);
+  if (!Array.isArray(thread?.exchanges)) return null;
+  return {
+    root: snap.workspace.root,
+    session: snap.sessionId ?? null,
+    thread: live.thread_id,
+    index: thread.exchanges.length,
+    question: live.question,
+    anchor: thread.anchor ?? null,
+  };
+}
+
+/** Whether `session` in `root` is still the one shown. */
+function sideShown(root: string, session: string | null) {
+  const now = snapshot.value;
+  return now?.workspace?.root === root && (now.sessionId ?? null) === session;
+}
+
+/** Whether the session that asked is still the one shown. */
+function sideIsCurrent(target: SideTarget) {
+  return sideShown(target.root, target.session);
+}
+
+/** How a saved exchange reads in the panel; the engine's own wording for non-answers. */
+const SIDE_OUTCOME_TEXT: Record<string, (answer: string) => string> = {
+  answered: (answer) => answer,
+  cancelled: (answer) => `cancelled; partial answer:\n${answer}`,
+  interrupted: (answer) => `interrupted; partial answer:\n${answer}`,
+  failed: (answer) => `error: ${answer}`,
+};
+
+/** Follows one `/btw` until its own exchange is saved. There is no poll cap: a long answer keeps
+ *  streaming, and the run ends on its saved exchange, a dropped job, a failed poll, or a newer
+ *  run/another session, which says so in the panel instead of leaving it busy. */
+async function sideAnswer(title: string, run: number, target: SideTarget) {
+  const live = () => sideRun === run && commandResult.value?.title === title;
+  const leave = () => {
+    if (live()) showResult({ title, text: "Switched to another session. This side answer stays with the session that asked; open that session to see it." });
+  };
+  let unseen = 0;
+  for (;;) {
     await new Promise((r) => setTimeout(r, 1000));
+    if (!live()) return;
+    if (!sideIsCurrent(target)) return leave();
     try {
-      const reply = await engineCall<any>("side_thread", { action: "answer" });
-      const answer = typeof reply.answer === "string" ? reply.answer : textOf(reply.answer);
-      if (commandResult.value?.title !== title) return;
-      const done = !!answer && answer === last;
-      showResult({ title, busy: !done, text: answer || "Thinking…", data: reply });
-      if (done) return;
-      last = answer;
+      const state = await engineCall<SideListReply>("side_thread", { action: "list" }, target.root, { sessionId: target.session });
+      if (!live()) return;
+      if (!sideIsCurrent(target)) return leave();
+      const thread = state.threads?.find((t) => t.id === target.thread);
+      if (!thread) return showResult({ title, error: "This side thread is no longer in the session that asked; ask again." });
+      if ((thread.anchor ?? null) !== target.anchor) return showResult({ title, error: "This side thread belongs to another conversation; ask again." });
+      const exchange = thread.exchanges?.[target.index];
+      if (exchange) {
+        if (exchange.question !== target.question) return showResult({ title, error: "The saved side answer does not match this question." });
+        return showResult({ title, text: SIDE_OUTCOME_TEXT[exchange.outcome]?.(exchange.answer) ?? exchange.answer, data: exchange });
+      }
+      const streaming = state.streaming;
+      const mine = streaming?.thread_id === target.thread && streaming?.question === target.question;
+      // The job can finish between polls before its exchange is drained; a few misses mean it was dropped.
+      unseen = mine ? 0 : unseen + 1;
+      if (unseen >= 5) return showResult({ title, error: "The side answer ended without being saved. /btw threads lists what was kept." });
+      showResult({ title, busy: true, text: mine && streaming?.answer ? streaming.answer : "Thinking…", data: state });
     } catch (error) {
-      const text = readable(error);
-      if (!/not.?found|no answer|none/i.test(text)) return showResult({ title, error: text });
+      if (!live()) return;
+      if (!sideIsCurrent(target)) return leave();
+      return showResult({ title, error: readable(error) });
     }
   }
 }
 
 /** Side questions as rows; an answered one can become its own session. */
-function sideThreads() {
+function sideThreads(snap: OpenSnapshot) {
   const title = "Side questions";
   return call(title, "side_thread", { action: "list" }, (r) => {
     const threads: any[] = r.threads ?? [];
@@ -244,7 +326,7 @@ function sideThreads() {
         };
       }),
     };
-  });
+  }, snap.workspace.root, { sessionId: snap.sessionId ?? null });
 }
 
 async function promoteSide(threadId: string) {
@@ -419,9 +501,12 @@ export function shareView() {
 }
 
 /** Saved project understanding (`dial understanding`): architecture, findings and gaps; no model runs. */
-export function understandingView(query = "") {
+export function understandingView(query = "", root?: string) {
   ui.settingsOpen = false;
-  return sheet(query ? `Understanding · ${query}` : "How this project fits together", () => setupApi.report<any>("understanding", { target: query || undefined }), (r) => {
+  const work = root
+    ? () => engineCall<any>("project_understanding", query ? { query } : {}, root)
+    : () => setupApi.report<any>("understanding", { target: query || undefined });
+  return sheet(query ? `Understanding · ${query}` : "How this project fits together", work, (r) => {
     if (typeof r === "string") return { text: r };
     const a = r.architecture ?? {};
     const lines = [a.summary, r.indexed_files != null ? `${r.indexed_files} files indexed · ${r.saved_findings ?? 0} saved findings${r.coverage_partial ? " · partial" : ""}` : ""].filter(Boolean);
@@ -436,9 +521,12 @@ export function understandingView(query = "") {
 }
 
 /** Learned recipes and observed tool outcomes (`dial experience`); no model runs. */
-export function experienceView() {
+export function experienceView(root?: string) {
   ui.settingsOpen = false;
-  return sheet("Learned recipes and outcomes", () => setupApi.report<any>("experience"), (r) => {
+  const work = root
+    ? () => engineCall<any>("project_experience", {}, root)
+    : () => setupApi.report<any>("experience");
+  return sheet("Learned recipes and outcomes", work, (r) => {
     if (typeof r === "string") return { text: r };
     const entries: any[] = r.entries ?? [], outcomes: any[] = r.tool_outcomes ?? [];
     if (!entries.length && !outcomes.length) return { text: `Nothing learned for this project yet. Dial records recipes and failures as it works.\n\n${r.scope ?? ""}`.trim() };
@@ -750,7 +838,7 @@ const HANDLERS: Record<string, Handler> = {
     const turns = Number(args[0] ?? 1);
     if (!(turns >= 1)) return usage("undo", "[n|files]");
     if (!(await confirm(`Restore the files the last ${turns === 1 ? "turn" : `${turns} turns`} changed and drop ${turns === 1 ? "it" : "them"} from the conversation?`, "Undo", "Undo"))) return;
-    return call("Undo", "undo", { turns }, (r) => ({ text: r.dropped ? `Undid ${r.dropped} turn${r.dropped === 1 ? "" : "s"}.${r.note ? `\n${r.note}` : ""}` : "Nothing to undo." }));
+    return call("Undo", "undo", { turns }, (r) => ({ text: undoText(r) }));
   },
   rollback: () => { ui.diffPath = null; showPanel("changes"); },
   "review-file": ({ args }) => {
@@ -783,7 +871,7 @@ const HANDLERS: Record<string, Handler> = {
     if (what === "branch") return HANDLERS.branch({ snap, name: "branch", rest: after(rest, 1), args: args.slice(1) });
     if (what === "label") return HANDLERS.label({ snap, name: "label", rest: after(rest, 1), args: args.slice(1) });
     try {
-      const s = await sessionByPrefix(what);
+      const s = await sessionByPrefix(what, snap.workspace.root);
       void engine.resume(s.session_id, snap.workspace.root);
     } catch (error) {
       showToast(readable(error));
@@ -827,11 +915,20 @@ const HANDLERS: Record<string, Handler> = {
     return call("Message worker", "task_message", { id: args[0], text }, () => ({ text: `Sent to ${args[0]}.` }));
   },
   cancel: ({ args }) => (args[0] ? call("Cancel worker", "task_cancel", { id: args[0] }, () => ({ text: `Cancelled ${args[0]}.` })) : usage("cancel", "<id>")),
-  btw: async ({ rest }) => {
+  btw: async ({ snap, rest }) => {
     const question = rest.trim();
-    if (!question) return sideThreads();
+    if (!question) return sideThreads(snap);
     const title = `By the way: ${question.slice(0, 60)}`;
-    if (await call(title, "side_thread", { action: "ask", question }, () => ({ busy: true, text: "Thinking…" }))) await sideAnswer(title);
+    // Asked for the session on screen now, and sent only while it is still the one shown.
+    const scope = { sessionId: snap.sessionId ?? null };
+    if (!sideShown(snap.workspace.root, scope.sessionId)) {
+      return showResult({ title, text: "Switched to another session before this question was sent; nothing was asked. Ask it again in that session." });
+    }
+    const reply = await call(title, "side_thread", { action: "ask", question }, () => ({ busy: true, text: "Thinking…" }), snap.workspace.root, scope);
+    if (!reply) return;
+    const target = sideTarget(snap, reply);
+    if (!target) return showResult({ title, error: "Dial did not say which side thread this answer belongs to; update Dial to follow it." });
+    await sideAnswer(title, ++sideRun, target);
   },
   permissions: () => settingsAt("permissions"),
   goal: goalCommand(),
@@ -872,6 +969,15 @@ const HANDLERS: Record<string, Handler> = {
   extensions: ({ args }) => (args[0] === "skills" ? settingsAt("skills") : settingsAt("extensions")),
 
   // Reports.
+  changelog: ({ snap, rest }) => call("Engine changelog", "changelog", { args: rest.trim() }, (r) => ({
+    text: (r.entries as { markdown: string }[]).map((entry) => entry.markdown).join("\n\n"),
+  }), snap.workspace.root),
+  dump: ({ snap, rest }) => {
+    const kind = rest.trim();
+    if (kind && kind !== "all" && kind !== "anon") return usage("dump", "[all|anon]");
+    return call("Session dump", "session_diagnostic", { session_id: snap.sessionId, action: kind ? `dump_${kind}` : "dump" }, r => ({ text: r.message }), snap.workspace.root);
+  },
+  trace: ({ snap, rest }) => rest.trim() ? usage("trace", "") : call("Session trace", "session_diagnostic", { session_id: snap.sessionId, action: "trace" }, r => ({ rows: [{ title: "This session’s trace", actions: [{ label: "Open trace", run: () => openExternal(r.url) }] }] }), snap.workspace.root),
   usage: ({ args }) => (args[0] === "reset" ? runInTerminal(`/usage ${args.join(" ")}`) : settingsAt("usage")),
   stats: ({ args }) => (args[0] && !args[0].startsWith("--") ? call(`Stats · ${args[0]}`, "stats", { range: args[0] }, (r) => ({ text: describe({ overall: r.report?.overall, by_model: r.report?.by_model }) })) : settingsAt("usage")),
   policy: () => call("Request policy", "policy", {}, (r) => ({ text: textOf(r) })),
@@ -953,8 +1059,12 @@ const HANDLERS: Record<string, Handler> = {
     if ((args[0] === "base" || args[0] === "commit") && args[1]) return aiReviewView({ kind: args[0], value: args[1] }, args.slice(2).join(" "));
     return aiReviewView({ kind: "uncommitted" }, rest);
   },
-  understanding: ({ args, rest }) => (args[0] === "build" ? runInTerminal(`/understanding ${rest}`) : understandingView(rest.trim())),
-  experience: () => experienceView(),
+  understanding: ({ snap, args, rest, rpc }) => (args[0] === "build"
+    ? runInTerminal(`/understanding ${rest}`)
+    : understandingView(rest.trim(), rpc?.surface === "method" && rpc.method === "project_understanding" ? snap.workspace.root : undefined)),
+  experience: ({ snap, args, rpc }) => (args[0] === "ledger"
+    ? runInTerminal("/experience ledger")
+    : experienceView(rpc?.surface === "method" && rpc.method === "project_experience" ? snap.workspace.root : undefined)),
   // `/wt list` is a sheet; creating, switching and removing worktrees stay in the terminal.
   wt: ({ args, rest }) => (args[0] && args[0] !== "list" ? runInTerminal(`/wt ${rest}`) : worktreesView()),
 };
@@ -993,7 +1103,8 @@ export function runTyped(snap: OpenSnapshot, name: string, rest: string, list: E
   const handler = HANDLERS[name];
   const surface = surfaceOf(name, list);
   try {
-    if (handler && (surface !== "terminal" || DESKTOP_TERMINAL.has(name))) return void Promise.resolve(handler({ snap, name, rest, args: words(rest) })).catch((e) => showToast(readable(e)));
+    const rpc = list.find((c) => c.kind === "builtin" && c.name === name)?.rpc;
+    if (handler && (surface !== "terminal" || DESKTOP_TERMINAL.has(name))) return void Promise.resolve(handler({ snap, name, rest, args: words(rest), rpc })).catch((e) => showToast(readable(e)));
     if (surface === "terminal") return runInTerminal(`/${name} ${rest}`);
     if (fallback) return fallback();
     // `/exit`, `/draft`…: the desktop does these with its own controls.

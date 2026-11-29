@@ -156,6 +156,9 @@ export interface ModelInfo {
   thinkingSettable: boolean;
   /** Whether the model takes image attachments; `null` while unknown. */
   acceptsImages: boolean | null;
+  /** Whether audio and video go to the model as files instead of frames and a transcript. */
+  acceptsAudio?: boolean;
+  acceptsVideo?: boolean;
 }
 
 export interface MemoryFit {
@@ -175,6 +178,9 @@ export interface ModelOption {
   contextWindow: number | null;
   reasoning: boolean;
   vision: boolean;
+  /** Native audio and video input. */
+  audio?: boolean;
+  video?: boolean;
   /** The main model, a favorite, a profile or a role in the user's Dial config. */
   configured: boolean;
   local: boolean;
@@ -218,6 +224,8 @@ export type Attachment = {
   key: string;
   name: string;
   url: string | null;
+  /** Video or audio the user chose to send without frames and transcript. */
+  skipMedia?: boolean;
 } & ({ path: string; data: null } | { path: null; data: string });
 
 /** Request-local telemetry; older engines can run a turn without reporting any. */
@@ -254,6 +262,7 @@ export interface Snapshot {
   canSend: boolean;
   sessions: Session[];
   entries: Entry[];
+  turnFiles?: Record<number, TurnFiles>;
   approvals: Approval[];
   question: Question | null;
   plan: Task[];
@@ -263,6 +272,8 @@ export interface Snapshot {
   context: ContextView | null;
   voice: VoiceView;
 }
+
+export interface TurnFiles { paths: string[]; incomplete: string | null }
 
 export type VoicePhase = "off" | "starting" | "listening" | "thinking" | "speaking" | "paused";
 

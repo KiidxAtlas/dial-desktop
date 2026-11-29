@@ -1,6 +1,6 @@
 [package]
 name = "dial-desktop"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 license = "MIT"
 description = "Native desktop interface for the Dial coding agent"
@@ -21,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 # The only link to Dial: the versioned `dial rpc` wire protocol through its Rust client. Pinned to
 # a commit of Dial's main branch; bump `rev` deliberately. To develop against a local Dial checkout,
 # see "Developing against a local Dial" in README.md.
-dial-client = { git = "https://github.com/KiidxAtlas/dial.git", rev = "4766540c1ddd81d446223edb0ea5bc7fe5d3602a" }
+dial-client = { git = "https://github.com/KiidxAtlas/dial.git", rev = "8a76395900a74fb592c0ccf5e071fc94713971d3" }
 tauri = { version = "2", features = ["unstable", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"

@@ -648,7 +648,7 @@ onMounted(() => {
   margin-left: auto;
   padding-left: 4px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--warning);
 }
 .git-A,
@@ -669,7 +669,7 @@ onMounted(() => {
 .icon-btn.contents {
   width: auto;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 500;
 }
 .row.hit {
@@ -681,7 +681,7 @@ onMounted(() => {
   padding: 3px 6px;
 }
 .hit-where {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
 }
 .hit-text {
@@ -740,7 +740,7 @@ onMounted(() => {
   height: 24px;
   padding-right: 6px;
   border-radius: 5px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
   text-align: left;
 }
@@ -797,7 +797,7 @@ onMounted(() => {
   padding: 10px 12px;
   background: var(--surface);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   line-height: 1.5;
   tab-size: 2;
 }

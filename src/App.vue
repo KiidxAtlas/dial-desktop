@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { connect, connecting, engine, snapshot, startupError } from "./bridge";
@@ -13,16 +13,19 @@ import { startNewSession } from "./commands";
 import { background, hasBackground, restoreImage } from "./backgrounds";
 import { markTurnAborted, syncQueue } from "./queue";
 import type { OpenSnapshot } from "./types";
+import { sidebarView, type SidebarView } from "./sidebarView";
 import Sidebar from "./components/Sidebar.vue";
 import TrashConfirmation from './components/TrashConfirmation.vue';
 import TopBar from "./components/TopBar.vue";
 import Timeline from "./components/LiveTimeline.vue";
 import Composer from "./components/Composer.vue";
+import EmptyStarters from "./components/EmptyStarters.vue";
 import Inspector from "./components/Inspector.vue";
 import Toasts from "./components/Toasts.vue";
 import Logo from "./components/Logo.vue";
 import Welcome from "./components/Welcome.vue";
-import Settings from "./components/Settings.vue";
+// Settings and the Identity editor are large and rarely open: they load when first shown.
+const Settings = defineAsyncComponent(() => import("./components/Settings.vue"));
 import Backdrop from "./components/Backdrop.vue";
 import ContextMenu from "./components/ContextMenu.vue";
 import Palette from "./components/Palette.vue";
@@ -33,13 +36,18 @@ import { startUpdateChecks } from "./updates";
 import TypeView from "./components/types/TypeView.vue";
 import Icon from "./components/Icon.vue";
 import { followTypeSession, typeScopedSnapshot } from "./savedTypes";
+const IdentityEditor = defineAsyncComponent(() => import("./components/identities/IdentityEditor.vue"));
+import { closeIdentityEditor, initIdentities, syncSessionIdentity } from "./identities";
 import { AUTO_RECONNECT_SECONDS, initialReconnect, nextReconnect } from "./autoReconnect";
 import { turnAnnouncement, type TurnView } from "./turnAnnounce";
 
 /** A type stays open while its own conversation is on screen; another session closes it. */
 watch(
   () => [snapshot.value?.workspace?.root, snapshot.value?.sessionId ?? null] as const,
-  ([root, id], [previousRoot, previousId]) => followTypeSession(root, id, previousRoot, previousId),
+  ([root, id], [previousRoot, previousId]) => {
+    followTypeSession(root, id, previousRoot, previousId);
+    syncSessionIdentity(root, id, previousRoot, previousId);
+  },
 );
 /** The type itself is in the middle, not the transcript. */
 const showingType = computed(() => !!ui.typeOpen && ui.typeMode === "type");
@@ -57,9 +65,30 @@ function openTypeComposer() {
 }
 watch(() => [ui.typeOpen, ui.typeMode], () => (typeComposerOpen.value = false));
 
+// A sheet is modal: what had focus when it opened gets it back when it closes, or the prompt box
+// when that control is gone, so the keyboard is never left on nothing.
+let beforeSheet: HTMLElement | null = null;
+watch(() => ui.settingsOpen || !!ui.identityEditorId, (open) => {
+  if (open) {
+    beforeSheet = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    return;
+  }
+  const opener = beforeSheet;
+  beforeSheet = null;
+  void nextTick(() => {
+    // Whatever closed the sheet may have moved focus itself (the model picker, the prompt box).
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body && !active.closest(".sheet-wrap, .welcome-settings")) return;
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+    else focusComposer();
+  });
+});
+
 const snap = computed(() => snapshot.value);
 /** The snapshot once a folder is open; until then the welcome screen shows. */
 const opened = computed(() => (snap.value?.workspace ? (snap.value as OpenSnapshot) : null));
+/** The sidebar's parts of it, the same object while a streaming answer changes none of them. */
+const sidebar = computed<SidebarView | null>((previous) => (opened.value ? sidebarView(opened.value, previous) : null));
 /**
  * What the conversation panes show: the open type's own conversation, never another chat's that
  * happens to be on screen until the type has one.
@@ -84,6 +113,11 @@ const empty = computed(() => !!opened.value && !opened.value.historyLoading && !
 const showBackdrop = computed(
   () => hasBackground.value && !showingType.value && (background.placement === "always" || empty.value),
 );
+/** A new session on screen: the prompt box sits under the project's name, the starters below it. */
+const fresh = computed(() => {
+  const snap = viewed.value;
+  return !!snap && !showingType.value && !snap.historyLoading && !snap.entries.length && !snap.turnRunning;
+});
 
 // A fresh, empty session starts with the side panel out of the way: Plan and Changes have nothing
 // to show yet. It comes back on its own once Dial makes a plan or edits a file, unless you opened
@@ -347,6 +381,9 @@ function onKey(event: KeyboardEvent) {
   } else if (event.key === "Escape" && !event.isComposing && ui.settingsOpen) {
     event.preventDefault();
     ui.settingsOpen = false;
+  } else if (event.key === "Escape" && !event.isComposing && ui.identityEditorId) {
+    event.preventDefault();
+    closeIdentityEditor();
   } else if (event.key === "Escape" && !event.isComposing && inspectorFloats() && !ui.menu && !ui.paletteOpen && !ui.shortcutsOpen) {
     // The narrow-window drawer covers the conversation: Esc puts it away first.
     event.preventDefault();
@@ -391,6 +428,7 @@ onMounted(() => {
   window.addEventListener("blur", hideHints);
   window.addEventListener("focus", scanOnReturn);
   restoreImage();
+  initIdentities();
   startUpdateChecks();
   trackStop(followFullscreen(), (stop) => (stopFullscreen = stop));
   trackStop(followAgentBrowser(), (stop) => (stopFollowing = stop));
@@ -419,11 +457,11 @@ onBeforeUnmount(() => {
     :class="{ mac: opened.platform === 'macos', 'no-sidebar': !sidebarShown(), fullscreen }"
   >
     <Transition name="drawer">
-      <Sidebar v-if="sidebarShown() && !reviewing" :snap="opened" />
+      <Sidebar v-if="sidebarShown() && !reviewing && sidebar" :snap="sidebar" :inert="ui.settingsOpen || !!ui.identityEditorId" />
     </Transition>
     <!-- Settings opens as a sheet over the conversation, which stays in view (and keeps its
          scroll and draft) but takes no input until the sheet closes. -->
-    <main class="main" :inert="ui.settingsOpen" :class="{ 'has-backdrop': showBackdrop, conversing: showBackdrop && !empty, orb: !composerShown }" @pointerdown="dismissDrawer">
+    <main class="main" :inert="ui.settingsOpen || !!ui.identityEditorId" :class="{ 'has-backdrop': showBackdrop, conversing: showBackdrop && !empty, orb: !composerShown }" @pointerdown="dismissDrawer">
       <Backdrop v-if="showBackdrop" :dimmed="!empty" />
       <TopBar :snap="viewed" />
       <UpdateBanner />
@@ -454,7 +492,7 @@ onBeforeUnmount(() => {
       </div>
       <!-- Kept mounted behind an open type, so the transcript keeps its scroll. Timeline has several
            root nodes, so it is hidden through this wrapper. -->
-      <div v-show="!showingType" class="transcript">
+      <div v-show="!showingType" class="transcript" :class="{ fresh }">
         <Timeline :snap="viewed" />
       </div>
       <TypeView v-if="showingType && ui.typeOpen" :id="ui.typeOpen" :key="ui.typeOpen" :snap="viewed" />
@@ -470,11 +508,20 @@ onBeforeUnmount(() => {
           <Icon name="arrowUp" :size="19" />
         </button>
       </div>
+      <!-- After the v-if/v-else pair above, which must stay adjacent. -->
+      <EmptyStarters v-if="fresh && viewed" :snap="viewed" />
     </main>
     <Transition name="sheet">
       <div v-if="ui.settingsOpen" class="sheet-wrap" @pointerdown.self="ui.settingsOpen = false; ui.settingsTab = ''">
         <div class="sheet" role="dialog" aria-modal="true" aria-label="Settings">
           <Settings :snap="opened" />
+        </div>
+      </div>
+    </Transition>
+    <Transition name="sheet">
+      <div v-if="ui.identityEditorId" class="sheet-wrap" @pointerdown.self="closeIdentityEditor()">
+        <div class="sheet identity-sheet" role="dialog" aria-modal="true" aria-label="Edit Identity">
+          <IdentityEditor :id="ui.identityEditorId" />
         </div>
       </div>
     </Transition>
@@ -573,6 +620,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
 }
+/* A new session: the title and setup card keep their height in a short window; the starters
+   below the prompt box give way and scroll instead. */
+.transcript.fresh {
+  min-height: auto;
+}
 .disconnect {
   flex: none;
   display: flex;
@@ -626,7 +678,7 @@ onBeforeUnmount(() => {
   height: 46px;
   border-radius: 50%;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   box-shadow: 0 6px 22px rgb(0 0 0 / 0.28), 0 0 0 1px rgb(255 255 255 / 0.08) inset;
   transition: transform 120ms var(--ease), background 120ms var(--ease);
 }
