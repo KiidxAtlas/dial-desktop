@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { phaseOf, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, type RunItem, type ToolRun } from "../toolFolds";
+import { phaseOf, progressCounts, progressCountsLabel, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, type RunItem, type ToolRun } from "../toolFolds";
 import FileChips from "./FileChips.vue";
 import { entryKey } from "../ui";
 import ReceivedRow from "./ReceivedRow.vue";
@@ -35,6 +35,9 @@ const failedTools = computed(() => props.run.tools.filter((t) => t.state === "fa
 const headline = computed(() => (interrupted.value ? `Interrupted · ${runHeadline(props.run)}` : activity.value.running ? `${phaseOf(activity.value.current)}…` : runHeadline(props.run)));
 /** "8 of 12 tests passed" in the running call's progress line, as a fraction for a bar. */
 const fraction = computed(() => (activity.value.running ? progressFraction(activity.value.current.progress) : null));
+/** Test results in that line, so the bar shows passed and failed apart from what is still to run. */
+const counts = computed(() => (activity.value.running ? progressCounts(activity.value.current.progress) : null));
+const pct = (n: number, total: number) => `${(n / total) * 100}%`;
 /** At most this many pips; the rest show as a count. */
 const PIPS = 14;
 const tone = computed(() => (interrupted.value ? "unknown" : activity.value.running ? "running" : activity.value.failed ? "mixed" : activity.value.unknown ? "unknown" : "succeeded"));
@@ -89,8 +92,12 @@ const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.o
       </span>
       <span v-if="activity.failed" class="badge failed">{{ activity.failed }} failed</span>
       <span v-if="activity.unknown" class="badge">{{ activity.unknown }} unknown</span>
-      <span v-if="activity.running && fraction !== null" class="meter" aria-hidden="true"><span :style="{ width: `${Math.round(fraction * 100)}%` }" /></span>
-      <span v-if="activity.running" class="current truncate">{{ activity.current.progress || activity.current.target }}</span>
+      <span v-if="activity.running && counts" class="meter results" aria-hidden="true">
+        <span class="passed" :style="{ width: pct(counts.passed, counts.total) }" /><span class="failed" :style="{ width: pct(counts.failed, counts.total) }" />
+      </span>
+      <span v-else-if="activity.running && fraction !== null" class="meter" aria-hidden="true"><span :style="{ width: `${Math.round(fraction * 100)}%` }" /></span>
+      <span v-if="activity.running && counts" class="current truncate" :title="activity.current.progress ?? undefined">{{ progressCountsLabel(counts) }}</span>
+      <span v-else-if="activity.running" class="current truncate">{{ activity.current.progress || activity.current.target }}</span>
       <Icon class="chevron" name="chevronRight" :size="12" />
     </button>
 
@@ -235,6 +242,10 @@ const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.o
   background: var(--text-muted);
   transition: width 300ms var(--ease);
 }
+.meter.results { display: flex; }
+.meter.results span { flex: none; }
+.meter .passed { background: var(--success); }
+.meter .failed { background: var(--danger); }
 .current b { font-weight: 600; color: var(--text-muted); }
 .chevron {
   flex: none;

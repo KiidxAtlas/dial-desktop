@@ -53,9 +53,12 @@ export function keepReviews(previous: Map<number, Review[]> | undefined, next: M
   return next;
 }
 
-export function turnFilesLabel(review: Review): string {
+/** The turn's file count; `settled` of those files git no longer reports as differing from the
+ *  last commit (reverted or committed since), as the Changes panel marks them "no changes". */
+export function turnFilesLabel(review: Review, settled = 0): string {
   const n = review.files.length;
-  if (review.tracking && !review.tracking.incomplete) return n ? `${n} ${n === 1 ? 'file' : 'files'} changed` : 'No files changed';
-  if (n) return `${n} ${n === 1 ? 'file change' : 'file changes'} recorded · ${review.tracking ? 'tracking incomplete' : 'tool receipts only'}`;
+  const tail = settled ? ` · ${settled === n ? (n === 1 ? 'no longer differs' : 'none still differ') : `${settled} no longer ${settled === 1 ? 'differs' : 'differ'}`}` : '';
+  if (review.tracking && !review.tracking.incomplete) return n ? `${n} ${n === 1 ? 'file' : 'files'} changed${tail}` : 'No files changed';
+  if (n) return `${n} ${n === 1 ? 'file change' : 'file changes'} recorded${tail} · ${review.tracking ? 'tracking incomplete' : 'tool receipts only'}`;
   return review.tracking ? 'File tracking incomplete' : 'File changes not recorded';
 }

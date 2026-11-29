@@ -37,6 +37,17 @@ pub fn identities_turn_sources(
     Ok(store.turn_sources(&id))
 }
 
+/// Each link's text as the next turn sends it, for the link editor.
+#[tauri::command]
+pub fn identities_link_excerpts(
+    webview: tauri::Webview,
+    store: State<'_, Store>,
+    id: String,
+) -> Result<Vec<super::LinkExcerpt>, String> {
+    crate::app::main_only(&webview, "read identity link excerpts")?;
+    store.link_excerpts(&id)
+}
+
 #[tauri::command]
 pub fn identities_create(
     webview: tauri::Webview,

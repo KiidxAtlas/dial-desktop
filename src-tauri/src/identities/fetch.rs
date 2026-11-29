@@ -86,8 +86,26 @@ pub fn fetch_url(url: &str) -> Result<FetchedPage, String> {
 }
 
 /// Extract readable text and `<title>` from HTML without external DOM dependencies.
-pub fn extract_html(html: &str) -> FetchedPage {
-    let title = extract_title(html);
+/// When the page marks its main content or article, only that region is kept, so site
+/// navigation, promotions and footers outside it never reach the model. An `<article>` wins
+/// over `<main>` only when it holds most of main's text; otherwise it is likely a teaser card.
+pub fn extract_html(page: &str) -> FetchedPage {
+    const MIN_CONTENT: usize = 500;
+    let main = element(page, "main").map(html_text).filter(|t| t.len() >= MIN_CONTENT);
+    let article = element(page, "article").map(html_text).filter(|t| t.len() >= MIN_CONTENT);
+    let content = match (article, main) {
+        (Some(article), Some(main)) if article.len() * 2 >= main.len() => article,
+        (_, Some(main)) => main,
+        (Some(article), None) => article,
+        (None, None) => html_text(page),
+    };
+    FetchedPage {
+        title: extract_title(page),
+        content: clip_utf8(&content, MAX_EXTRACTED_BYTES),
+    }
+}
+
+fn html_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(32 * 1024));
     let bytes = html.as_bytes();
     let mut i = 0;
@@ -144,12 +162,13 @@ pub fn extract_html(html: &str) -> FetchedPage {
                             skip_until = Some("</head>");
                             continue;
                         }
-                        "nav" => {
-                            skip_until = Some("</nav>");
-                            continue;
-                        }
-                        "footer" => {
-                            skip_until = Some("</footer>");
+                        "nav" | "aside" | "footer" | "form" => {
+                            skip_until = Some(match name.as_str() {
+                                "nav" => "</nav>",
+                                "aside" => "</aside>",
+                                "footer" => "</footer>",
+                                _ => "</form>",
+                            });
                             continue;
                         }
                         "h1" => push_block(&mut out, "# "),
@@ -206,36 +225,116 @@ pub fn extract_html(html: &str) -> FetchedPage {
         i = next_lt;
     }
 
-    let cleaned = normalize_blank_lines(&out);
-    FetchedPage {
-        title,
-        content: clip_utf8(&cleaned, MAX_EXTRACTED_BYTES),
-    }
+    clean_reference_text(&normalize_blank_lines(&out))
 }
 
-/// Drop repeated prose in the model excerpt, including copies already in saved snapshots.
-/// Keep short lines and fenced examples intact; those can repeat intentionally.
-pub(super) fn deduplicate_prose(text: &str) -> String {
-    let mut seen = HashSet::new();
-    let mut fence = None;
-    text.lines()
-        .filter(|line| {
-            let line = line.trim();
-            if let Some(marker) = fence {
-                if line.starts_with(marker) && line.trim_matches(marker).trim().is_empty() {
-                    fence = None;
+fn element<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let starts = |at: usize, needle: &str| {
+        html.as_bytes()[at..].get(..needle.len()).is_some_and(|b| b.eq_ignore_ascii_case(needle.as_bytes()))
+    };
+    let is_tag_at = |at: usize, name: &str| {
+        starts(at, name) && html[at + name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+    };
+    let mut start = 0;
+    let begin = loop {
+        let at = start + find_ascii_ci(&html[start..], &open)?;
+        if is_tag_at(at, &open) {
+            break at;
+        }
+        start = at + open.len();
+    };
+    let mut depth = 0usize;
+    let mut at = begin;
+    while let Some(off) = html[at..].find('<') {
+        at += off;
+        if is_tag_at(at, &open) {
+            depth += 1;
+        } else if is_tag_at(at, &close) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&html[begin..at + html[at..].find('>').map_or(close.len(), |gt| gt + 1)]);
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Remove page chrome from reference text, including snapshots saved before extraction
+/// improved: punctuation-only lines, a navigation-like prefix before the first top-level
+/// heading, and repeated prose, headings and multi-line blocks. Fenced code stays verbatim.
+pub(super) fn clean_reference_text(text: &str) -> String {
+    const RUN: usize = 6;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = vec![true; lines.len()];
+    let mut fenced = vec![false; lines.len()];
+    let mut fence: Option<char> = None;
+    for (n, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if let Some(marker) = fence {
+            fenced[n] = true;
+            if line.starts_with(marker) && line.trim_matches(marker).trim().is_empty() {
+                fence = None;
+            }
+        } else if line.starts_with("```") || line.starts_with("~~~") {
+            fenced[n] = true;
+            fence = line.chars().next();
+        } else if !line.is_empty() && !line.chars().any(char::is_alphanumeric) && !line.starts_with('|') {
+            keep[n] = false;
+        }
+    }
+
+    // Menus before the title: drop them when the prefix is mostly short link-like lines.
+    if let Some(h1) = lines.iter().position(|l| l.starts_with("# ")) {
+        let prefix: Vec<&str> = lines[..h1].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        let short = prefix.iter().filter(|l| l.len() < 60).count();
+        if prefix.len() >= 5 && short * 10 >= prefix.len() * 7 && !fenced[..h1].contains(&true) {
+            keep[..h1].fill(false);
+        }
+    }
+
+    let norm = |n: usize| lines[n].split_whitespace().collect::<Vec<_>>().join(" ");
+    // Repeated blocks of short lines (a footer rendered twice): drop later copies, extending
+    // each match as far as the copy continues. Runs before single-line dedupe so both copies
+    // still line up.
+    let body: Vec<usize> = (0..lines.len()).filter(|&n| keep[n] && !fenced[n] && !lines[n].trim().is_empty()).collect();
+    let mut windows = std::collections::HashMap::new();
+    let mut n = 0;
+    while n + RUN <= body.len() {
+        let key: Vec<String> = body[n..n + RUN].iter().map(|&i| norm(i)).collect();
+        match windows.get(&key) {
+            Some(&first) if first + RUN <= n => {
+                let mut len = RUN;
+                while n + len < body.len() && first + len < n && norm(body[n + len]) == norm(body[first + len]) {
+                    len += 1;
                 }
-                return true;
+                for &i in &body[n..n + len] {
+                    keep[i] = false;
+                }
+                n += len;
             }
-            if line.starts_with("```") || line.starts_with("~~~") {
-                fence = line.chars().next();
-                return true;
+            _ => {
+                windows.entry(key).or_insert(n);
+                n += 1;
             }
-            line.len() < 120 || line.starts_with(['#', '|'])
-                || seen.insert(line.split_whitespace().collect::<Vec<_>>().join(" "))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        }
+    }
+
+    let mut seen = HashSet::new();
+    for n in 0..lines.len() {
+        if !keep[n] || fenced[n] {
+            continue;
+        }
+        let line = norm(n);
+        if line.len() >= 24 && !line.starts_with('|') && !seen.insert(line) {
+            keep[n] = false;
+        }
+    }
+
+    let kept: Vec<&str> = lines.iter().zip(keep).filter_map(|(l, k)| k.then_some(*l)).collect();
+    normalize_blank_lines(&kept.join("\n"))
 }
 
 fn extract_title(html: &str) -> Option<String> {
@@ -329,6 +428,8 @@ fn decode_entities(text: &str) -> String {
                 "mdash" => Some('—'),
                 "ndash" => Some('–'),
                 "hellip" => Some('…'),
+                "bull" => Some('•'),
+                "times" => Some('×'),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()

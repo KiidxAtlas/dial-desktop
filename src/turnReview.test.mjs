@@ -76,3 +76,12 @@ test("only complete coverage permits saying no files changed", () => {
   assert.equal(label({ paths: [], incomplete: "budget" }), "File tracking incomplete");
   assert.equal(label({ paths: [], incomplete: null }), "No files changed");
 });
+
+test("the file count says how many files no longer differ, matching the Changes panel", () => {
+  const entries = [user, edit("a", "/p/a", "a (+1)"), edit("b", "/p/b", "b (+1)"), answer];
+  const [review] = turnReviews(entries, false, { 0: { paths: ["a", "b"], incomplete: null } }, "/p").get(3);
+  assert.equal(turnFilesLabel(review, 1), "2 files changed · 1 no longer differs");
+  assert.equal(turnFilesLabel(review, 2), "2 files changed · none still differ");
+  const [receipts] = turnReviews(entries, false).get(3);
+  assert.equal(turnFilesLabel(receipts, 1), "2 file changes recorded · 1 no longer differs · tool receipts only");
+});

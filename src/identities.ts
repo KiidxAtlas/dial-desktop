@@ -230,6 +230,8 @@ export const identityApi = {
     }),
   fetchLink: (id: string, linkId: string) =>
     invoke<IdentityLinkFull>("identities_fetch_link", { id, linkId }),
+  /** Each link's text exactly as the next turn sends it to the model. */
+  linkExcerpts: (id: string) => invoke<{ id: string; text: string }[]>("identities_link_excerpts", { id }),
   updateLink: (id: string, linkId: string, patch: LinkPatch) =>
     invoke<IdentityLinkFull>("identities_update_link", { id, linkId, patch }),
   removeLink: (id: string, linkId: string) => invoke<void>("identities_remove_link", { id, linkId }),

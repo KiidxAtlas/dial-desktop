@@ -6,7 +6,7 @@ import { ui } from "../ui";
 import { showPanel } from "../workspace";
 import Icon from "./Icon.vue";
 
-defineProps<{ files: FileChange[] }>();
+const props = defineProps<{ files: FileChange[]; /** Paths that no longer differ from the last commit. */ settled?: Set<string> }>();
 
 const name = (path: string) => path.split(/[\\/]/).pop() || path;
 function openDiff(path: string) {
@@ -17,7 +17,14 @@ function openDiff(path: string) {
 
 <template>
   <div class="files">
-    <button v-for="file in files" :key="file.path" class="file" :title="`Show changes: ${file.path}`" @click="openDiff(file.path)">
+    <button
+      v-for="file in files"
+      :key="file.path"
+      class="file"
+      :class="{ settled: props.settled?.has(file.path) }"
+      :title="props.settled?.has(file.path) ? `${file.path} · no longer differs from the last commit` : `Show changes: ${file.path}`"
+      @click="openDiff(file.path)"
+    >
       <Icon name="file" :size="12" />
       <span class="mono truncate">{{ name(file.path) }}</span>
       <span v-if="file.added" class="added">+{{ file.added }}</span>
@@ -43,6 +50,7 @@ function openDiff(path: string) {
   transition: background 140ms var(--ease), color 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 .file:hover { background: var(--hover); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.file.settled { opacity: 0.6; }
 .file .mono { min-width: 0; font-size: 11.5px; }
 .added, .removed { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .added { color: var(--success); }

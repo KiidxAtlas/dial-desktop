@@ -5,6 +5,7 @@ import { computed, ref } from "vue";
 import { engine } from "../bridge";
 import { checksLabel, turnSummary } from "../toolFolds";
 import { turnFilesLabel, type Review } from "../turnReview";
+import { changeRows, type GitStatusView } from "../workspaceGit";
 import { ui } from "../ui";
 import { showPanel } from "../workspace";
 import CodeBlock from "./CodeBlock.vue";
@@ -14,6 +15,8 @@ import Icon from "./Icon.vue";
 const props = defineProps<{
   review: Review;
   root: string;
+  /** Current git status; files it no longer lists are marked as no longer differing. */
+  git?: GitStatusView | null;
   /** The conversation's last turn, which Undo can still take back. */
   undoable: boolean;
   /** Retained checkpoints can be offered (the engine is live and the turn list is loaded). */
@@ -31,8 +34,15 @@ const summary = computed(() => turnSummary(props.review));
 const checks = computed(() => checksLabel(summary.value));
 /** A failed check colours the card; without any check it stays neutral rather than green. */
 const tone = computed(() => (summary.value.failed ? "failed" : summary.value.passed && !summary.value.unknown ? "passed" : "plain"));
-const filesLabel = computed(() => turnFilesLabel(props.review));
 const relative = (path: string) => (path.startsWith(`${props.root}/`) ? path.slice(props.root.length + 1) : path);
+/** The turn's files that git no longer reports as changed, matching the Changes panel. */
+const settled = computed(() => {
+  const git = props.git;
+  if (!git) return new Set<string>();
+  const rows = changeRows(summary.value.files, (file) => relative(file.path.replace(/\\/g, "/")), git.files, git.repo, git.nestedRepos ?? []);
+  return new Set(rows.filter((row) => row.settled).map((row) => row.item.path));
+});
+const filesLabel = computed(() => turnFilesLabel(props.review, settled.value.size));
 
 function reviewChanges() {
   ui.diffPath = null;
@@ -67,7 +77,7 @@ function workingTree(path: string) {
         </button>
       </div>
     </div>
-    <FileChips v-if="summary.files.length" class="chips" :files="summary.files" />
+    <FileChips v-if="summary.files.length" class="chips" :files="summary.files" :settled="settled" />
     <details class="receipts" @toggle="onReceiptsToggle">
       <summary>
         <Icon class="chevron" name="chevronRight" :size="12" />

@@ -1102,7 +1102,7 @@ impl Store {
             .map(|l| {
                 let cache = base_dir.join("links").join(format!("{}.md", l.meta.id));
                 let cache_path = cache.is_file().then(|| cache.to_string_lossy().into_owned());
-                let content = bounded_excerpt(&fetch::deduplicate_prose(&l.content), MAX_RPC_ITEM_BYTES);
+                let content = bounded_excerpt(&fetch::clean_reference_text(&l.content), MAX_RPC_ITEM_BYTES);
                 crate::engine::IdentityLinkRef {
                     url: l.meta.url.clone(),
                     title: (!l.meta.title.trim().is_empty()).then(|| l.meta.title.clone()),
@@ -1209,6 +1209,28 @@ fn bounded_excerpt(text: &str, limit: usize) -> Option<String> {
     let marker = if limit > MARKER.len() { MARKER } else { "" };
     let end = text.floor_char_boundary(limit - marker.len());
     (end > 0).then(|| format!("{}{marker}", text[..end].trim_end()))
+}
+
+impl Store {
+    /// Each link's text exactly as the next turn would send it (after cleanup and the shared
+    /// excerpt budget), so the editor can show what the model receives.
+    pub fn link_excerpts(&self, id: &str) -> Result<Vec<LinkExcerpt>, String> {
+        let full = self.get(id)?;
+        let rpc = self.build_rpc_context(id).ok_or("Identity not found")?;
+        Ok(full
+            .links
+            .iter()
+            .zip(rpc.links)
+            .map(|(link, sent)| LinkExcerpt { id: link.meta.id.clone(), text: sent.content.unwrap_or_default() })
+            .collect())
+    }
+}
+
+/// A link's text as sent to the model (see `Store::link_excerpts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkExcerpt {
+    pub id: String,
+    pub text: String,
 }
 
 /// One Identity resource a turn carried (see `Store::turn_sources`).

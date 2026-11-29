@@ -15,6 +15,10 @@ engine are released separately; the engine's notes are in its own
   with their line counts, how its checks ended (or **No checks run**), **Review changes** and, for
   the last turn, **Undo turn**. **Receipts** opens the recorded edits and check output, as the
   turn review did.
+- The summary card says how many of the turn's files no longer differ from the last commit, as the
+  Changes panel marks them, and dims those files.
+- A running test command that reports results ("8 of 12 tests passed") shows passed, failed and
+  remaining counts, with passed and failed in their own colours on the bar.
 - Copy and the other message actions are dimmed under each message instead of hidden until you
   hover; the last prompt's and answer's stay at full strength.
 - The context meter by the send button always shows the share of the window in use, not only
@@ -123,8 +127,12 @@ engine are released separately; the engine's notes are in its own
 
 ### Identities
 - Active Identities share excerpt space across attached files, cached links, and enabled docs so
-  long sources no longer crowd out later ones. Link excerpts omit repeated long prose; saved
-  snapshots are unchanged. Newly fetched pages omit navigation and footer sections.
+  long sources no longer crowd out later ones.
+- A fetched link keeps only the page's article (or main content) and drops navigation, sidebars,
+  forms, related-post cards and footers. Text sent to the model also drops menus before the title,
+  repeated paragraphs and repeated footer blocks, including from snapshots saved earlier; the
+  saved snapshot itself is unchanged. A link's badge shows how much it sends, and **Edit** shows
+  the exact text the next turn sends.
 
 ### Appearance
 - Text colours meet a 4.5:1 contrast ratio on every surface they are used on. In the dark theme

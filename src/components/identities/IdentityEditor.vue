@@ -278,6 +278,7 @@ const addingLink = ref(false);
 const fetchingLinkId = ref<string | null>(null);
 const expandedLinkId = ref<string | null>(null);
 const linkDrafts = ref<Record<string, { title: string; usage: string; content: string }>>({});
+const linkSent = ref<Record<string, { text: string; bytes: number }>>({});
 
 watch(
   () => full.value?.links,
@@ -286,6 +287,18 @@ watch(
     const next: Record<string, { title: string; usage: string; content: string }> = {};
     for (const l of links) next[l.id] = { title: l.title, usage: l.usage, content: l.content };
     linkDrafts.value = next;
+    // What the model receives can differ from the saved snapshot: page chrome and repeats are
+    // removed and long links share the excerpt budget. Show the exact sent text.
+    const id = props.id;
+    identityApi
+      .linkExcerpts(id)
+      .then((sent) => {
+        if (id !== props.id) return;
+        linkSent.value = Object.fromEntries(sent.map(({ id, text }) => [id, { text, bytes: new TextEncoder().encode(text).length }]));
+      })
+      .catch(() => {
+        if (id === props.id) linkSent.value = {};
+      });
   },
   { immediate: true },
 );
@@ -891,7 +904,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
                 </button>
               </div>
               <span v-if="link.fetchError" class="status-badge err" :title="link.fetchError">Fetch failed</span>
-              <span v-else-if="link.contentBytes > 0" class="status-badge ok">Internalized · {{ formatBytes(link.contentBytes) }}</span>
+              <span v-else-if="link.contentBytes > 0" class="status-badge ok" title="Saved snapshot · text sent to the model each turn">Internalized · {{ formatBytes(link.contentBytes) }}<template v-if="linkSent[link.id]"> · sends {{ formatBytes(linkSent[link.id].bytes) }}</template></span>
               <span v-else class="status-badge">Not fetched</span>
               <button
                 type="button"
@@ -918,12 +931,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
                 <input v-model="linkDrafts[link.id].title" class="field-input flex-1" placeholder="Title" />
                 <input v-model="linkDrafts[link.id].usage" class="field-input flex-2" placeholder="How should the agent utilize this site?" />
               </div>
+              <label class="sent-label" :for="`link-content-${link.id}`">Saved snapshot · edit to change what is sent</label>
               <textarea
+                :id="`link-content-${link.id}`"
                 v-model="linkDrafts[link.id].content"
                 class="mini-area"
                 rows="7"
                 placeholder="Internalized page content (fetched automatically, or paste/edit directly)…"
               />
+              <details v-if="linkSent[link.id]" class="sent-preview">
+                <summary>Sent to the model each turn · {{ formatBytes(linkSent[link.id].bytes) }}</summary>
+                <pre class="mini-area sent-text">{{ linkSent[link.id].text || "Nothing: the snapshot is empty after cleanup." }}</pre>
+              </details>
               <div class="expand-actions">
                 <button type="button" class="btn btn-primary btn-xs" @click="saveLink(link)">Save link</button>
               </div>
@@ -1660,6 +1679,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   justify-content: flex-end;
   gap: 8px;
 }
+.sent-label { font-size: 11px; color: var(--text-muted); }
+.sent-preview > summary { cursor: pointer; font-size: 11px; color: var(--text-muted); }
+.sent-text { max-height: 240px; margin: 6px 0 0; overflow: auto; white-space: pre-wrap; }
 .btn-xs {
   height: 26px;
   padding: 0 9px;

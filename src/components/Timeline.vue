@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { conversationFindOpen } from "../commands";
 import { entryKey, focusComposer, toggle, ui } from "../ui";
-import { engine, showToast } from "../bridge";
+import { engine, showToast, workspaceChange } from "../bridge";
+import { workspaceGitApi } from "../workspaceGitApi";
+import type { GitStatusView } from "../workspaceGit";
 import { engineCall } from "../engineTools";
 import { canCompact, canRetry, canUndo, copyText, editFromHere, editLastPrompt, promptOccurrence, regenerateBlocker, regenerateLast, sentImagesFor } from '../sessionActions';
 import { draftFor } from "../drafts";
@@ -38,6 +40,21 @@ const grouping = computed<OpenSnapshot['entries']>((previous) => {
 });
 // Runs and reviews that did not change keep their objects, so a new entry redraws only its own.
 const reviews = computed<Map<number, Review[]>>((previous) => keepReviews(previous, turnReviews(grouping.value, props.snap.turnRunning, props.snap.turnFiles, props.snap.workspace.root)));
+/** Git status for the project, so each turn card can say which of its files no longer differ, as
+ *  the Changes panel does. Refreshed when a turn ends and when files change; null outside git. */
+const gitView = ref<GitStatusView | null>(null);
+let gitRequest = 0;
+async function loadGitView() {
+  const root = props.snap.workspace.root, id = ++gitRequest;
+  const view = root ? await workspaceGitApi.status(root).catch(() => null) : null;
+  if (id === gitRequest && root === props.snap.workspace.root) gitView.value = view?.repo || view?.nestedRepos?.length ? view : null;
+}
+watch([() => props.snap.workspace.root, () => props.snap.turnRunning, () => (props.snap.changes ?? []).map((c) => c.revision).join()], ([, running]) => {
+  if (!running) void loadGitView();
+}, { immediate: true });
+watch(workspaceChange, ({ root }) => {
+  if (!props.snap.turnRunning && root === props.snap.workspace.root) void loadGitView();
+});
 function forkAt(index: number, prompt: string) {
   const snap = props.snap;
   if (!snap.sessionId) return;
@@ -818,6 +835,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
           :key="review.start"
           :review="review"
           :root="snap.workspace.root"
+          :git="gitView"
           :undoable="review.start === lastUser && undoable"
           :checkpoints="!!recorded"
           @evidence="evidence"

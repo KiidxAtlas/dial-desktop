@@ -3026,6 +3026,7 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             crate::identities::identities_add_link,
             crate::identities::identities_fetch_link,
             crate::identities::identities_update_link,
+            crate::identities::identities_link_excerpts,
             crate::identities::identities_remove_link,
             crate::identities::identities_add_doc,
             crate::identities::identities_import_doc,

@@ -204,6 +204,44 @@ fn html_extractor_strips_scripts_styles_and_decodes_entities() {
 }
 
 #[test]
+fn html_extractor_keeps_the_first_article_and_skips_related_posts() {
+    let body: String = (0..40).map(|n| format!("<p>Paragraph {n} explains the source material in detail.</p>")).collect();
+    let html = format!(
+        "<html><body><header><a>Courses</a></header><main>\
+         <article><h1>Main post</h1><section><article><p>Nested quote</p></article></section>{body}</article>\
+         <article><h2>Related post</h2><p>A short teaser for another post.</p></article></main><footer>Footer</footer></body></html>"
+    );
+    let page = fetch::extract_html(&html);
+    assert!(page.content.starts_with("# Main post"));
+    assert!(page.content.contains("Nested quote"));
+    assert!(!page.content.contains("Related post"));
+    assert!(!page.content.contains("Courses"));
+    assert_eq!(page.content.matches("explains the source material").count(), 40);
+
+    // A teaser card that holds little of main's text loses to main.
+    let html = format!("<main><article><p>{}</p></article><h1>Post</h1>{body}</main>", "Teaser text for a card. ".repeat(25));
+    assert!(fetch::extract_html(&html).content.contains("# Post"));
+}
+
+#[test]
+fn reference_cleanup_removes_saved_page_chrome_but_keeps_code() {
+    let footer = "Courses\n\n- UX Design\n\n- UI Design\nAbout us\n\n- Blog\n\n- Contact us";
+    let text = format!(
+        "- Courses\n\n-\n\n- Professional diplomas\n- Blog\n- About\n- Login\n&times;\n\
+         # Title\nIntro paragraph that is long enough to count as prose.\n\
+         ```\nsame line in code\nsame line in code\n```\n\
+         ## Repeated heading section\nIntro paragraph that is long enough to count as prose.\n\
+         {footer}\n{footer}\n; ?>"
+    );
+    let cleaned = fetch::clean_reference_text(&text);
+    assert!(cleaned.starts_with("# Title"), "{cleaned}");
+    assert_eq!(cleaned.matches("Intro paragraph").count(), 1);
+    assert_eq!(cleaned.matches("same line in code").count(), 2);
+    assert_eq!(cleaned.matches("- UX Design").count(), 1);
+    assert!(!cleaned.contains("; ?>") && !cleaned.contains("&times;"));
+}
+
+#[test]
 fn url_normalizer_accepts_http_https_and_rejects_non_web_schemes() {
     assert_eq!(
         fetch::normalize_url("docs.rs/serde").unwrap(),

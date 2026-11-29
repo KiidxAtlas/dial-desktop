@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { keepRuns, phaseOf, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, toolRuns } from "./toolFolds.ts";
+import { keepRuns, phaseOf, progressCounts, progressCountsLabel, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, toolRuns } from "./toolFolds.ts";
 
 const tool = (key, label, state = "succeeded", check = false, extra = {}) =>
   ({ kind: "tool", key, label, target: key, state, check, changedPaths: [], images: [], output: null, ...extra });
@@ -68,6 +68,17 @@ test("progress lines that state a count read as a fraction", () => {
   assert.equal(progressFraction("Compiling server"), null);
   assert.equal(progressFraction("5 of 0"), null);
   assert.equal(progressFraction(null), null);
+});
+
+test("test progress separates passed, failed and remaining", () => {
+  assert.deepEqual(progressCounts("8 of 12 tests passed"), { total: 12, passed: 8, failed: 0, remaining: 4 });
+  assert.deepEqual(progressCounts("10/12 done, 1 failed"), { total: 12, passed: 9, failed: 1, remaining: 2 });
+  assert.deepEqual(progressCounts("7 passed, 2 failed (9 of 12)"), { total: 12, passed: 7, failed: 2, remaining: 3 });
+  assert.deepEqual(progressCounts("3 of 5 failed"), { total: 5, passed: 0, failed: 3, remaining: 2 });
+  assert.equal(progressCounts("step 3/10"), null);
+  assert.equal(progressCounts("9 passed of 0"), null);
+  assert.equal(progressCountsLabel(progressCounts("10/12 done, 1 failed")), "9 passed · 1 failed · 2 remaining");
+  assert.equal(progressCountsLabel(progressCounts("12 of 12 tests passed")), "12 passed");
 });
 
 test("changed files carry the line counts their calls reported", () => {
