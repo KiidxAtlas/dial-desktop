@@ -1,6 +1,7 @@
 //! Safe HTTP(S) fetching and readable text extraction for Identity reference links.
 
 use reqwest::blocking::Client;
+use std::collections::HashSet;
 use std::io::Read;
 use std::time::Duration;
 
@@ -143,6 +144,14 @@ pub fn extract_html(html: &str) -> FetchedPage {
                             skip_until = Some("</head>");
                             continue;
                         }
+                        "nav" => {
+                            skip_until = Some("</nav>");
+                            continue;
+                        }
+                        "footer" => {
+                            skip_until = Some("</footer>");
+                            continue;
+                        }
                         "h1" => push_block(&mut out, "# "),
                         "h2" => push_block(&mut out, "## "),
                         "h3" => push_block(&mut out, "### "),
@@ -181,6 +190,12 @@ pub fn extract_html(html: &str) -> FetchedPage {
                 continue;
             }
         }
+        // A stray '<' without a closing '>' must not leave the scanner at the same byte.
+        if bytes[i] == b'<' {
+            out.push('<');
+            i += 1;
+            continue;
+        }
         let next_lt = html[i..].find('<').map(|off| i + off).unwrap_or(bytes.len());
         let text = decode_entities(&html[i..next_lt]);
         if in_pre {
@@ -196,6 +211,31 @@ pub fn extract_html(html: &str) -> FetchedPage {
         title,
         content: clip_utf8(&cleaned, MAX_EXTRACTED_BYTES),
     }
+}
+
+/// Drop repeated prose in the model excerpt, including copies already in saved snapshots.
+/// Keep short lines and fenced examples intact; those can repeat intentionally.
+pub(super) fn deduplicate_prose(text: &str) -> String {
+    let mut seen = HashSet::new();
+    let mut fence = None;
+    text.lines()
+        .filter(|line| {
+            let line = line.trim();
+            if let Some(marker) = fence {
+                if line.starts_with(marker) && line.trim_matches(marker).trim().is_empty() {
+                    fence = None;
+                }
+                return true;
+            }
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fence = line.chars().next();
+                return true;
+            }
+            line.len() < 120 || line.starts_with(['#', '|'])
+                || seen.insert(line.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn extract_title(html: &str) -> Option<String> {

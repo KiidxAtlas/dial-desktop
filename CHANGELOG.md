@@ -121,6 +121,11 @@ engine are released separately; the engine's notes are in its own
   **Ask first**, **Auto-edit**, **Full auto**; **Off**, **Dev**, **Strict**) instead of the
   engine's lowercase values. In a narrow window the choices move under the description.
 
+### Identities
+- Active Identities share excerpt space across attached files, cached links, and enabled docs so
+  long sources no longer crowd out later ones. Link excerpts omit repeated long prose; saved
+  snapshots are unchanged. Newly fetched pages omit navigation and footer sections.
+
 ### Appearance
 - Text colours meet a 4.5:1 contrast ratio on every surface they are used on. In the dark theme
   faint text, the clay accent and error red are lighter; in the light theme the accent, success

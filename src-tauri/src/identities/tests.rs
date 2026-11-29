@@ -128,17 +128,68 @@ fn files_links_docs_and_rpc_context_round_trip() {
 }
 
 #[test]
+fn busy_identity_keeps_inline_context_for_all_four_sources() {
+    let (_tmp, store) = test_store();
+    let identity = store.create("Full context", None, None, None).unwrap();
+    let id = &identity.def.id;
+    let alignment = "a".repeat(MAX_AGENTS_MD_BYTES);
+    store.update_meta(id, MetaPatch { agents_md: Some(alignment.clone()), ..MetaPatch::default() }).unwrap();
+    store.import_file_bytes(id, "guide.md", b"File signal", None).unwrap();
+    for n in 0..MAX_LINKS {
+        let link = store.add_link(id, &format!("https://example.com/{n}"), None, None).unwrap();
+        store.save_link_fetch(id, &link.meta.id, Ok(fetch::FetchedPage {
+            title: None,
+            content: format!("Link signal {n}\n{}", "é".repeat(MAX_RPC_ITEM_BYTES)),
+        })).unwrap();
+    }
+    store.add_doc(id, "Protocol", None, "Documentation signal").unwrap();
+
+    let rpc = store.build_rpc_context(id).unwrap();
+    assert_eq!(rpc.agents_md.as_deref(), Some(alignment.as_str()));
+    assert_eq!(rpc.files[0].excerpt.as_deref(), Some("File signal"));
+    assert_eq!(rpc.docs[0].content, "Documentation signal");
+    assert!(rpc.links.iter().enumerate().all(|(n, link)| {
+        link.cache_path.is_some() && link.content.as_ref().is_some_and(|text| text.starts_with(&format!("Link signal {n}\n")))
+    }));
+    let bytes = rpc.agents_md.unwrap().len() + rpc.files[0].excerpt.as_ref().unwrap().len()
+        + rpc.links.iter().map(|link| link.content.as_ref().unwrap().len()).sum::<usize>()
+        + rpc.docs[0].content.len();
+    assert!(bytes <= MAX_RPC_TOTAL_BYTES);
+}
+
+#[test]
+fn link_excerpt_deduplicates_prose_without_mutating_the_snapshot() {
+    let (_tmp, store) = test_store();
+    let identity = store.create("Link excerpts", None, None, None).unwrap();
+    let id = &identity.def.id;
+    let link = store.add_link(id, "example.com", None, None).unwrap();
+    let prose = "A detailed paragraph explaining the source material. ".repeat(4);
+    let content = format!("{prose}\n{prose}\n```text\n{prose}\n{prose}\n```");
+    store.save_link_fetch(id, &link.meta.id, Ok(fetch::FetchedPage {
+        title: None,
+        content: content.clone(),
+    })).unwrap();
+    let rpc = store.build_rpc_context(id).unwrap();
+    let excerpt = rpc.links[0].content.as_deref().unwrap();
+    assert_eq!(excerpt.matches(prose.trim()).count(), 3);
+    assert_eq!(fs::read_to_string(rpc.links[0].cache_path.as_ref().unwrap()).unwrap(), content);
+}
+
+#[test]
 fn html_extractor_strips_scripts_styles_and_decodes_entities() {
     let html = r#"
         <html>
           <head><title>Dial &amp; Docs</title><style>body { color: red; }</style></head>
           <body>
             <script>alert("no")</script>
+            <nav>Site navigation</nav>
             <h1>Getting Started</h1>
             <p>Use <code>dial rpc</code> &mdash; fast &amp; clean.</p>
             <ul><li>First item</li><li>Second item</li></ul>
+            <footer>Site footer</footer>
           </body>
         </html>
+        Trailing text <
     "#;
     let page = fetch::extract_html(html);
     assert_eq!(page.title.as_deref(), Some("Dial & Docs"));
@@ -147,6 +198,9 @@ fn html_extractor_strips_scripts_styles_and_decodes_entities() {
     assert!(page.content.contains("- First item"));
     assert!(!page.content.contains("alert"));
     assert!(!page.content.contains("color: red"));
+    assert!(!page.content.contains("Site navigation"));
+    assert!(!page.content.contains("Site footer"));
+    assert!(page.content.contains("Trailing text <"));
 }
 
 #[test]

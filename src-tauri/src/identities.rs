@@ -1065,30 +1065,13 @@ impl Store {
     pub fn build_rpc_context(&self, id: &str) -> Option<crate::engine::IdentityContext> {
         let full = self.get(id).ok()?;
         let base_dir = PathBuf::from(&full.resources_dir);
-        let mut remaining_budget = MAX_RPC_TOTAL_BYTES;
-        let take_bounded = |text: &str, cap: usize, budget: &mut usize| -> Option<String> {
-            let trimmed = text.trim();
-            if trimmed.is_empty() || *budget == 0 {
-                return None;
-            }
-            let limit = cap.min(*budget);
-            let out = if trimmed.len() <= limit {
-                trimmed.to_owned()
-            } else {
-                let mut end = limit.saturating_sub(24);
-                while end > 0 && !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}\n…[truncated; read full file]", &trimmed[..end])
-            };
-            *budget = budget.saturating_sub(out.len());
-            Some(out)
-        };
+        let description = bounded_excerpt(&full.def.description, 1024);
+        let agents_md = bounded_excerpt(&full.agents_md, MAX_AGENTS_MD_BYTES);
+        let remaining_budget = MAX_RPC_TOTAL_BYTES
+            - description.as_ref().map_or(0, String::len)
+            - agents_md.as_ref().map_or(0, String::len);
 
-        let description = take_bounded(&full.def.description, 1024, &mut remaining_budget);
-        let agents_md = take_bounded(&full.agents_md, MAX_AGENTS_MD_BYTES, &mut remaining_budget);
-
-        let files = full
+        let mut files: Vec<_> = full
             .def
             .files
             .iter()
@@ -1098,7 +1081,7 @@ impl Store {
                 let excerpt = if is_inline_text_kind(&f.kind) && f.size <= MAX_TEXT_EXCERPT_FILE_BYTES {
                     fs::read_to_string(&abs)
                         .ok()
-                        .and_then(|txt| take_bounded(&txt, MAX_INLINE_EXCERPT_BYTES, &mut remaining_budget))
+                        .and_then(|txt| bounded_excerpt(&txt, MAX_INLINE_EXCERPT_BYTES))
                 } else {
                     None
                 };
@@ -1112,14 +1095,14 @@ impl Store {
             })
             .collect();
 
-        let links = full
+        let mut links: Vec<_> = full
             .links
             .iter()
             .take(MAX_LINKS)
             .map(|l| {
                 let cache = base_dir.join("links").join(format!("{}.md", l.meta.id));
                 let cache_path = cache.is_file().then(|| cache.to_string_lossy().into_owned());
-                let content = take_bounded(&l.content, MAX_RPC_ITEM_BYTES, &mut remaining_budget);
+                let content = bounded_excerpt(&fetch::deduplicate_prose(&l.content), MAX_RPC_ITEM_BYTES);
                 crate::engine::IdentityLinkRef {
                     url: l.meta.url.clone(),
                     title: (!l.meta.title.trim().is_empty()).then(|| l.meta.title.clone()),
@@ -1130,7 +1113,7 @@ impl Store {
             })
             .collect();
 
-        let docs = full
+        let mut docs: Vec<_> = full
             .docs
             .iter()
             .filter(|d| d.meta.enabled)
@@ -1138,8 +1121,7 @@ impl Store {
             .map(|d| {
                 let cache = base_dir.join("docs").join(format!("{}.md", d.meta.id));
                 let cache_path = cache.is_file().then(|| cache.to_string_lossy().into_owned());
-                let content = take_bounded(&d.content, MAX_RPC_ITEM_BYTES, &mut remaining_budget)
-                    .unwrap_or_default();
+                let content = bounded_excerpt(&d.content, MAX_RPC_ITEM_BYTES).unwrap_or_default();
                 crate::engine::IdentityDocRef {
                     title: d.meta.title.clone(),
                     topic: (!d.meta.topic.trim().is_empty()).then(|| d.meta.topic.clone()),
@@ -1148,6 +1130,25 @@ impl Store {
                 }
             })
             .collect();
+
+        // Give every nonempty excerpt a share before letting a long source consume the rest.
+        // Small excerpts keep their full text and leave their unused share for larger ones.
+        let mut excerpts: Vec<_> = files
+            .iter_mut()
+            .filter_map(|f| f.excerpt.as_mut())
+            .chain(links.iter_mut().filter_map(|l| l.content.as_mut()))
+            .chain(docs.iter_mut().map(|d| &mut d.content).filter(|text| !text.is_empty()))
+            .collect();
+        excerpts.sort_by_key(|text| text.len());
+        let count = excerpts.len();
+        let mut remaining = remaining_budget;
+        for (index, text) in excerpts.into_iter().enumerate() {
+            let share = remaining / (count - index);
+            if text.len() > share {
+                *text = bounded_excerpt(text, share).unwrap_or_default();
+            }
+            remaining -= text.len();
+        }
 
         Some(crate::engine::IdentityContext {
             id: full.def.id,
@@ -1194,6 +1195,20 @@ impl Store {
             sources,
         })
     }
+}
+
+fn bounded_excerpt(text: &str, limit: usize) -> Option<String> {
+    const MARKER: &str = "\n…[truncated; read full file]";
+    let text = text.trim();
+    if text.is_empty() || limit == 0 {
+        return None;
+    }
+    if text.len() <= limit {
+        return Some(text.to_owned());
+    }
+    let marker = if limit > MARKER.len() { MARKER } else { "" };
+    let end = text.floor_char_boundary(limit - marker.len());
+    (end > 0).then(|| format!("{}{marker}", text[..end].trim_end()))
 }
 
 /// One Identity resource a turn carried (see `Store::turn_sources`).
