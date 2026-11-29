@@ -14,3 +14,111 @@ test('quoted arguments preserve drive and UNC paths and still support escaped qu
     [String.raw`'C:\app dir' /etc/file`, [String.raw`C:\app dir`, '/etc/file']],
   ]) assert.deepEqual(words(text), expected, text);
 });
+
+test('dump and trace target the selected session; old engines never launch an unrelated terminal', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped, terminalRequest } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const { snapshot } = await vite.ssrLoadModule('/src/bridge.ts');
+  const calls = [];
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    calls.push([cmd, args]); return { message: 'saved', url: 'http://127.0.0.1/' };
+  } } };
+  const selected = { workspace: { root: '/project' }, sessionId: 'A' };
+  snapshot.value = { ...selected, sessionId: 'B' };
+  for (const [name, rest, action] of [['dump', '', 'dump'], ['dump', 'anon', 'dump_anon'], ['trace', '', 'trace']]) {
+    runTyped(selected, name, rest, [{ name, kind: 'builtin', rpc: { surface: 'method', method: 'session_diagnostic' } }]);
+    assert.deepEqual(calls.pop(), ['engine_call', { workspaceRoot: '/project', method: 'session_diagnostic', params: { session_id: 'A', action } }]);
+    runTyped(selected, name, rest, [{ name, kind: 'builtin', rpc: { surface: 'terminal' } }]);
+    assert.equal(terminalRequest.value, null);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('session prefixes resolve across the whole project before choosing a tab', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const { snapshot } = await vite.ssrLoadModule('/src/bridge.ts');
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const selected = { workspace: { root: '/project' } };
+  snapshot.value = selected;
+  const opened = [];
+  let legacy = false;
+  const catalogue = [{ session_id: 'abc1' }, ...Array.from({ length: 499 }, (_, n) => ({ session_id: `other${n}` })), { session_id: 'abc2' }];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    if (cmd === 'resume') { opened.push(args.sessionId); return; }
+    if (args.method === 'list_sessions') return { sessions: catalogue.slice(0, 500), total: catalogue.length, next_offset: catalogue.length > 500 ? 500 : null };
+    assert.equal(args.method, 'resolve_session');
+    if (legacy) throw new Error('unknown_method: unknown RPC method');
+    const matches = catalogue.filter(row => row.session_id.startsWith(args.params.prefix));
+    if (matches.length !== 1) throw new Error('session id prefix is ambiguous');
+    return matches[0];
+  } } };
+  runTyped(selected, 'sessions', 'abc', []);
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, [], 'a second match past the page boundary prevents resume');
+  runTyped(selected, 'sessions', 'abc2', []);
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, ['abc2']);
+  legacy = true;
+  runTyped(selected, 'sessions', 'abc', []);
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, ['abc2'], 'a truncated legacy page is not proof of uniqueness');
+  catalogue.splice(1);
+  runTyped(selected, 'sessions', 'abc', []);
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, ['abc2', 'abc1'], 'a complete legacy catalogue still works');
+});
+
+test('changelog uses the Engine RPC and displays the returned sections', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped, commandResult } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const calls = [];
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { entries: [{ markdown: '## Unreleased' }, { markdown: '## 0.4.2' }] };
+  } } };
+  runTyped({ workspace: { root: '/project' } }, 'changelog', 'last 2', [
+    { name: 'changelog', kind: 'builtin', rpc: { surface: 'method', method: 'changelog' } },
+  ]);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [['engine_call', { workspaceRoot: '/project', method: 'changelog', params: { args: 'last 2' } }]]);
+  assert.equal(commandResult.value.text, '## Unreleased\n\n## 0.4.2');
+});
+
+test('project reports use advertised RPC methods and keep the CLI fallback for older engines', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped, commandResult } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const calls = [];
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (args.method === 'project_understanding') return { architecture: { summary: 'Parser architecture' } };
+    return { entries: [{ title: 'Recorded recipe' }] };
+  } } };
+  const snap = { workspace: { root: '/project' } };
+  const commands = ['understanding', 'experience'].map(name => ({ name, kind: 'builtin', rpc: { surface: 'method', method: `project_${name}` } }));
+  runTyped(snap, 'understanding', 'parser', commands);
+  await new Promise(setImmediate);
+  assert.equal(commandResult.value.text, 'Parser architecture');
+  runTyped(snap, 'experience', '', commands);
+  await new Promise(setImmediate);
+  assert.equal(commandResult.value.rows[0].title, 'Recorded recipe');
+  assert.deepEqual(calls, [
+    ['engine_call', { workspaceRoot: '/project', method: 'project_understanding', params: { query: 'parser' } }],
+    ['engine_call', { workspaceRoot: '/project', method: 'project_experience', params: {} }],
+  ]);
+  runTyped(snap, 'experience', '', [{ name: 'experience', kind: 'builtin', rpc: { surface: 'terminal' } }]);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.at(-1), ['engine_report', { kind: 'experience', apply: false, target: null }]);
+  assert.equal(commandResult.value.rows[0].title, 'Recorded recipe');
+});

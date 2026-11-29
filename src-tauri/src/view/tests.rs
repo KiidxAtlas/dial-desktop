@@ -614,6 +614,8 @@ fn the_model_view_prefers_state_and_labels_from_the_list() {
         context_window: None,
         reasoning: true,
         vision: Some(true),
+        audio: None,
+        video: None,
         configured: true,
         local: false,
         listed: false,

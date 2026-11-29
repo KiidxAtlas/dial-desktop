@@ -12,6 +12,51 @@ pub(crate) struct Document {
     name: String,
     path: Option<String>,
     data: Option<String>,
+    /// For video and audio: what to prepare from it before sending (the user's one approval).
+    #[serde(default)]
+    prepare: Option<Prepare>,
+}
+
+/// `frames` also attaches evenly spaced video frames; `transcript` only transcribes speech, for a
+/// model that cannot view images; `native` sends the file itself to a model that takes that kind
+/// of input, falling back to `frames` when the file is too large to send inline.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Prepare {
+    Frames,
+    Transcript,
+    Native,
+}
+
+impl Document {
+    /// For an engine whose model is not known yet: frames and a transcript instead of native media.
+    pub(crate) fn without_native(mut self) -> Self {
+        if self.prepare == Some(Prepare::Native) {
+            self.prepare = Some(Prepare::Frames);
+        }
+        self
+    }
+}
+
+/// Containers the engine sends natively (`dial_llm::media::media_type`); others get frames.
+fn native_type(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("mp4" | "m4v" | "mov" | "webm" | "mpeg" | "mpg" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aiff" | "aif")
+    )
+}
+
+/// Largest clip sent natively; the engine refuses more (`dial_llm::media::MAX_MEDIA_BYTES`).
+pub(crate) const MAX_NATIVE_BYTES: u64 = 14 * 1024 * 1024;
+
+/// A staged batch: the prompt, the private folder (kept once submitted) and frames to attach.
+pub(crate) struct Staged {
+    pub text: String,
+    pub folder: Option<TempDir>,
+    pub frames: Vec<String>,
+    /// Workspace-relative copies the model receives natively (RPC `media`).
+    pub media: Vec<String>,
 }
 
 /// Names appear in a model-facing path. Never interpret clipboard names as paths or markup.
@@ -82,13 +127,25 @@ fn copy(doc: Document, dest: &Path) -> Result<(), String> {
 
 /// A fresh directory cannot collide with an existing attachment or a project-supplied symlink.
 /// The caller keeps it only once the prompt is submitted. Until then, errors roll back the batch.
+#[cfg(test)]
 pub(crate) fn stage(
     root: &Path,
     text: String,
     docs: Vec<Document>,
 ) -> Result<(String, Option<TempDir>), String> {
+    stage_prepared(root, text, docs, None).map(|staged| (staged.text, staged.folder))
+}
+
+/// [`stage`], also preparing video and audio the user asked for (see [`super::media`]).
+/// `dial_home` locates the whisper.cpp model; `None` skips transcripts.
+pub(crate) fn stage_prepared(
+    root: &Path,
+    text: String,
+    docs: Vec<Document>,
+    dial_home: Option<&Path>,
+) -> Result<Staged, String> {
     if docs.is_empty() {
-        return Ok((text, None));
+        return Ok(Staged { text, folder: None, frames: Vec::new(), media: Vec::new() });
     }
     if docs.len() > MAX_IMAGES {
         return Err(format!("Attach at most {MAX_IMAGES} files to one prompt"));
@@ -113,12 +170,38 @@ pub(crate) fn stage(
         prompt.push_str("\n\n");
     }
     prompt.push_str("Attached files (read these workspace copies as needed):");
+    let mut frames = Vec::new();
+    let mut media = Vec::new();
     for (i, doc) in docs.into_iter().enumerate() {
         let name = copy_name(i, &doc.name);
-        copy(doc, &folder.path().join(&name))?;
+        let prepare = doc.prepare.zip(super::media::kind(&doc.name));
+        let dest = folder.path().join(&name);
+        copy(doc, &dest)?;
         prompt.push_str(&format!("\n- `{relative}/{name}`"));
+        let Some((mut prepare, kind)) = prepare else { continue };
+        if prepare == Prepare::Native {
+            let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(u64::MAX);
+            if native_type(&name) && size > 0 && size <= MAX_NATIVE_BYTES {
+                media.push(format!("{relative}/{name}"));
+                continue;
+            }
+            prompt.push_str(&format!(
+                "\n  - Too large to send as {} input ({} MiB at most); frames and a transcript follow instead.",
+                if kind == super::media::Kind::Audio { "audio" } else { "video" },
+                MAX_NATIVE_BYTES / (1024 * 1024)
+            ));
+            prepare = Prepare::Frames;
+        }
+        let room = super::media::MAX_FRAMES.saturating_sub(frames.len());
+        let want = if prepare == Prepare::Frames { super::media::FRAMES_PER_VIDEO.min(room) } else { 0 };
+        let shown = |path: &Path| format!("{relative}/{}", path.file_name().unwrap_or_default().to_string_lossy());
+        let prepared = super::media::prepare(&dest, kind, want, &shown, dial_home);
+        for note in &prepared.notes {
+            prompt.push_str(&format!("\n  - {note}"));
+        }
+        frames.extend(prepared.frames.into_iter().map(|p| p.to_string_lossy().into_owned()));
     }
-    Ok((prompt, Some(folder)))
+    Ok(Staged { text: prompt, folder: Some(folder), frames, media })
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ import { openMenu, ui } from "../ui";
 import { finishRename, openSession, sessionItems } from "../sessionActions";
 import { conversationFindOpen } from "../commands";
 import { closeType, types } from "../savedTypes";
+import { activeIdentitySummary, openIdentityEditor } from "../identities";
 import { showPanel, showSidebar, sidebarShown } from "../workspace";
 import Icon from "./Icon.vue";
 import GoalPill from "./GoalPill.vue";
@@ -19,6 +20,8 @@ const editing = computed(() => !!session.value && ui.renaming?.id === session.va
 /** The turn is paused on the user: an approval or a question is waiting. */
 const needsYou = computed(() => props.snap.approvals.length > 0 || !!props.snap.question);
 const planDone = computed(() => props.snap.plan.filter((t) => t.status === "completed").length);
+/** The session's Identity, kept in sight on the bar while it is on. */
+const identity = computed(() => activeIdentitySummary(props.snap.workspace.root, props.snap.sessionId));
 
 const input = ref<HTMLInputElement | null>(null);
 watch(editing, async (now) => {
@@ -100,6 +103,15 @@ function more(event: MouseEvent) {
         <Icon name="chat" :size="13" /> Chat
       </button>
     </div>
+    <button
+      v-if="identity && (!type || ui.typeMode === 'chat')"
+      class="identity-chip"
+      :style="{ '--id-accent': identity.accent || 'var(--accent)' }"
+      :title="`${identity.name} is on for this session. Edit it`"
+      @click="openIdentityEditor(identity.id)"
+    >
+      <span class="glyph">{{ identity.icon || "✦" }}</span><span class="truncate">{{ identity.name }}</span>
+    </button>
     <div class="spacer" data-tauri-drag-region />
     <button
       v-if="snap.entries.length && (!type || ui.typeMode === 'chat')"
@@ -159,7 +171,7 @@ h1,
 .title {
   min-width: 0;
   margin: 0;
-  font-size: 14px;
+  font-size: var(--text-md);
   font-weight: 500;
   color: var(--text-muted);
 }
@@ -199,7 +211,7 @@ h1 {
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  font-size: 14px;
+  font-size: var(--text-md);
   font-weight: 500;
 }
 .spacer {
@@ -211,7 +223,7 @@ h1 {
   flex: none;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: 24px;
   margin-left: 6px;
   padding: 0 8px;
   border-radius: 999px;
@@ -221,6 +233,24 @@ h1 {
   box-shadow: inset 0 0 0 1px var(--border);
 }
 .plan-chip:hover { background: var(--hover); color: var(--text); }
+.identity-chip {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 180px;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text);
+  background: color-mix(in srgb, var(--id-accent) 18%, transparent);
+  animation: rise 260ms var(--ease) both;
+}
+.identity-chip:hover { background: color-mix(in srgb, var(--id-accent) 26%, transparent); }
+.identity-chip .glyph { flex: none; color: var(--id-accent); }
 /* Title-bar buttons match the 30px title; the shared look is `.icon-btn` in styles.css. */
 .icon-btn {
   width: 30px;
@@ -257,7 +287,7 @@ h1 {
   color: var(--text);
 }
 .type-icon {
-  font-size: 16px;
+  font-size: var(--text-lg);
 }
 /* Centered on the bar, whatever sits left and right of it. */
 .switch {
@@ -280,7 +310,7 @@ h1 {
   padding: 0 14px;
   border-radius: 999px;
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
@@ -296,6 +326,6 @@ h1 {
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.14);
 }
 .switch-icon {
-  font-size: 13px;
+  font-size: var(--text-base);
 }
 </style>

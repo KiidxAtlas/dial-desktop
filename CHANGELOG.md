@@ -8,6 +8,134 @@ engine are released separately; the engine's notes are in its own
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-11-29
+
+### Conversation
+- A finished turn that changed files or ran checks ends with a summary card: the files it changed
+  with their line counts, how its checks ended (or **No checks run**), **Review changes** and, for
+  the last turn, **Undo turn**. **Receipts** opens the recorded edits and check output, as the
+  turn review did.
+- Copy and the other message actions are dimmed under each message instead of hidden until you
+  hover; the last prompt's and answer's stay at full strength.
+- The context meter by the send button always shows the share of the window in use, not only
+  from 50%.
+- **Thought**, a code block's **Copy** and **Ask about failure** have larger click targets.
+- By default, background artwork shows behind new sessions only, so a conversation reads on a
+  plain surface. **Settings → Appearance → Show behind → Every session** brings it back.
+- A long conversation stays smooth while an answer streams: earlier tool runs, turn summaries and
+  the session list are no longer redrawn for every frame of new text, and tool output is scanned
+  for dev-server addresses once per call instead of on every update.
+- Long conversations render turn receipts only when first opened. Closing and reopening a
+  receipt preserves its nested disclosures.
+- A question whose options do not fit fades at the edge where more wait, since macOS hides
+  scrollbars at rest.
+- The plan chip in the title bar and **N more waiting** under an approval have larger click
+  targets.
+- A long conversation opens faster. Older answers show as plain text until they come within a
+  few screens of the view, and are formatted and highlighted then; the newest messages, a find
+  match and a jump target are always formatted. Highlighted code is kept by size rather than by
+  count, so returning to a long conversation does not highlight its code blocks again.
+- The scrollbar of a long conversation starts closer to its real length: a message not yet drawn
+  is sized from its text instead of a fixed height.
+- **Find** in a long conversation searches after a short pause in typing instead of on every
+  key; **Enter** searches at once.
+- The working line under a running turn updates once a second, not eight times, when its glyph
+  stands still (**Reduce motion**).
+- A question from Dial joins the prompt box as one panel, the way a permission request does,
+  instead of floating above it as a separate card.
+- Short messages such as **Copied** appear under the title bar, not over the session title, the
+  plan chip and **Find**.
+- The notes Dial writes between tool calls show **Save**, quote, copy and read aloud when you
+  point at them or tab into them. The answer that ends a turn keeps them in view. Every note
+  carried its own dimmed row before.
+- A group of tool calls that all went through is a quiet line between answers. A group that is
+  running, has a failure, or was interrupted keeps its bold line.
+- The button that jumps to the latest message stands beside the conversation when the window
+  has room there, not over the ends of lines, **copy** on a code block, or **Review changes**.
+- In a narrow window, a turn's change summary keeps the added and removed line counts and the
+  check result together on the line under its title (the counts were split across two lines).
+- A diagram's caption names what it shows (**flowchart**, **sequence diagram**, **chart**…);
+  every one said "diagram" before.
+- A guide card moves between steps with **Back** and **Next** buttons, and **Next** names the
+  step it opens. They were small text links. Its checklist rows are closer together and line up
+  with the step's text.
+- An explore card steps through its diagram with **Previous** and **Next** buttons. A compare
+  card's tabs use the app's text font, not the code font.
+
+### Sessions
+- The sidebar lists sessions that wait for you under **Needs you** and running ones under
+  **Working**, above Pinned (they shared **Active** before). Their rows say so under the title;
+  the session on screen names its question, the approval it asks for, or its current plan step.
+  [Sessions](docs/sessions.md).
+- A new session shows the project's name above the prompt box and the starters below it. The
+  starters are ordered for the project: **Review N uncommitted changes** first when there are
+  some, then the code tasks when the folder holds code, next to **Continue** for the latest
+  session. In a short window the title and prompt box stay in view and the starters scroll.
+- Hiding the **Finish setup** card hides it for that project only.
+- Opening a session marks its row until the new conversation arrives, without deselecting the
+  conversation still on screen. The mark clears if opening fails.
+- In a short window, sessions, Identities and Types share one scrollbar, so the session list
+  gets more room. Session, Type and Identity actions have larger click targets.
+- A line separates the session list from **Identities** and **Types**, whose headings looked
+  like two more date groups.
+
+### Side panel
+- **Keep the terminal below the other panels** (in the Terminal's toolbar) docks the terminal
+  under whichever panel is open, so Changes or Files and a shell show together. The choice is
+  remembered.
+- **Changes** is laid out in three headed sections under the file list. **Branch** has the
+  branch, **New branch**, and **Fetch**, **Pull**, **Push** and **Stash** as one row of buttons.
+  **Commit** has the message with **Write with AI** beside its heading. **Repository** lists
+  **AI review**, **History** and **Worktrees** as rows. They were nine text links in two
+  wrapping rows, and **Worktrees** was cut off in a narrow panel.
+- Staging checkboxes in **Changes** are whole; their left edge was cut off by the edge of the
+  list.
+- Staging checkboxes have a 24-pixel click area without enlarging the checkmark.
+- Staging checkboxes are drawn in the theme's colours, with a dash for a partly staged file; the
+  system's box was a grey block in the dark theme.
+- In **Activity**, the running, done and failed counts sit under a **Tool calls** heading; they
+  read as counts of the background jobs above them.
+- A finished or dropped plan step's mark is the size of the ring it replaces.
+- The open **Files**, **Terminal** or **Browser** tab shows its name beside its icon when the
+  panel has room. In a narrow panel, the name of a panel opened from **More panels** no longer
+  runs past the edge of the tab bar.
+
+### Notifications
+- With desktop notifications off, Desktop offers them once: when a turn has run for a minute, or
+  when you return to an approval or question that arrived while the window was in the
+  background. **Turn on** enables them; the offer is not repeated.
+
+### Settings
+- The menu is shorter: the engine's **Memory** and **Connections** settings are a second tab on
+  the Memory and Integrations pages, and **Learning**, **Advanced** and **Experimental** sit
+  under **More**.
+- **Overview** starts with what needs a look (an update, a stopped engine, no model) and adds
+  **This setup**: the session's model, the app and engine versions, and how many settings differ
+  from their defaults, with **Review**.
+- While Settings or the Identity editor is open, the sidebar behind it cannot be reached with
+  the keyboard, and closing returns focus to the control that opened it (or to the prompt box).
+- Settings, the Identity editor and the side panels (Changes, Files, Terminal, Browser, Boards,
+  Apps) load when first opened, which roughly halves the code read at startup.
+- **Models** sits under **Overview** at the top of the menu instead of alone between two groups.
+- **Ask before acting** and **Sandbox** use the names the prompt box uses (**Read-only**,
+  **Ask first**, **Auto-edit**, **Full auto**; **Off**, **Dev**, **Strict**) instead of the
+  engine's lowercase values. In a narrow window the choices move under the description.
+
+### Appearance
+- Text colours meet a 4.5:1 contrast ratio on every surface they are used on. In the dark theme
+  faint text, the clay accent and error red are lighter; in the light theme the accent, success
+  green, warning amber, error red, violet and teal are darker. Labels on an accent or error
+  fill use dark ink in the dark theme (white there was about 3:1).
+- The smallest window is 640 × 520 (was 640 × 440), so the conversation keeps room above the
+  prompt box.
+- A conversation scrolling under the title bar, and a session list longer than the sidebar, fade
+  at the edge instead of being cut through a line.
+- The send button with nothing to send is a quiet grey instead of a washed-out accent.
+- Section labels in the model picker and **Session modes** are sentence case like the command
+  palette's (**Downloaded models** was the only label in capitals).
+- The sidebar's **New Identity** and **New type** buttons share a column, and the scope hint in
+  **Settings → Overview** sits on the centre line of its switch.
+
 ## [0.4.2] - 2026-11-27
 
 ### Sessions
@@ -83,7 +211,8 @@ engine are released separately; the engine's notes are in its own
 - Browser, files and terminal panels; self-updating app and Dial engine management; Windows
   signing; release workflow.
 
-[Unreleased]: https://github.com/KiidxAtlas/dial-desktop/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/KiidxAtlas/dial-desktop/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/KiidxAtlas/dial-desktop/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/KiidxAtlas/dial-desktop/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/KiidxAtlas/dial-desktop/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/KiidxAtlas/dial-desktop/compare/v0.3.5...v0.4.0

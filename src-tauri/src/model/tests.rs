@@ -21,6 +21,23 @@ fn event(body: Value) -> Update {
     }))
 }
 
+#[test]
+fn live_and_replayed_file_receipts_attach_to_the_prompt_not_a_worker_message() {
+    let messages = [
+        json!({"role":"user","content":"make a change","dial_structured_text":true}),
+        json!({"role":"user","content":"worker result","dial_worker_result":"helper"}),
+        json!({"role":"assistant","content":"done"}),
+    ];
+    let receipt = json!({"paths":["nested/new"],"incomplete":null});
+    let mut model = crate::session_preview::preview_model(&messages);
+    model.apply(event(json!({"event":"turn_files","file_changes":receipt})));
+    assert_eq!(model.turn_files[&0].paths, ["nested/new"]);
+    let mut saved = messages.to_vec();
+    saved.push(json!({"role":"dial_turn_files","file_changes":receipt}));
+    assert_eq!(replay_metadata(&saved).1, model.turn_files);
+    assert_eq!(crate::session_preview::preview_model(&saved).turn_files, model.turn_files);
+}
+
 /// Feed the worker's `Requested` for `command` and return its id.
 fn requested(model: &mut Model, command: Command, id: u64) -> (RequestId, Vec<Command>) {
     let id = request_id(id);
@@ -50,9 +67,12 @@ fn respond(model: &mut Model, id: RequestId, method: &str, result: Value) -> Vec
 fn prompt(text: &str, images: usize) -> Command {
     Command::Send {
         type_context: None,
+        client_context: None,
+        identity_context: None,
         text: text.into(),
         images: vec!["/tmp/shot.png".into(); images],
         inline_images: vec![],
+        media: Vec::new(),
     }
 }
 
@@ -156,10 +176,13 @@ fn a_type_turn_shows_the_users_own_words_and_a_literal_marker_stays() {
             text: text.into(),
             images: vec![],
             inline_images: vec![],
+            media: Vec::new(),
             type_context: Some(crate::engine::TypeScope::Framed(crate::engine::TypeContext {
                 id: "inspiration".into(),
                 briefing: briefing.into(),
             })),
+            client_context: None,
+            identity_context: None,
         };
         requested(&mut model, command, 1);
         match model.conversation.entries() {
@@ -323,6 +346,26 @@ fn sidebar_age_group_changes_on_new_messages_not_on_resume() {
 }
 
 #[test]
+fn engine_conversation_activity_is_authoritative_even_when_counts_match() {
+    let mut model = Model::starting();
+    let row = |id, activity| json!({"session_id":id,"messages":2,"updated":"999","last_conversation_activity":activity});
+    for (n, rows) in [(1, json!([row("a", "200"), row("b", "100")])), (2, json!([row("b", "300"), row("a", "200")]))] {
+        let (id, _) = requested(&mut model, Command::ListSessions, n);
+        respond(&mut model, id, "list_sessions", json!({"sessions":rows}));
+    }
+    assert_eq!(model.sessions[0].id, "b");
+    assert_eq!(model.sessions[0].updated, "300");
+}
+
+#[test]
+fn replay_keeps_a_persons_quoted_recovery_error_in_their_user_row() {
+    let mut model = Model::starting();
+    let quoted = "Your tool call was unreadable: my example";
+    model.apply(event(json!({"event":"replay_message","message":{"role":"user","content":quoted,"dial_structured_text":true}})));
+    assert!(matches!(model.conversation.entries(), [Entry::User(user)] if user.text == quoted));
+}
+
+#[test]
 fn switching_sessions_waits_for_the_running_turn() {
     // The app opens a busy engine's other sessions in a second engine; should one still refuse,
     // the reason reads plainly.
@@ -342,6 +385,13 @@ fn switching_sessions_waits_for_the_running_turn() {
         model.toast.as_deref(),
         Some("Could not open the session: Dial is still working; stop the turn first")
     );
+    let (id, _) = requested(&mut model, Command::Resume("s2".into()), 3);
+    model.apply(Update::Message(Message::Response {
+        id, method: "resume".into(), result: Err(dial_client::RpcError {
+            code: Some("busy".into()), message: "session is open for writing; use dial attach ID".into(),
+        }),
+    }));
+    assert!(model.toast.as_deref().unwrap().contains("use dial attach ID"));
 }
 
 fn ids(list: &[&str]) -> Vec<String> {
@@ -422,7 +472,7 @@ fn deleting_the_open_session_moves_off_it_first() {
     }));
     assert_eq!(
         model.toast.as_deref(),
-        Some("Could not delete the session: Dial is still working; stop the turn first")
+        Some("Could not delete the session: session is open elsewhere")
     );
 }
 
@@ -814,8 +864,8 @@ fn steering_retrying_and_compacting_follow_the_turn() {
     respond(&mut model, turn, "send", json!({"outcome": "aborted"}));
 
     // A retry runs as a turn until its own reply arrives.
-    assert_eq!(model.retry(), Ok(Command::Retry));
-    let (retry, _) = requested(&mut model, Command::Retry, 3);
+    assert_eq!(model.retry(), Ok(Command::Retry { client_context: None, identity_context: None }));
+    let (retry, _) = requested(&mut model, Command::Retry { client_context: None, identity_context: None }, 3);
     assert!(model.conversation.turn_running());
     respond(&mut model, retry, "retry", json!({"outcome": "completed"}));
     assert!(!model.conversation.turn_running());
@@ -1081,13 +1131,16 @@ fn the_structured_type_context_is_negotiated_from_ready_features_on_every_connec
     let mut model = Model::starting();
     model.apply(Update::Connected(Box::new(ready("s1"))));
     assert!(!model.type_context_supported, "an engine without the feature gets the legacy framing");
+    assert!(!model.client_context_supported, "an engine without the feature omits client_context");
     // A reconnect to an upgraded engine re-negotiates; the flag follows the latest ready frame.
     let mut upgraded = ready("s2");
-    upgraded.raw["features"] = json!({"type_context": true});
+    upgraded.raw["features"] = json!({"type_context": true, "client_context": true});
     model.apply(Update::Connected(Box::new(upgraded)));
     assert!(model.type_context_supported);
+    assert!(model.client_context_supported);
     model.apply(Update::Connected(Box::new(ready("s3"))));
     assert!(!model.type_context_supported);
+    assert!(!model.client_context_supported);
 }
 
 #[test]
@@ -1264,4 +1317,88 @@ fn recover_refused_over_budget_falls_back_to_messages_page() {
     assert!(!model.recovering);
     assert!(model.can_send());
     assert_eq!(model.conversation.entries().len(), 2);
+}
+
+#[test]
+fn recover_refused_page_does_not_install_or_cache_a_partial_history() {
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    let (first, _) = requested(&mut model, Command::MessagesPage { offset: 0, after: None }, 20);
+    let follow = respond(&mut model, first, "messages_page", json!({
+        "messages": [{"role":"user", "content":"partial history"}], "next_offset":1
+    }));
+    assert_eq!(follow.len(), 1);
+    let (next, _) = requested(&mut model, follow.into_iter().next().unwrap(), 21);
+    model.apply(Update::Message(Message::Response {
+        id: next,
+        method: "messages_page".into(),
+        result: Err(dial_client::RpcError { code: Some("refused".into()), message: "message 1 cannot be paged".into() }),
+    }));
+    assert!(model.history_pages.is_empty());
+    assert!(model.conversation.entries().is_empty());
+    assert!(model.read_sessions.is_empty());
+    assert!(model.toast.as_deref().unwrap().contains("message 1 cannot be paged"));
+}
+
+#[test]
+fn undo_summary_names_what_was_rewound_or_kept_and_never_hides_warnings() {
+    let cases = [
+        ("no-op", json!({"dropped": 0, "files": null}), "no_change", "Nothing to undo"),
+        ("rewound", json!({"dropped": 2, "files": null}), "complete", "Undid the last turn"),
+        (
+            "restored files",
+            json!({"dropped": 1, "files": {"restored": ["a", "b"], "removed": [], "warnings": [], "unrestorable": []}}),
+            "complete",
+            "Undid the last turn and restored 2 files",
+        ),
+        (
+            "warning, nothing restored",
+            json!({"dropped": null, "files": {"restored": [], "removed": [], "warnings": ["b failed"], "unrestorable": []}}),
+            "no_change",
+            "Undo changed nothing; the conversation was kept (b failed)",
+        ),
+        (
+            "error, nothing restored",
+            json!({"dropped": null, "rollback_error": "disk", "files": null}),
+            "no_change",
+            "Undo changed nothing; the conversation was kept (disk)",
+        ),
+        (
+            "warning, conversation kept",
+            json!({"dropped": null, "files": {"restored": ["a"], "removed": [], "warnings": ["b failed"], "unrestorable": []}}),
+            "partial",
+            "Undo did not finish; the conversation was kept; restored 1 file (b failed)",
+        ),
+        (
+            "rewind failed after files",
+            json!({"dropped": null, "rewind_error": "disk full", "files": {"restored": ["a"], "removed": [], "warnings": [], "unrestorable": []}}),
+            "partial",
+            "Undo did not finish; the conversation was kept; restored 1 file (disk full)",
+        ),
+        (
+            "rewound, cleanup failed",
+            json!({"dropped": 2, "cleanup_error": "gone", "files": null}),
+            "partial",
+            "Undo did not finish; the conversation was rewound (gone)",
+        ),
+        (
+            "older engine: numeric counts",
+            json!({"dropped": 2, "files": {"restored": 1, "removed": 0}}),
+            "complete",
+            "Undid the last turn and restored 1 file",
+        ),
+        (
+            "older engine: numeric counts, kept",
+            json!({"dropped": null, "files": {"restored": 2, "removed": 0, "warnings": 1, "unrestorable": 0}}),
+            "partial",
+            "Undo did not finish; the conversation was kept; restored 2 files",
+        ),
+    ];
+    for (case, reply, outcome, summary) in cases {
+        assert_eq!(undo_outcome(&reply), outcome, "{case}");
+        assert_eq!(undo_summary(&reply), summary, "{case}");
+    }
+    // An explicit outcome wins over the reply's fields.
+    let explicit = json!({"outcome": "no_change", "dropped": 1, "files": null});
+    assert_eq!(undo_outcome(&explicit), "no_change");
 }

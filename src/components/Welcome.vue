@@ -114,7 +114,7 @@ h1 {
 .open {
   justify-content: center;
   height: 40px;
-  font-size: 14px;
+  font-size: var(--text-md);
 }
 .quick {
   display: flex;
@@ -219,7 +219,7 @@ h1 {
   height: 20px;
   border-radius: 50%;
   border: 1px solid var(--border-strong);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
 }
 .steps li.done .num {

@@ -452,7 +452,7 @@ onBeforeUnmount(() => {
 .browser-tabs { display: flex; align-items: center; gap: 3px; flex: none; overflow-x: auto; padding: 0 0 5px; }
 .browser-tab { display: flex; align-items: center; min-width: 54px; max-width: 145px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text-faint); }
 .browser-tab.current { background: var(--surface); border-color: var(--border); color: var(--text); }
-.tab-name { min-width: 0; flex: 1; padding: 4px 5px; font-size: 11px; text-align: left; }
+.tab-name { min-width: 0; flex: 1; padding: 4px 5px; font-size: var(--text-xs); text-align: left; }
 .tab-close { flex: none; }
 .bar {
   display: flex;

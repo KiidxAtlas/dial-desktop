@@ -28,9 +28,12 @@ fn model(session: &str, busy: bool) -> Model {
         model.apply(Update::Requested {
             command: Command::Send {
                 type_context: None,
+                client_context: None,
+                identity_context: None,
                 text: format!("work in {session}"),
                 images: vec![],
                 inline_images: vec![],
+                media: Vec::new(),
             },
             id: request_id(1),
         });
@@ -246,9 +249,12 @@ fn a_completed_turn_notifies_once_but_an_engine_exit_does_not() {
     tabs.active_mut().apply(Update::Requested {
         command: Command::Send {
             type_context: None,
+            client_context: None,
+            identity_context: None,
             text: "quick turn".into(),
             images: vec![],
             inline_images: vec![],
+            media: Vec::new(),
         },
         id: request_id(1),
     });
@@ -488,4 +494,22 @@ fn other_refusals_to_open_a_session_still_explain_themselves() {
     }));
     assert!(tab.model.toast.is_some());
     assert_eq!(tab.take_busy_refusal(), None);
+}
+
+#[test]
+fn a_scoped_call_reaches_only_the_session_shown_with_no_switch_queued() {
+    for (expected, switch_queued, allowed) in [
+        (Some("s1"), false, true),
+        (Some("s2"), false, false),
+        (None, false, false),
+        (Some("s1"), true, false),
+    ] {
+        let mut shown = tab("s1", false);
+        shown.opening = switch_queued.then(|| ("s2".to_owned(), None));
+        assert_eq!(
+            shown.check_scope(expected).is_ok(),
+            allowed,
+            "expected {expected:?}, switch queued {switch_queued}"
+        );
+    }
 }

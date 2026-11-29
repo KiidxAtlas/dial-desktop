@@ -145,7 +145,7 @@ header {
   flex: 1;
   min-width: 120px;
   margin-right: 8px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
 }
 header .btn {
@@ -178,7 +178,7 @@ img {
   margin: 0;
   padding: 24px;
   color: var(--text-faint);
-  font-size: 13px;
+  font-size: var(--text-base);
 }
 .fade-enter-active,
 .fade-leave-active {

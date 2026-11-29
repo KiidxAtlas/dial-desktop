@@ -62,3 +62,38 @@ export const EAGER_ENTRIES = 40;
 export function renderLazily(index: number, total: number, targets: readonly number[] = [], eager = EAGER_ENTRIES): boolean {
   return index < total - eager && !targets.includes(index);
 }
+
+/** Characters of prose on one line of the conversation column, and the height of such a line (px). */
+const LINE_CHARS = 90;
+const LINE_HEIGHT = 22;
+
+/**
+ * A first height (px) for a message that has not been laid out yet (see {@link renderLazily}): its
+ * lines as they would wrap, plus the row's own spacing. Only an estimate, so the scrollbar and a
+ * jump land near the right place; the browser keeps the measured height once the row has shown.
+ */
+export function estimatedHeight(text: string): number {
+  let lines = 0;
+  for (let start = 0; ;) {
+    const end = text.indexOf('\n', start);
+    lines += Math.max(1, Math.ceil(((end < 0 ? text.length : end) - start) / LINE_CHARS));
+    if (end < 0) break;
+    start = end + 1;
+  }
+  return Math.min(6000, 40 + lines * LINE_HEIGHT);
+}
+
+/** Fallback for webviews without native scroll anchoring. Only live rows wholly above the
+ * viewport contribute; detached elements also report a zero rect (including bottom = 0). */
+export function readingOffsetChange(view: HTMLElement, changes: ResizeObserverEntry[], heights: WeakMap<Element, number>, pinned: boolean): number {
+  const top = view.getBoundingClientRect().top;
+  let shift = 0;
+  for (const { target, borderBoxSize, contentRect } of changes) {
+    if (!view.contains(target) || !view.clientHeight) { heights.delete(target); continue; }
+    const height = borderBoxSize?.[0]?.blockSize ?? contentRect.height;
+    const was = heights.get(target);
+    heights.set(target, height);
+    if (!pinned && was !== undefined && height !== was && target.getBoundingClientRect().bottom <= top) shift += height - was;
+  }
+  return shift;
+}

@@ -118,7 +118,7 @@ function add() {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
 }
 .entry.nested .key {

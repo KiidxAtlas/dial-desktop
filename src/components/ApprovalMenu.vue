@@ -3,16 +3,10 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type { ApprovalMode, OpenSnapshot } from "../types";
 import { engine } from "../bridge";
+import { APPROVAL_MODES as MODES } from "../approvalModes";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ snap: OpenSnapshot }>();
-
-const MODES: { mode: ApprovalMode; label: string; detail: string }[] = [
-  { mode: "readonly", label: "Read-only", detail: "Reads and searches; never changes anything" },
-  { mode: "ask", label: "Ask first", detail: "Asks before edits and commands" },
-  { mode: "write", label: "Auto-edit", detail: "Edits files freely; asks before risky commands" },
-  { mode: "auto", label: "Full auto", detail: "Runs without asking" },
-];
 
 const root = ref<HTMLElement | null>(null);
 const open = ref(false);
@@ -115,7 +109,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onOutside));
   background: var(--hover);
 }
 .label {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 .on .label {
   font-weight: 500;

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
+import { trackOverflow } from "../scrollFade";
 import type { Answer, Attachment, Question, QuestionItem } from "../types";
 import { engine, files, showToast, snapshot } from "../bridge";
 import { addBlobs, addPaths, IMAGE_FILE } from "../attachments";
@@ -18,6 +19,9 @@ const sent = ref(false);
 const step = ref(0);
 const item = computed(() => props.question.items[Math.min(step.value, props.question.items.length - 1)]);
 const last = computed(() => step.value >= props.question.items.length - 1);
+/** The scrolling question: its edges fade where more options wait (scrollbars hide at rest). */
+const scrollBox = ref<HTMLElement | null>(null);
+watch(scrollBox, (el, _, cleanup) => { if (el) cleanup(trackOverflow(el)); }, { flush: "post" });
 
 const answerable = computed(() => props.question.id !== "");
 
@@ -130,7 +134,7 @@ function onKey(event: KeyboardEvent) {
     </div>
 
     <!-- Only the question scrolls, so the actions stay in reach. -->
-    <div v-if="item" :key="item.id" class="items">
+    <div v-if="item" :key="item.id" ref="scrollBox" class="items scroll-x">
       <div class="item">
         <div class="ask">
           <span v-if="item.header" class="pill header">{{ item.header }}</span>
@@ -244,6 +248,7 @@ function onKey(event: KeyboardEvent) {
   font-variant-numeric: tabular-nums;
 }
 .items {
+  --fade: 28px;
   min-height: 0;
   overflow: auto;
   margin-right: -6px;
@@ -331,6 +336,10 @@ function onKey(event: KeyboardEvent) {
   font-size: var(--text-sm);
   font-weight: 400;
   color: var(--accent);
+}
+/* A chosen option is a shade lighter, where the accent is too faint for this small label. */
+.option.on .suggested {
+  color: var(--text-muted);
 }
 .description {
   font-size: var(--text-sm);

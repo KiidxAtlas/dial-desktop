@@ -10,6 +10,7 @@ import { notifications, setNotifications } from "../notifications";
 import { restartDone, settingFeedback } from "../settingsFeedback";
 import { changedCounts, changedTitle, hasSources, resetScope, saveScope } from "../settingScope";
 import { settingMatches } from "../settingSearch";
+import { engineMenu, menuEntry, pairTabs, pairedTab } from "../settingsNav";
 import { ui } from "../ui";
 import { engineUpdateAvailable, updates } from "../updates";
 import Icon, { PATHS } from "./Icon.vue";
@@ -144,13 +145,17 @@ const NO_PROJECT = new Set<PageId>(["overview", "appearance", "notifications", "
 const groupsShown = computed(() =>
   project.value ? DESKTOP : DESKTOP.map((g) => ({ ...g, pages: g.pages.filter((p) => NO_PROJECT.has(p.id)) })).filter((g) => g.pages.length),
 );
-/** The menu: the model pages collapse into one "Models" entry that opens the last one used. */
+/** The menu: the model pages collapse into one "Models" entry that opens the last one used. It
+    sits with Overview at the top, not alone between two headed groups. */
 const lastModelPage = ref<PageId>("providers");
-const navGroups = computed(() =>
-  groupsShown.value.map((g) => (g.pages.some((p) => isModelPage(p.id))
-    ? { title: "", pages: [{ id: lastModelPage.value, label: "Models", icon: "brain" as IconName, about: "" }] }
-    : g)),
-);
+const navGroups = computed(() => {
+  const groups = groupsShown.value.filter((g) => !g.pages.some((p) => isModelPage(p.id)));
+  if (groups.length === groupsShown.value.length) return groups;
+  const models: PageInfo = { id: lastModelPage.value, label: "Models", icon: "brain", about: "" };
+  return groups[0]?.title === ""
+    ? [{ ...groups[0], pages: [...groups[0].pages, models] }, ...groups.slice(1)]
+    : [{ title: "", pages: [models] }, ...groups];
+});
 const modelTabs = computed(() => groupsShown.value.flatMap((g) => g.pages).filter((p) => isModelPage(p.id)));
 
 const page = computed(() => (project.value ? settingsPage.value : null));
@@ -218,6 +223,20 @@ const desktopPage = computed(() => DESKTOP.flatMap((g) => g.pages).find((p) => p
 
 const all = computed(() => page.value?.settings ?? []);
 const changedIn = (t: string) => all.value.filter((s) => s.tab === t && s.modified).length;
+/** The engine's tabs as the menu lists them: Memory and Connections are a second tab on the
+ *  desktop page of the same name, and the rarely opened ones sit under "More". */
+const menu = computed(() => engineMenu(engineTabs.value));
+const moreOpen = ref(false);
+const moreShown = computed(() => moreOpen.value || (!!engineTab.value && menu.value.more.includes(engineTab.value)));
+const moreChanged = computed(() => menu.value.more.reduce((n, t) => n + changedIn(t), 0));
+/** The menu entry the page on screen belongs to, and the tabs across a paired page. */
+const entry = computed(() => menuEntry(current.value, engineTabs.value));
+const pair = computed(() => pairTabs(current.value, engineTabs.value));
+/** Changed engine settings behind a desktop page's second tab. */
+const changedUnder = (id: PageId) => {
+  const tab = pairedTab(id, engineTabs.value);
+  return tab ? changedIn(tab) : 0;
+};
 /** The engine reports which layer sets each value (older engines do not). */
 const sourced = computed(() => hasSources(all.value));
 const counts = computed(() => changedCounts(all.value));
@@ -317,6 +336,20 @@ const attention = computed(() => {
   if (project.value && c.state === "live" && !(project.value.model?.modelId || c.model)) out.push({ id: "providers", icon: "globe", title: "No model is set up", detail: "Sign in to a provider or add an API key." });
   return out;
 });
+/** What this setup is running, for the overview. */
+const setup = computed(() => {
+  const c = props.snap.connection;
+  const engine = c.state === "live" ? (c.engineVersion ? `Engine ${c.engineVersion}` : "Engine connected")
+    : c.state === "preview" ? "Design preview, no engine"
+    : c.state === "starting" ? "Engine starting…" : "Engine not running";
+  return {
+    model: project.value?.model?.label || (c.state === "live" ? c.model : ""),
+    versions: [updates.appVersion && `Dial Desktop ${updates.appVersion}`, engine].filter(Boolean).join(" · "),
+    changed: changedTotal.value
+      ? `${changedTotal.value} changed from the default${sourced.value && projectTotal.value ? `, ${projectTotal.value} saved for this project only` : ""}.`
+      : "Every engine setting is at its default.",
+  };
+});
 
 /** Save one setting, and whatever its chosen option brings along (an image model's endpoint). */
 async function save(s: Setting, value: unknown, where: SettingScope = scope.value, linked?: Record<string, unknown>) {
@@ -381,12 +414,13 @@ async function restartEngine() {
             v-for="p in g.pages"
             :key="p.id"
             class="item"
-            :class="{ active: (current === p.id || (isModelPage(p.id) && isModelPage(current))) && !overlay }"
-            :aria-current="(current === p.id || (isModelPage(p.id) && isModelPage(current))) && !overlay ? 'page' : undefined"
+            :class="{ active: (entry === p.id || (isModelPage(p.id) && isModelPage(current))) && !overlay }"
+            :aria-current="(entry === p.id || (isModelPage(p.id) && isModelPage(current))) && !overlay ? 'page' : undefined"
             @click="go(p.id)"
           >
             <Icon :name="p.icon" :size="15" />
             <span class="truncate" :title="p.label">{{ p.label }}</span>
+            <i v-if="changedUnder(p.id)" class="mark" :title="`${changedUnder(p.id)} of its settings changed from the default`" />
           </button>
         </template>
 
@@ -415,16 +449,38 @@ async function restartEngine() {
           </span>
         </div>
         <button
-          v-for="t in engineTabs"
+          v-for="t in menu.main"
           :key="t"
           class="item"
           :class="{ active: engineTab === t && !overlay }"
+          :aria-current="engineTab === t && !overlay ? 'page' : undefined"
           @click="go(`engine:${t}`)"
         >
           <Icon :name="engineInfo(t).icon" :size="15" />
           <span class="truncate">{{ engineInfo(t).label }}</span>
           <i v-if="changedIn(t)" class="mark" :title="`${changedIn(t)} changed from the default`" />
         </button>
+        <template v-if="menu.more.length">
+          <button class="item" :aria-expanded="moreShown" title="Learning, advanced and experimental settings" @click="moreOpen = !moreShown">
+            <Icon :name="moreShown ? 'chevronDown' : 'chevronRight'" :size="15" />
+            <span class="truncate">More</span>
+            <i v-if="!moreShown && moreChanged" class="mark" :title="`${moreChanged} changed from the default`" />
+          </button>
+          <template v-if="moreShown">
+            <button
+              v-for="t in menu.more"
+              :key="t"
+              class="item sub"
+              :class="{ active: engineTab === t && !overlay }"
+              :aria-current="engineTab === t && !overlay ? 'page' : undefined"
+              @click="go(`engine:${t}`)"
+            >
+              <Icon :name="engineInfo(t).icon" :size="15" />
+              <span class="truncate">{{ engineInfo(t).label }}</span>
+              <i v-if="changedIn(t)" class="mark" :title="`${changedIn(t)} changed from the default`" />
+            </button>
+          </template>
+        </template>
         <span v-if="!page && project" class="nav-hint">{{ snap.connection.state === "preview" ? "Needs the engine" : live ? "Loading…" : "Loads with the engine" }}</span>
       </nav>
 
@@ -452,6 +508,17 @@ async function restartEngine() {
             :aria-selected="current === p.id"
             :class="{ on: current === p.id }"
             @click="go(p.id)"
+          >{{ p.label }}</button>
+        </div>
+        <!-- An engine tab that shares a desktop page's name is that page's second tab. -->
+        <div v-if="!overlay && pair" class="model-tabs" role="tablist" aria-label="This page and its settings">
+          <button
+            v-for="p in pair"
+            :key="p.id"
+            role="tab"
+            :aria-selected="current === p.id"
+            :class="{ on: current === p.id }"
+            @click="go(p.id as PageId)"
           >{{ p.label }}</button>
         </div>
         <KeepAlive :key="project?.workspace.root ?? ''">
@@ -505,7 +572,18 @@ async function restartEngine() {
 
         <!-- Overview -->
         <SPage v-else-if="current === 'overview'" title="">
-          <div v-if="quick.length" class="result-scope">
+          <SGroup v-if="attention.length" title="Needs a look" plain>
+            <div class="tiles">
+              <button v-for="a in attention" :key="a.title" class="tile" @click="go(a.id)">
+                <span class="tile-icon"><Icon :name="a.icon" :size="16" /></span>
+                <span class="tile-text">
+                  <span class="tile-title">{{ a.title }}</span>
+                  <span class="tile-about">{{ a.detail }}</span>
+                </span>
+              </button>
+            </div>
+          </SGroup>
+          <div v-if="quick.length" class="result-scope" :class="{ after: attention.length }">
             <SSegmented v-model="scope" :options="scopeOptions" label="Save changes for" />
             <span class="s-note" :title="`A value saved for this project overrides the everywhere value.${sourced ? ' Values already saved for this project stay project values.' : ''}`">Changes apply to {{ scopeDestination }}.</span>
           </div>
@@ -539,20 +617,20 @@ async function restartEngine() {
               </p>
             </template>
           </SGroup>
+          <SGroup title="This setup">
+            <SRow v-if="project" label="Model in this session" :description="setup.model || 'No model is set up yet.'">
+              <button class="btn btn-secondary" @click="go('providers')">Providers</button>
+            </SRow>
+            <SRow label="Versions" :description="setup.versions">
+              <button class="btn btn-secondary" @click="go('updates')">Updates</button>
+            </SRow>
+            <SRow v-if="page" label="Changed settings" :description="setup.changed">
+              <button v-if="changedTotal" class="btn btn-secondary" @click="toggleListing('changed')">Review</button>
+            </SRow>
+          </SGroup>
           <SettingsTransfer v-if="project && page" :snap="project" :rows="all" />
           <p v-if="!project" class="s-note">Engine settings live with a project’s engine. Sign in to a provider, download local models, and check your setup here; open a project to change the rest.</p>
-          <SGroup title="Needs a look" plain>
-            <div v-if="attention.length" class="tiles">
-              <button v-for="a in attention" :key="a.title" class="tile" @click="go(a.id)">
-                <span class="tile-icon"><Icon :name="a.icon" :size="16" /></span>
-                <span class="tile-text">
-                  <span class="tile-title">{{ a.title }}</span>
-                  <span class="tile-about">{{ a.detail }}</span>
-                </span>
-              </button>
-            </div>
-            <p v-else class="s-note">Nothing needs your attention. Every other setting is in the list on the left.</p>
-          </SGroup>
+          <p v-else-if="!attention.length" class="s-note overview-end">Nothing needs your attention. Every other setting is in the list on the left.</p>
         </SPage>
 
         <!-- Project pages drawn on SPage themselves. -->
@@ -669,7 +747,7 @@ async function restartEngine() {
 }
 h1 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--text-md);
   font-weight: 600;
 }
 .close {
@@ -727,7 +805,7 @@ h1 {
   background: none;
   color: var(--text);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
 }
 .find input::placeholder {
   color: var(--text-faint);
@@ -745,7 +823,7 @@ h1 {
   align-items: center;
   justify-content: space-between;
   margin: 14px 10px 4px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-faint);
 }
@@ -781,7 +859,7 @@ h1 {
   height: 30px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-muted);
   text-align: left;
   transition: background 120ms var(--ease), color 120ms var(--ease);
@@ -862,6 +940,13 @@ h1 {
   margin: 0;
 }
 .result-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
+.result-scope.after { margin-top: 26px; }
+.result-scope.after + .s-group { margin-top: 0; }
+/* The hint sits on the switch's centre line; its own top margin is for notes under a card. */
+.result-scope .s-note { margin: 0; }
+.overview-end { margin: 18px 4px 0; }
+/* Pages under "More" sit a step in. */
+.item.sub { padding-left: 22px; }
 .scope-note {
   margin: -10px 0 18px;
   font-size: 12px;
@@ -896,7 +981,7 @@ h1 {
 .nothing {
   margin: 48px 0;
   text-align: center;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-faint);
 }
 .raw {
@@ -904,7 +989,7 @@ h1 {
 }
 .raw summary {
   margin: 0 4px 8px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-faint);
   cursor: pointer;
 }
@@ -963,7 +1048,7 @@ h1 {
   min-width: 0;
 }
 .tile-title {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   color: var(--text);
 }
 .tile-about {

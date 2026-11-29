@@ -180,7 +180,7 @@ function openSetup() {
   height: 32px;
   border-radius: 50%;
   background: var(--danger, #d9534f);
-  color: #fff;
+  color: var(--on-accent);
   transition: filter 120ms var(--ease);
 }
 .end:hover { filter: brightness(1.1); }

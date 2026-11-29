@@ -8,7 +8,7 @@ use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, Window};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 pub(super) const MIN_WIDTH: f64 = 640.;
-pub(super) const MIN_HEIGHT: f64 = 440.;
+pub(super) const MIN_HEIGHT: f64 = 520.;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Placement {

@@ -121,11 +121,11 @@ function askRecipe(r: Recipe) {
 
 <style scoped>
 .pins { display: grid; gap: 10px; min-width: 0; }
-h4, p { margin: 0; } h4 { font-size: 13px; margin-top: 4px; }
+h4, p { margin: 0; } h4 { font-size: var(--text-base); margin-top: 4px; }
 p, small { color: var(--text-muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 button { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; color: var(--text); padding: 5px 9px; font: inherit; font-size: 12px; cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; } .primary { background: var(--active); }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--text-muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: var(--text-xs); color: var(--text-muted); }
 .legend span { display: inline-flex; align-items: center; gap: 4px; } .legend i { width: 8px; height: 8px; border-radius: 2px; background: var(--k); }
 .power { --k: var(--danger); } .ground { --k: var(--text-faint); } .io { --k: var(--teal); } .caution { --k: var(--warning); } .reserved { --k: var(--border-strong); }
 .pin { display: grid; justify-items: center; gap: 0; padding: 4px 2px; min-width: 0; border-color: var(--border); border-bottom: 3px solid var(--k); font-family: var(--font-mono, monospace); }
@@ -143,21 +143,21 @@ button:disabled { opacity: .55; cursor: default; } .primary { background: var(--
 .pin.wide { display: flex; justify-content: space-between; gap: 6px; padding: 3px 7px; min-height: 24px; align-items: center; }
 .pin.wide em { font: 10px/1.2 var(--font-ui); font-style: normal; color: var(--text); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail { display: grid; gap: 7px; padding: 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); }
-.detail header { display: flex; justify-content: space-between; align-items: center; gap: 8px; } .detail strong { font-size: 13px; }
-.tag { font-size: 11px; color: var(--text-muted); display: inline-flex; align-items: center; gap: 5px; } .tag::before { content: ''; width: 8px; height: 8px; border-radius: 2px; background: var(--k); }
+.detail header { display: flex; justify-content: space-between; align-items: center; gap: 8px; } .detail strong { font-size: var(--text-base); }
+.tag { font-size: var(--text-xs); color: var(--text-muted); display: inline-flex; align-items: center; gap: 5px; } .tag::before { content: ''; width: 8px; height: 8px; border-radius: 2px; background: var(--k); }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 0; padding: 0; }
-.chips li { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--bubble); color: var(--text-muted); }
+.chips li { font-size: var(--text-xs); padding: 2px 7px; border-radius: 999px; background: var(--bubble); color: var(--text-muted); }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .hint { font-style: italic; }
 .recipes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .recipes > li { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; } .recipes > li.open { border-color: var(--border-strong); }
 .recipe { display: grid; gap: 1px; width: 100%; text-align: left; border: 0; border-radius: 0; padding: 8px 10px; background: transparent; }
-.recipe strong { font-size: 12.5px; } .recipe:hover { background: var(--hover); }
+.recipe strong { font-size: var(--text-sm); } .recipe:hover { background: var(--hover); }
 .steps { display: grid; gap: 8px; padding: 0 10px 10px; }
 table { border-collapse: collapse; font-size: 12px; width: 100%; }
-th { text-align: left; font-weight: 500; color: var(--text-faint); font-size: 11px; padding: 2px 0; }
+th { text-align: left; font-weight: 500; color: var(--text-faint); font-size: var(--text-xs); padding: 2px 0; }
 td { padding: 3px 6px 3px 0; border-top: 1px solid var(--border); vertical-align: middle; overflow-wrap: anywhere; }
-.pin.inline { display: inline-block; padding: 1px 6px; font-size: 11px; }
+.pin.inline { display: inline-block; padding: 1px 6px; font-size: var(--text-xs); }
 ol { margin: 0; padding-left: 18px; font-size: 12px; color: var(--text-muted); display: grid; gap: 3px; line-height: 1.45; }
 .reply { display: grid; gap: 4px; } .reply code { font-family: var(--font-mono, monospace); }
 .reply pre { margin: 0; padding: 8px; border-radius: 6px; background: var(--bubble); font: 11.5px/1.45 var(--font-mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: auto; }

@@ -59,14 +59,14 @@ const open = computed(() => props.highlighted || !!props.occurrence || ui.expand
   color: var(--text-faint);
 }
 .label {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 560;
   white-space: nowrap;
 }
 .sender {
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
 }
 .chevron {

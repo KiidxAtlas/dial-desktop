@@ -13,16 +13,19 @@ export interface Layout {
   sidebarOpen: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
+  /** The terminal stays below whichever other panel shows, instead of being a panel of its own. */
+  terminalDocked: boolean;
 }
 
 /** Read a stored layout, falling back to the defaults for anything missing or malformed. */
 export function parseLayout(raw: string | null): Layout {
-  const layout: Layout = { sidebarOpen: true, inspectorOpen: false, inspectorTab: "plan" };
+  const layout: Layout = { sidebarOpen: true, inspectorOpen: false, inspectorTab: "plan", terminalDocked: false };
   try {
     const value = JSON.parse(raw ?? "{}");
     if (typeof value?.sidebarOpen === "boolean") layout.sidebarOpen = value.sidebarOpen;
     if (typeof value?.inspectorOpen === "boolean") layout.inspectorOpen = value.inspectorOpen;
     if (INSPECTOR_TABS.includes(value?.inspectorTab)) layout.inspectorTab = value.inspectorTab;
+    if (typeof value?.terminalDocked === "boolean") layout.terminalDocked = value.terminalDocked;
   } catch {
     // A damaged value opens the usual layout.
   }
@@ -67,6 +70,7 @@ export const ui = reactive({
   transcriptJump: null as (import("./types").TranscriptHit & { root: string }) | null,
   inspectorOpen: layout.inspectorOpen,
   inspectorTab: layout.inspectorTab,
+  terminalDocked: layout.terminalDocked,
   /** The side panel was put away for an empty session (not by you), so a restart keeps it open. */
   inspectorParked: false,
   /** The changed file whose diff the Changes panel shows, or `null` for the list. */
@@ -88,8 +92,12 @@ export const ui = reactive({
   typeOpen: null as string | null,
   /** With a type open: the type itself, or its own conversation. */
   typeMode: "type" as "type" | "chat",
+  /** The Identity currently open in the Identity editor modal, by id. */
+  identityEditorId: null as string | null,
   /** Sessions picked in the sidebar with ⌘/Ctrl- or Shift-click, by id. */
   picked: new Set<string>(),
+  /** Latest session-open request, until its conversation is shown or the request ends. */
+  opening: null as { id: string; root: string } | null,
   /** The session whose name is being edited, and where: the sidebar row or the title bar. */
   renaming: null as { id: string; place: "sidebar" | "title" } | null,
   /** The open context menu, at a point in the window. */
@@ -107,10 +115,10 @@ export const ui = reactive({
 });
 
 watch(
-  () => [ui.sidebarOpen, ui.inspectorOpen || ui.inspectorParked, ui.inspectorTab] as const,
-  ([sidebarOpen, inspectorOpen, inspectorTab]) => {
+  () => [ui.sidebarOpen, ui.inspectorOpen || ui.inspectorParked, ui.inspectorTab, ui.terminalDocked] as const,
+  ([sidebarOpen, inspectorOpen, inspectorTab, terminalDocked]) => {
     try {
-      localStorage.setItem(LAYOUT_KEY, JSON.stringify({ sidebarOpen, inspectorOpen, inspectorTab }));
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify({ sidebarOpen, inspectorOpen, inspectorTab, terminalDocked }));
     } catch {
       // Storage may be unavailable; the layout still holds for this run.
     }

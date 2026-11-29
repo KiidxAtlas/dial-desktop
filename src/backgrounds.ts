@@ -8,6 +8,7 @@ import { cloudprint } from "./cloudprint";
 import { orbitalEarth } from "./orbitalEarth";
 import { koiPond } from "./koiPond";
 import { lanternWatch, prepareLanternWatch } from "./lanternWatch";
+import { nightExpress, prepareNightExpress } from "./nightExpress";
 import { files, showToast } from "./bridge";
 
 /**
@@ -41,7 +42,8 @@ export interface BackgroundPrefs {
 }
 
 export const MAX_DIM = 0.9;
-export const DEFAULT_PREFS: BackgroundPrefs = { id: "lantern-watch", path: null, dim: 0.62, placement: "always", motion: true };
+/** Artwork starts behind a new session only: a conversation reads best on a plain surface. */
+export const DEFAULT_PREFS: BackgroundPrefs = { id: "lantern-watch", path: null, dim: 0.62, placement: "empty", motion: true };
 const STORAGE_KEY = "dial.background";
 
 // ---------------------------------------------------------------------------------------------
@@ -266,6 +268,7 @@ export const PRESETS: Preset[] = [
   { id: "cloudprint", name: "Cloudprint", paint: cloudprint, moving: true },
   { id: "orbital-earth", name: "Orbital Earth", paint: orbitalEarth, moving: true },
   { id: "lantern-watch", name: "Lantern Watch", paint: lanternWatch, prepare: prepareLanternWatch, moving: true },
+  { id: "night-express", name: "Night Express", paint: nightExpress, prepare: prepareNightExpress, moving: true },
 ];
 
 // ---------------------------------------------------------------------------------------------

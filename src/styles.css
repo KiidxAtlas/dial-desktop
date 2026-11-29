@@ -19,15 +19,16 @@
   --focus-border: rgb(222 220 209 / 26%);
   --text: #f3f2ec;
   --text-muted: #bfbdb4;
-  --text-faint: #8b8981;
+  --text-faint: #a6a49c;
   --text-strong: #ffffff;
-  --accent: #d97757;
-  --accent-hover: #e3886a;
+  --accent: #e38b6d;
+  --accent-hover: #eb9a80;
   --accent-soft: #f2c2ad;
-  --on-accent: #ffffff;
+  /* Dark ink: white on the clay accent is too faint for small labels. */
+  --on-accent: #1f1e1d;
   --code-inline: #ead9c9;
   --success: #6cbf86;
-  --danger: #e2766b;
+  --danger: #ea8a7e;
   --warning: #dcae5a;
   --info: #8ea9da;
   --violet: #b49be0;
@@ -50,20 +51,20 @@
   --focus-border: rgb(31 30 29 / 28%);
   --text: #1f1e1d;
   --text-muted: #57564f;
-  --text-faint: #6b6962;
+  --text-faint: #63615a;
   --text-strong: #000000;
-  --accent: #c96442;
-  --accent-hover: #b5583a;
+  --accent: #9c4527;
+  --accent-hover: #883a1f;
   --accent-soft: #eba78c;
   --on-accent: #ffffff;
   /* Neutral ink: a rust tint read like an error next to real error text. */
   --code-inline: #3d3a35;
-  --success: #2f8a4f;
-  --danger: #c4483c;
-  --warning: #a8751c;
+  --success: #27784a;
+  --danger: #b23a30;
+  --warning: #7d560f;
   --info: #3f63b8;
-  --violet: #7a5bc4;
-  --teal: #2b8a7e;
+  --violet: #6f55b5;
+  --teal: #217267;
   --shadow-pop: 0 12px 32px rgb(31 30 29 / 14%), 0 0 0 1px var(--border-strong);
 
   color-scheme: light;
@@ -552,7 +553,7 @@ kbd {
 .reply-app > details > summary::before,
 .reply-diagram summary::before {
   content: "›";
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 1;
   transition: transform 0.15s var(--ease);
 }
@@ -673,7 +674,7 @@ kbd {
 .prose table {
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   display: block;
   overflow-x: auto;
   max-width: 100%;
@@ -744,7 +745,8 @@ kbd {
   font: var(--text-xs) / 1 var(--font-mono);
   text-transform: lowercase;
   color: var(--text-faint);
-  padding: 5px 8px;
+  min-height: 26px;
+  padding: 0 10px;
   border-radius: var(--radius-sm);
 }
 .code-head .copy:hover {

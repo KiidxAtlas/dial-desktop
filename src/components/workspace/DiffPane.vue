@@ -170,9 +170,10 @@ function openInFiles() {
   showFile(relative.value);
 }
 
-watch([() => props.root, () => props.path, () => props.revision, scope], ([root, path], previous) => {
-  // Changing files unmounts the old scroll container. Refreshing the same file keeps it in place.
-  if (root !== previous[0] || path !== previous[1]) view.value = null;
+watch([() => props.root, () => props.path, scope, () => props.revision], ([root, path, mode], previous) => {
+  // A hunk and its actions must belong to the selected file AND scope. Only refreshes
+  // of the same view can safely keep its content and scroll position while loading.
+  if (root !== previous[0] || path !== previous[1] || mode !== previous[2]) view.value = null;
   void load();
 }, { immediate: true });
 watch(workspaceChange, ({ root }) => {
@@ -228,13 +229,13 @@ function more(event: MouseEvent) {
       ><Icon :name="expanded ? 'compress' : 'expand'" :size="14" /></button>
       <button class="icon-btn" title="More: ask Dial, open in Files, copy, revert" aria-label="More file actions" @click="more"><Icon name="more" :size="14" /></button>
     </div>
-    <div v-if="view" class="scope-bar">
+    <div class="scope-bar">
       <div class="scopes" role="tablist" aria-label="Diff view">
         <button v-for="mode in (['all', 'unstaged', 'staged'] as const)" :key="mode" role="tab" :aria-selected="scope === mode" class="scope-tab" :class="{ on: scope === mode }" @click="scope = mode">
           {{ mode === 'all' ? 'All' : mode === 'unstaged' ? 'Unstaged' : 'Staged' }}
         </button>
       </div>
-      <p class="note"><strong>{{ baseLabel }}</strong><template v-if="view.nested"> · Open this repository as a project to stage, revert or commit changes.</template></p>
+      <p v-if="view" class="note"><strong>{{ baseLabel }}</strong><template v-if="view.nested"> · Open this repository as a project to stage, revert or commit changes.</template></p>
     </div>
     <div v-if="view?.conflicted && !view.nested" class="conflict-bar" role="region" aria-label="Merge conflict resolution">
       <strong>Merge conflict</strong>
@@ -249,6 +250,7 @@ function more(event: MouseEvent) {
       <strong>{{ error.title }}</strong>
       <span v-if="error.hint">{{ error.hint }}</span>
       <span class="mono detail">{{ error.detail }}</span>
+      <button class="btn btn-secondary" @click="load">Retry</button>
     </div>
     <div v-else-if="view && !view.diff" class="empty">
       <strong>{{ scope === 'staged' ? 'No staged changes' : scope === 'unstaged' ? 'No unstaged changes' : 'No uncommitted changes' }}</strong>

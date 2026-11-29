@@ -1,14 +1,19 @@
 <script lang="ts">
-import type { ImageFile } from "../bridge";
+import { shallowRef, watch as watchShared } from "vue";
+import { snapshot, type ImageFile } from "../bridge";
 
 // Shared by every row. Generated files are never overwritten, so a path's preview is reused
 // across snapshots and re-renders instead of being read again.
 const cache = new Map<string, Promise<ImageFile>>();
+// The open project, followed once for all rows: a conversation with many images would otherwise
+// run one watcher per image for every snapshot of a streaming answer.
+const projectRoot = shallowRef(snapshot.value?.workspace?.root);
+watchShared(() => snapshot.value?.workspace?.root, (root) => { projectRoot.value = root; }, { flush: "sync" });
 </script>
 
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { files, snapshot } from "../bridge";
+import { files } from "../bridge";
 import { openImageMenu } from "../imageActions";
 import { viewAttachment, viewImage } from "../imageViewer";
 import Icon from "./Icon.vue";
@@ -27,7 +32,7 @@ const image = ref<ImageFile | null>(null);
 const error = ref<string | null>(null);
 
 watch(
-  [() => props.path, () => snapshot.value?.workspace?.root],
+  [() => props.path, projectRoot],
   async ([path, root], _, onCleanup) => {
     let current = true;
     onCleanup(() => { current = false; });
@@ -149,7 +154,7 @@ img {
   height: 48px;
 }
 .chip-name {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-muted);
 }
 .compact .missing {
@@ -159,7 +164,7 @@ img {
   padding: 6px;
   border-radius: var(--radius-md);
   box-shadow: inset 0 0 0 1px var(--border);
-  font-size: 11px;
+  font-size: var(--text-xs);
   text-align: center;
 }
 @media (prefers-reduced-motion: reduce) {

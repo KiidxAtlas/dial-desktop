@@ -69,12 +69,12 @@ test("expanded keys differ between sessions", () => {
 });
 
 test("a stored layout falls back to the defaults for missing or bad values", () => {
-  const defaults = { sidebarOpen: true, inspectorOpen: false, inspectorTab: "plan" };
+  const defaults = { sidebarOpen: true, inspectorOpen: false, inspectorTab: "plan", terminalDocked: false };
   assert.deepEqual(parseLayout(null), defaults);
   assert.deepEqual(parseLayout("not json"), defaults);
   assert.deepEqual(parseLayout('{"sidebarOpen":"no","inspectorTab":"nope"}'), defaults);
   for (const inspectorTab of ["terminal", "workers", "peers"]) {
-    const layout = { sidebarOpen: false, inspectorOpen: true, inspectorTab };
+    const layout = { sidebarOpen: false, inspectorOpen: true, inspectorTab, terminalDocked: inspectorTab === "terminal" };
     assert.deepEqual(parseLayout(JSON.stringify(layout)), layout);
   }
 });

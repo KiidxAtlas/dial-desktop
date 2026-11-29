@@ -4,14 +4,14 @@
 //! every polled [`Message`] back as an [`Update`], then wakes the UI. The worker never answers
 //! anything on the user's behalf: approvals, aborts and prompts only come from commands.
 
-use dial_client::{Client, Decision, Launch, Message, Ready, RequestId};
+use dial_client::{Client, Decision, Launch, Message, PollWaker, Ready, RequestId};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
@@ -19,12 +19,11 @@ pub(crate) mod watch;
 
 /// Engine startup can include model discovery; give it room before calling it failed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Poll interval while active/streaming or immediately after a command; keeps UI clicks crisp.
-const POLL_ACTIVE: Duration = Duration::from_millis(2);
-/// Poll interval when completely idle (no recent commands or engine messages).
-const POLL_IDLE: Duration = Duration::from_millis(15);
-/// Keep using `POLL_ACTIVE` this long after any command or message activity.
-const ACTIVE_WINDOW: Duration = Duration::from_millis(250);
+/// Idle wait inside `Client::poll`; woken immediately via [`PollWaker`] whenever a command or
+/// shutdown is queued, or when a frame arrives from the engine.
+const POLL_WAIT: Duration = Duration::from_secs(60);
+/// Brief sleep while waiting for a previous engine's shutdown thread to exit during reconnect.
+const PREVIOUS_SHUTDOWN_POLL: Duration = Duration::from_millis(5);
 /// Maximum ready engine messages drained in one batch before re-checking outbound UI commands.
 const MAX_DRAIN_BATCH: usize = 32;
 /// Grace for a graceful `shutdown` before the engine is killed.
@@ -55,6 +54,107 @@ pub struct TypeContext {
     pub briefing: String,
 }
 
+/// Focused file or diff open in Desktop's inspector, attached transiently when supported.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ClientFileFocus {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<(u32, u32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+}
+
+/// Active tab in Desktop's built-in browser panel, attached transiently when supported.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ClientBrowserFocus {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+}
+
+/// Transient UI context forwarded to engines advertising `features.client_context`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ClientContext {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub voice_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_panel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_file: Option<ClientFileFocus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<ClientBrowserFocus>,
+}
+
+impl ClientContext {
+    pub fn is_empty(&self) -> bool {
+        !self.voice_mode
+            && self.active_panel.is_none()
+            && self.active_file.is_none()
+            && self.browser.is_none()
+    }
+}
+
+/// Reference file attached to an active Identity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct IdentityFileRef {
+    pub name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+
+/// Reference site link attached to an active Identity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct IdentityLinkRef {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_path: Option<String>,
+}
+
+/// Documentation entry attached to an active Identity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct IdentityDocRef {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_path: Option<String>,
+}
+
+/// Active Identity persona forwarded to engines advertising `features.identity_context`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct IdentityContext {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources_dir: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<IdentityFileRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<IdentityLinkRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub docs: Vec<IdentityDocRef>,
+}
+
 /// Something the user asked the engine to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -63,8 +163,14 @@ pub enum Command {
         text: String,
         images: Vec<String>,
         inline_images: Vec<String>,
+        /// Project-relative audio/video the model takes natively (`media`); empty sends no field.
+        media: Vec<String>,
         /// The Type scope of the prompt. `None` sends no field: an engine that predates `type_context`.
         type_context: Option<TypeScope>,
+        /// Transient Desktop UI state (voice mode, focused file/diff, browser URL). `None` omits the field.
+        client_context: Option<ClientContext>,
+        /// Active Identity persona for this turn. `None` omits the field.
+        identity_context: Option<IdentityContext>,
     },
     /// Answer a pending approval.
     Approve {
@@ -154,7 +260,10 @@ pub enum Command {
     /// Add guidance to the running turn; the engine takes it at its next step.
     Steer { text: String, scope: Option<TypeScope> },
     /// Send the last unanswered prompt (a failed or stopped turn) again.
-    Retry,
+    Retry {
+        client_context: Option<ClientContext>,
+        identity_context: Option<IdentityContext>,
+    },
     /// Summarize the conversation so far to free context.
     Compact,
     /// Start voice mode: the engine reads each final answer aloud.
@@ -162,7 +271,10 @@ pub enum Command {
         instructions: Option<String>,
     },
     /// Record one utterance and run it as a turn.
-    LiveListen,
+    LiveListen {
+        client_context: Option<ClientContext>,
+        identity_context: Option<IdentityContext>,
+    },
     /// Silence (or unsilence) spoken replies.
     LiveMute(bool),
     /// End voice mode.
@@ -269,7 +381,10 @@ impl Command {
                 text,
                 images,
                 inline_images,
+                media,
                 type_context,
+                client_context,
+                identity_context,
             } => {
                 // Engine admission requires nonblank text even when the turn has images.
                 let text = if text.trim().is_empty() && !(images.is_empty() && inline_images.is_empty()) {
@@ -293,6 +408,9 @@ impl Command {
                 if !inline_images.is_empty() {
                     params["inline_images"] = json!(inline_images);
                 }
+                if !media.is_empty() {
+                    params["media"] = json!(media);
+                }
                 match type_context {
                     // A modern engine: `null` states that the prompt names no Type.
                     Some(TypeScope::Plain) => params["type_context"] = Value::Null,
@@ -300,6 +418,12 @@ impl Command {
                         params["type_context"] = json!({ "id": context.id, "briefing": context.briefing });
                     }
                     Some(TypeScope::Framed(_)) | None => {}
+                }
+                if let Some(ctx) = client_context.as_ref().filter(|ctx| !ctx.is_empty()) {
+                    params["client_context"] = json!(ctx);
+                }
+                if let Some(identity) = identity_context.as_ref() {
+                    params["identity_context"] = json!(identity);
                 }
                 (Purpose::Turn, "send", params)
             }
@@ -412,7 +536,19 @@ impl Command {
                 (Purpose::Steer, "steer", json!({ "text": text }))
             }
             // A retry starts a turn, so its reply settles the turn like `send`'s.
-            Self::Retry => (Purpose::Turn, "retry", json!({})),
+            Self::Retry {
+                client_context,
+                identity_context,
+            } => {
+                let mut params = json!({});
+                if let Some(ctx) = client_context.as_ref().filter(|ctx| !ctx.is_empty()) {
+                    params["client_context"] = json!(ctx);
+                }
+                if let Some(identity) = identity_context.as_ref() {
+                    params["identity_context"] = json!(identity);
+                }
+                (Purpose::Turn, "retry", params)
+            }
             Self::Compact => (Purpose::Compact, "compact", json!({ "reason": "manual" })),
             Self::LiveStart { instructions } => {
                 let mut params = json!({});
@@ -421,7 +557,19 @@ impl Command {
                 }
                 (Purpose::LiveStart, "live_start", params)
             }
-            Self::LiveListen => (Purpose::Listen, "live_listen", json!({})),
+            Self::LiveListen {
+                client_context,
+                identity_context,
+            } => {
+                let mut params = json!({});
+                if let Some(ctx) = client_context.as_ref().filter(|ctx| !ctx.is_empty()) {
+                    params["client_context"] = json!(ctx);
+                }
+                if let Some(identity) = identity_context.as_ref() {
+                    params["identity_context"] = json!(identity);
+                }
+                (Purpose::Listen, "live_listen", params)
+            }
             Self::LiveMute(muted) => (Purpose::LiveMute, "live_mute", json!({ "muted": muted })),
             Self::LiveStop => (Purpose::LiveStop, "live_stop", json!({})),
             Self::LiveSpeak(Some(text)) => (Purpose::Speak, "live_speak", json!({ "text": text })),
@@ -475,7 +623,7 @@ struct Work {
 }
 
 enum Call {
-    Command(Command),
+    Command(Box<Command>),
     Rpc(&'static str, Value),
     Watch { session: String, request: watch::Request },
     Preset { session: String, roles: Value, main: Option<PresetModel> },
@@ -511,6 +659,7 @@ pub struct Engine {
     commands: Sender<Work>,
     updates: Receiver<Update>,
     stop: Arc<AtomicBool>,
+    poll_waker: Arc<OnceLock<PollWaker>>,
     done: Receiver<()>,
     worker: Option<JoinHandle<()>>,
 }
@@ -535,6 +684,8 @@ impl Engine {
         let (done_tx, done) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let poll_waker = Arc::new(OnceLock::new());
+        let worker_poll_waker = Arc::clone(&poll_waker);
         let worker = thread::Builder::new()
             .name("dial-engine".into())
             .spawn(move || {
@@ -549,12 +700,12 @@ impl Engine {
                             waker();
                             return;
                         }
-                        thread::sleep(POLL_ACTIVE);
+                        thread::sleep(PREVIOUS_SHUTDOWN_POLL);
                     }
                 }
                 let launch = prepare();
                 if !worker_stop.load(Ordering::SeqCst) {
-                    run(&launch, &command_rx, &update_tx, &worker_stop, &waker);
+                    run(&launch, &command_rx, &update_tx, &worker_stop, &worker_poll_waker, &waker);
                 }
                 let _ = done_tx.send(());
                 waker();
@@ -564,6 +715,7 @@ impl Engine {
             commands,
             updates,
             stop,
+            poll_waker,
             done,
             worker: Some(worker),
         }
@@ -582,13 +734,13 @@ impl Engine {
     /// Report when the worker is no longer available to accept a user draft.
     pub fn enqueue(&self, command: Command) -> Result<(), String> {
         self.queue(Work {
-            call: Call::Command(command),
+            call: Call::Command(Box::new(command)),
             reply: None,
         })
     }
 
     pub fn submit(&self, command: Command) -> Result<RpcReply, String> {
-        self.with_reply(Call::Command(command))
+        self.with_reply(Call::Command(Box::new(command)))
     }
 
     pub fn rpc(&self, method: &'static str, params: Value) -> Result<RpcReply, String> {
@@ -616,7 +768,11 @@ impl Engine {
     fn queue(&self, work: Work) -> Result<(), String> {
         self.commands
             .send(work)
-            .map_err(|_| "Dial has stopped".into())
+            .map_err(|_| "Dial has stopped".to_owned())?;
+        if let Some(waker) = self.poll_waker.get() {
+            waker.wake();
+        }
+        Ok(())
     }
 
     /// Updates queued since the last call.
@@ -627,8 +783,10 @@ impl Engine {
     /// Ask the engine to shut down gracefully and wait a bounded time for it.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(waker) = self.poll_waker.get() {
+            waker.wake();
+        }
         // A worker still inside the connect handshake cannot see the flag; do not block the UI on
-        // it. Dropping the client later closes the engine's stdin, which ends it.
         if self
             .done
             .recv_timeout(SHUTDOWN + Duration::from_secs(1))
@@ -737,6 +895,7 @@ fn run(
     commands: &Receiver<Work>,
     updates: &Sender<Update>,
     stop: &AtomicBool,
+    poll_waker: &OnceLock<PollWaker>,
     waker: &Waker,
 ) {
     let emit = |update: Update| {
@@ -751,11 +910,11 @@ fn run(
             return;
         }
     };
+    let _ = poll_waker.set(client.waker());
     let prepare_local_model_supported = supports_local_preparation(client.ready());
     let mut board = watch::Board::new(client.ready().session_id.clone());
     emit(Update::Connected(Box::new(client.ready().clone())));
     let mut replies = HashMap::new();
-    let mut last_activity = Instant::now();
     loop {
         if stop.load(Ordering::SeqCst) {
             let _ = client.shutdown(SHUTDOWN);
@@ -764,12 +923,11 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Work { call, reply }) => {
-                    last_activity = Instant::now();
                     let mut board_read = None;
                     let (command, method, params) = match call {
                         Call::Command(command) => {
                             let (_, method, params) = command.negotiated_request(prepare_local_model_supported);
-                            (Some(command), method, params)
+                            (Some(*command), method, params)
                         }
                         Call::Rpc(method, params) => (None, method, params),
                         Call::Watch { session, request } => {
@@ -834,23 +992,17 @@ fn run(
                 }
             }
         }
-        let poll_timeout = if last_activity.elapsed() < ACTIVE_WINDOW {
-            POLL_ACTIVE
-        } else {
-            POLL_IDLE
-        };
         let mut first = true;
         for _ in 0..MAX_DRAIN_BATCH {
             if stop.load(Ordering::SeqCst) {
                 let _ = client.shutdown(SHUTDOWN);
                 return;
             }
-            let wait = if first { poll_timeout } else { Duration::ZERO };
+            let wait = if first { POLL_WAIT } else { Duration::ZERO };
             first = false;
             let Some(message) = client.poll(wait) else {
                 break;
             };
-            last_activity = Instant::now();
             board.observe(&message, client.lost_events());
             let ended = matches!(message, Message::Disconnected { .. });
             if let Message::Response { id, result, .. } = &message

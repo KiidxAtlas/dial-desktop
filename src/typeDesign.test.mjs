@@ -86,6 +86,23 @@ test('recent sessions group by age once they span more than one', async t => {
   assert.deepEqual(names([...rows, external]), names(rows));
   assert.deepEqual(names([external], 'external'), ['Recents:external'], 'explicit search still allows attachment');
   assert.deepEqual(names([row('attach 1234567890abcdef', ''), row('attach -- 1234567890abcdef', ''), row('attach a file', '')]), ['Recents:attach a file']);
+  const busy = [...rows, row('run', 'just now', { running: true }), row('ask', '2d ago', { waiting: true, running: true, pinned: true })];
+  assert.deepEqual(names(busy).slice(0, 3), ['Needs you:ask', 'Working:run', 'Pinned:p'], 'a session waiting for the user comes first');
+});
+
+test('a busy session row says what it is doing; the one on screen says what exactly', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { sessionStatus } = await vite.ssrLoadModule('/src/sessionActions.ts');
+  const snap = { approvals: [{ approvalId: 'a', tool: 'bash', summary: 'git push' }], question: null, plan: [{ text: 'Write tests', status: 'in_progress' }] };
+  const idle = { approvals: [], question: null, plan: [] };
+  assert.equal(sessionStatus({ running: false, waiting: false, selected: true }, snap), '');
+  assert.equal(sessionStatus({ running: true, waiting: true, selected: true }, snap), 'Approve: git push');
+  assert.equal(sessionStatus({ running: true, waiting: true, selected: true }, { ...snap, question: {} }), 'Has a question for you');
+  assert.equal(sessionStatus({ running: true, waiting: true, selected: false }, snap), 'Waiting for you');
+  assert.equal(sessionStatus({ running: true, waiting: false, selected: true }, snap), 'Write tests');
+  assert.equal(sessionStatus({ running: true, waiting: false, selected: true }, idle), 'Working');
+  assert.equal(sessionStatus({ running: true, waiting: false, selected: false }, snap), 'Working');
 });
 
 test('switching selection keeps the same rows in Recents, including around a blank session', async t => {
@@ -99,4 +116,24 @@ test('switching selection keeps the same rows in Recents, including around a bla
     assert.equal(groups[0].name, 'Recents', 'selecting the blank must not shift Recents down');
     assert.equal(groups.some(g => g.sessions.some(s => s.id === 'blank')), selected === 'blank');
   }
+});
+
+test('opening a working session does not reorder the Working group', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { sessionGroups } = await vite.ssrLoadModule('/src/sessionActions.ts');
+  const row = (id, extra = {}) => ({ id, title: id, meta: 'just now', empty: false, running: true, waiting: false, ...extra });
+  const working = (sessions, filter) => sessionGroups({ sessions, workspace: { root: 'busy' } }, filter).find(g => g.name === 'Working')?.sessions.map(s => s.id);
+  assert.deepEqual(working([row('a'), row('b'), row('c')]), ['a', 'b', 'c']);
+  // The engine lists the opened session first; the group keeps its order.
+  assert.deepEqual(working([row('c', { selected: true }), row('a'), row('b')]), ['a', 'b', 'c']);
+  assert.deepEqual(working([row('b', { selected: true }), row('c'), row('a')]), ['a', 'b', 'c']);
+  // A search that hides a row doesn't send it to the bottom afterwards.
+  assert.deepEqual(working([row('a'), row('b'), row('c')], 'c'), ['c']);
+  assert.deepEqual(working([row('c'), row('b'), row('a')]), ['a', 'b', 'c']);
+  // Needs you and back keeps the place; a session that stops and starts again goes last.
+  assert.deepEqual(working([row('a', { waiting: true }), row('b'), row('c')]), ['b', 'c']);
+  assert.deepEqual(working([row('c'), row('a'), row('b')]), ['a', 'b', 'c']);
+  working([row('b'), row('c'), row('a', { running: false })]);
+  assert.deepEqual(working([row('a'), row('b'), row('c')]), ['b', 'c', 'a']);
 });

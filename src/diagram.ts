@@ -6,8 +6,8 @@ export type DiagramTheme = 'light' | 'dark';
 /** Colours matched to the app's dark and light palettes; CSS shows the one in effect.
  * Nodes are translucent, so they read as glass over the conversation or background art. */
 const THEMES = {
-  dark: { bg: '#262624', fg: '#f3f2ec', line: 'rgb(222 220 209 / 0.34)', accent: '#d97757', muted: '#bfbdb4', surface: 'rgb(57 57 54 / 0.72)', border: 'rgb(222 220 209 / 0.18)' },
-  light: { bg: '#faf9f5', fg: '#1f1e1d', line: 'rgb(31 30 29 / 0.3)', accent: '#c96442', muted: '#57564f', surface: 'rgb(255 255 255 / 0.82)', border: 'rgb(31 30 29 / 0.16)' },
+  dark: { bg: '#262624', fg: '#f3f2ec', line: 'rgb(222 220 209 / 0.34)', accent: '#e38b6d', muted: '#bfbdb4', surface: 'rgb(57 57 54 / 0.72)', border: 'rgb(222 220 209 / 0.18)' },
+  light: { bg: '#faf9f5', fg: '#1f1e1d', line: 'rgb(31 30 29 / 0.3)', accent: '#9c4527', muted: '#57564f', surface: 'rgb(255 255 255 / 0.82)', border: 'rgb(31 30 29 / 0.16)' },
 } as const;
 const LAYOUT = { padding: 14, nodeSpacing: 34, layerSpacing: 52, font: 'system-ui, -apple-system, sans-serif' };
 /** A wide diagram may shrink this much to fit; past that it keeps its size and scrolls sideways,
@@ -43,9 +43,19 @@ function style(svg: string) {
 
 const url = (svg: string) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(style(svg))}`;
 
-/** "Chart" for Mermaid xycharts, otherwise "Diagram". */
+const DIAGRAM_NAMES: [RegExp, string][] = [
+  [/^xychart(-beta)?\b/, 'Chart'],
+  [/^(flowchart|graph)\b/, 'Flowchart'],
+  [/^sequenceDiagram\b/, 'Sequence diagram'],
+  [/^stateDiagram(-v2)?\b/, 'State diagram'],
+  [/^classDiagram\b/, 'Class diagram'],
+  [/^erDiagram\b/, 'Entity diagram'],
+  [/^timeline\b/, 'Timeline'],
+];
+/** What a Mermaid source draws, for its caption: "Flowchart", "Chart"…, or "Diagram" for the rest. */
 export function diagramName(source: string) {
-  return /^\s*xychart(-beta)?\b/.test(source) ? 'Chart' : 'Diagram';
+  const head = source.trimStart();
+  return DIAGRAM_NAMES.find(([kind]) => kind.test(head))?.[1] ?? 'Diagram';
 }
 
 export interface RenderedDiagram {

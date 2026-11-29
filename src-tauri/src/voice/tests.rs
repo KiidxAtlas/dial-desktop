@@ -78,8 +78,8 @@ fn listening(model: &mut Model, n: u64) -> RequestId {
         "live_start",
         Ok(json!({"live": true, "muted": false})),
     );
-    assert_eq!(follow, vec![Command::LiveListen]);
-    let listen = requested(model, Command::LiveListen, n + 1);
+    assert_eq!(follow, vec![Command::LiveListen { client_context: None, identity_context: None }]);
+    let listen = requested(model, Command::LiveListen { client_context: None, identity_context: None }, n + 1);
     assert_eq!(model.voice.phase, Phase::Listening);
     listen
 }
@@ -112,7 +112,7 @@ fn a_spoken_turn_is_shown_answered_read_aloud_then_listened_for_again() {
     );
     assert!(!model.conversation.turn_running());
     assert!(
-        !follow.contains(&Command::LiveListen),
+        !follow.contains(&Command::LiveListen { client_context: None, identity_context: None }),
         "still reading: {follow:?}"
     );
     assert_eq!(model.voice.phase, Phase::Speaking);
@@ -122,7 +122,7 @@ fn a_spoken_turn_is_shown_answered_read_aloud_then_listened_for_again() {
             &mut model,
             json!({"event": "live_speech", "speaking": false})
         ),
-        vec![Command::LiveListen]
+        vec![Command::LiveListen { client_context: None, identity_context: None }]
     );
 }
 
@@ -151,7 +151,7 @@ fn a_reply_that_finished_reading_before_the_answer_listens_when_the_answer_arriv
         "live_listen",
         Ok(json!({"text": "Hello"})),
     );
-    assert!(follow.contains(&Command::LiveListen));
+    assert!(follow.contains(&Command::LiveListen { client_context: None, identity_context: None }));
 }
 
 #[test]
@@ -176,8 +176,8 @@ fn hearing_the_same_words_twice_in_a_row_stops_that_turn_and_pauses() {
         &mut model,
         json!({"event": "live_speech", "speaking": false}),
     );
-    assert_eq!(again, vec![Command::LiveListen]);
-    let listen = requested(&mut model, Command::LiveListen, 4);
+    assert_eq!(again, vec![Command::LiveListen { client_context: None, identity_context: None }]);
+    let listen = requested(&mut model, Command::LiveListen { client_context: None, identity_context: None }, 4);
     // Noise recognized as the same phrase again: that turn is stopped, not answered.
     let follow = event(
         &mut model,
@@ -192,7 +192,7 @@ fn hearing_the_same_words_twice_in_a_row_stops_that_turn_and_pauses() {
         failure(Some("aborted"), "turn aborted"),
     );
     assert!(
-        !follow.contains(&Command::LiveListen),
+        !follow.contains(&Command::LiveListen { client_context: None, identity_context: None }),
         "no new listen: {follow:?}"
     );
     assert_eq!(model.voice.phase, Phase::Paused);
@@ -205,7 +205,7 @@ fn hearing_the_same_words_twice_in_a_row_stops_that_turn_and_pauses() {
             .starts_with("Heard the same thing twice")
     );
     // Different words go on as usual.
-    assert_eq!(model.voice.tap(false), Some(Command::LiveListen));
+    assert_eq!(model.voice.tap(false), Some(Command::LiveListen { client_context: None, identity_context: None }));
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn muted_replies_listen_again_as_soon_as_the_turn_ends() {
         "live_listen",
         Ok(json!({"text": "Hello"})),
     );
-    assert!(follow.contains(&Command::LiveListen));
+    assert!(follow.contains(&Command::LiveListen { client_context: None, identity_context: None }));
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn a_recording_without_speech_pauses_with_a_hint_and_adds_no_error_row() {
     );
     assert!(model.conversation.entries().is_empty());
     // Tapping talks again.
-    assert_eq!(model.voice_tap(), Some(Command::LiveListen));
+    assert_eq!(model.voice_tap(), Some(Command::LiveListen { client_context: None, identity_context: None }));
 }
 
 #[test]
@@ -328,8 +328,8 @@ fn the_previous_reply_being_cut_off_does_not_trigger_another_listen() {
         json!({"event": "live_speech", "speaking": true}),
     );
     // The user talks over the reply: the engine stops reading it.
-    assert_eq!(model.voice_tap(), Some(Command::LiveListen));
-    let second = requested(&mut model, Command::LiveListen, 9);
+    assert_eq!(model.voice_tap(), Some(Command::LiveListen { client_context: None, identity_context: None }));
+    let second = requested(&mut model, Command::LiveListen { client_context: None, identity_context: None }, 9);
     assert!(
         event(
             &mut model,
@@ -343,7 +343,7 @@ fn the_previous_reply_being_cut_off_does_not_trigger_another_listen() {
     );
     // The second reply is unmuted and not yet read, so its answer must not listen right away.
     let follow = respond(&mut model, second, "live_listen", Ok(json!({"text": "B"})));
-    assert!(!follow.contains(&Command::LiveListen), "{follow:?}");
+    assert!(!follow.contains(&Command::LiveListen { client_context: None, identity_context: None }), "{follow:?}");
     assert_eq!(model.voice.phase, Phase::Speaking);
 }
 
@@ -392,9 +392,12 @@ fn a_user_set_style_is_not_overridden_and_a_running_turn_must_finish_first() {
         &mut busy,
         Command::Send {
             type_context: None,
+            client_context: None,
+            identity_context: None,
             text: "work".into(),
             images: vec![],
             inline_images: vec![],
+            media: Vec::new(),
         },
         2,
     );
@@ -460,10 +463,10 @@ fn a_misheard_request_can_be_cancelled_while_dial_works_on_it() {
         "live_listen",
         Ok(json!({"interrupted": true})),
     );
-    assert!(!follow.contains(&Command::LiveListen), "{follow:?}");
+    assert!(!follow.contains(&Command::LiveListen { client_context: None, identity_context: None }), "{follow:?}");
     assert_eq!(model.voice.phase, Phase::Paused);
     assert_eq!(model.voice.problem, None);
-    assert_eq!(model.voice.tap(false), Some(Command::LiveListen));
+    assert_eq!(model.voice.tap(false), Some(Command::LiveListen { client_context: None, identity_context: None }));
 }
 
 #[test]

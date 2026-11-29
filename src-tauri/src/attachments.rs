@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub(crate) mod clipboard_paths;
 pub(crate) mod documents;
+pub(crate) mod media;
 
 #[cfg(test)]
 mod tests;

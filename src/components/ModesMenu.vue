@@ -83,8 +83,6 @@ watch(() => [props.snap.sessionId, live.value] as const, ([, now]) => now && voi
   padding: 8px 10px 4px;
   font-size: var(--text-xs);
   color: var(--text-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 .row {
   display: flex;
@@ -108,7 +106,7 @@ watch(() => [props.snap.sessionId, live.value] as const, ([, now]) => now && voi
   flex-direction: column;
 }
 .label {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 .detail {
   font-size: var(--text-sm);

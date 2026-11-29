@@ -125,12 +125,12 @@ h2 {
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-base);
 }
 .filter:focus { border-color: var(--border-strong); }
-.more { color: var(--text-faint); font-size: 11px; }
+.more { color: var(--text-faint); font-size: var(--text-xs); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.none { margin: 18px 0 4px; color: var(--text-faint); font-size: 13px; }
+.none { margin: 18px 0 4px; color: var(--text-faint); font-size: var(--text-base); }
 .close {
   display: grid;
   place-items: center;
@@ -162,7 +162,7 @@ h3 {
   min-height: 30px;
   padding: 5px 0;
   line-height: 1.5;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-muted);
 }
 kbd {

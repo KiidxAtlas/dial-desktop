@@ -33,11 +33,21 @@ function flatDecisions(): Plugin {
 
 // Tauri expects a fixed port and loads `dist/` in release builds.
 export default defineConfig({
-  plugins: [vue(), flatDecisions()],
+  plugins: [vue(), flatDecisions(), {
+    name: "dial:dev-entry",
+    apply: "serve",
+    transformIndexHtml: { order: "pre", handler: html => html.replace('src="/src/main.ts"', 'src="/dev/start.js"') },
+  }],
   clearScreen: false,
   // Served as source so `flatDecisions` applies in development too; its CommonJS dependencies
   // are still pre-bundled.
   optimizeDeps: {
+    // Only the dev server prebundles dependencies. Select the SDK's bridge before the UI
+    // imports it; release builds keep the original native SDK and entry point.
+    esbuildOptions: { define: {
+      "window.__TAURI_INTERNALS__": "window.__dialDevInternals",
+      "window.__TAURI_EVENT_PLUGIN_INTERNALS__": "window.__dialDevEventInternals",
+    } },
     exclude: ["beautiful-mermaid"],
     include: ["beautiful-mermaid > elkjs/lib/elk.bundled.js", "beautiful-mermaid > entities"],
   },

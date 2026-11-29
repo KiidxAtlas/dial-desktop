@@ -5,7 +5,7 @@
 // task can be typed after them (sending expands them as in the terminal); terminal-only commands
 // stay discoverable and say why.
 
-import { engine, folders } from "./bridge";
+import { engine, folders, showToast } from "./bridge";
 import { copyText, conversationMarkdown, canCompact, canRetry, canUndo, openSession, startRename } from "./sessionActions";
 import { modes, loadModes, setMode, setPlanMode, type EngineCommand } from "./engineTools";
 import { hasHandler, runInTerminal, runTyped } from "./commandRunner";
@@ -57,7 +57,7 @@ async function toggleMode(id: string, label: string) {
     : id === "fast" ? await setMode({ mode: "fast", state: next ? "on" : "off" })
     : id === "advisor" ? await setMode({ mode: "advisor", state: next ? "on" : "off" })
     : await setMode({ mode: id.replace("-", "_"), enabled: next });
-  if (done) (await import("./bridge")).showToast(`${label} ${next ? "on" : "off"}`);
+  if (done) showToast(`${label} ${next ? "on" : "off"}`);
 }
 
 /** Desktop actions for engine command names; `null` hides the command (nothing to show here). */

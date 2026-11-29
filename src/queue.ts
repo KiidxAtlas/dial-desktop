@@ -8,6 +8,7 @@ import { canRetry } from "./sessionActions";
 import type { Attachment, OpenSnapshot } from "./types";
 import { focusComposer } from "./ui";
 import { typeIdFor } from "./savedTypes";
+import { activeIdentityId } from "./identities";
 
 export interface QueuedPrompt {
   id: number;
@@ -226,7 +227,7 @@ export async function sendQueuedNext(snap: OpenSnapshot): Promise<boolean> {
   queue.pendingDispatch = false;
   // Keep the restart warning on a rejected or unconfirmed send.
   try {
-    const scope = { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, typeId: typeIdFor(snap.sessionId) };
+    const scope = { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, typeId: typeIdFor(snap.sessionId), identityId: activeIdentityId(snap.workspace.root, snap.sessionId) };
     const accepted = await engine.send(item.text, item.attachments, scope);
     if (!accepted) {
       // No acceptance: leave the persisted copy intact and require manual review before retry.

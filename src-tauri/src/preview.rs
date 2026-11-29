@@ -39,12 +39,18 @@ pub fn model(kind: Preview, workspace: &str) -> Model {
         tokens: 48_200,
         estimated: false,
     });
+    model.conversation.apply_event(&Event {
+        kind: "ready".into(),
+        body: json!({"event": "ready", "session_id": SESSION}),
+    });
+    model
+        .conversation
+        .push_user("Add rate limiting to the public API.", 0);
     let conversation = &mut model.conversation;
     let mut feed = |body: Value| {
         let kind = body["event"].as_str().unwrap_or_default().to_owned();
         conversation.apply_event(&Event { kind, body });
     };
-    feed(json!({"event": "ready", "session_id": SESSION}));
     let path = |rel: &str| format!("{workspace}/{rel}");
     conversation_turn(&mut feed, &path);
     model.conversation.push_user(
@@ -318,6 +324,8 @@ fn models() -> Vec<ModelOption> {
         context_window: Some(window),
         reasoning: true,
         vision: Some(true),
+        audio: None,
+        video: None,
         configured,
         local: provider == "mlx",
         listed: !configured && provider != "mlx",

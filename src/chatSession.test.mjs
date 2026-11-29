@@ -4,7 +4,7 @@ import { readTrash, updateTrash, trashKey } from './deferredDelete.ts';
 import { denyKeyLabel, isDenyKey, mayAnswerFrom } from "./approvalKeys.ts";
 import { initialReconnect, nextReconnect } from "./autoReconnect.ts";
 import { turnAnnouncement } from "./turnAnnounce.ts";
-import { renderLazily, rememberScroll, savedAnchor, savedScroll } from "./chatScroll.ts";
+import { estimatedHeight, readingOffsetChange, renderLazily, rememberScroll, savedAnchor, savedScroll } from "./chatScroll.ts";
 
 test('Recently Deleted survives reload, deduplicates and restores only in its own project', () => {
   const values = new Map();
@@ -89,10 +89,36 @@ test("older entries render lazily, never the newest or one being scrolled to", (
   assert.equal(renderLazily(3, 100, [3]), false, "a find match or jump target renders");
 });
 
+test("a message not yet laid out is estimated from its wrapped lines", () => {
+  assert.equal(estimatedHeight(""), 62, "an empty message is one line");
+  assert.equal(estimatedHeight("short"), 62);
+  assert.equal(estimatedHeight("a\nb\nc"), 106, "one line per newline");
+  assert.equal(estimatedHeight("x".repeat(181)), 106, "a long line wraps at the column width");
+  assert.equal(estimatedHeight("a\n\nb"), 106, "a blank line still takes a line");
+  assert.equal(estimatedHeight("line\n".repeat(5000)), 6000, "capped, so one huge message cannot own the scrollbar");
+});
+
 test("a scroll position keeps the entry that was at the top", () => {
   rememberScroll("k-anchor", 900, false, { entry: 12, offset: -30 });
   assert.equal(savedScroll("k-anchor"), 900);
   assert.deepEqual(savedAnchor("k-anchor"), { entry: 12, offset: -30 });
   rememberScroll("k-anchor", 0, true, { entry: 1, offset: 0 });
   assert.equal(savedAnchor("k-anchor"), null, "at the end nothing is kept");
+});
+
+test('scroll anchoring counts resized rows above the reader, never detached or hidden rows', () => {
+  const row = bottom => ({ getBoundingClientRect: () => ({ bottom }) });
+  const above = row(20), below = row(600), removed = row(0);
+  const live = new Set([above, below, removed]);
+  const view = { contains: el => live.has(el), clientHeight: 400, getBoundingClientRect: () => ({ top: 48 }) };
+  const heights = new WeakMap();
+  const measure = (height, pinned = false) => readingOffsetChange(view, [above, below, removed].map(target => ({ target, contentRect: { height } })), heights, pinned);
+  assert.equal(measure(100), 0);
+  live.delete(removed);
+  assert.equal(measure(80), -20);
+  assert.equal(measure(120, true), 0);
+  view.clientHeight = 0;
+  assert.equal(measure(0), 0);
+  view.clientHeight = 400;
+  assert.equal(measure(120), 0);
 });

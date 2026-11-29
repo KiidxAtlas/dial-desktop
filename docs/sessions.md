@@ -8,16 +8,17 @@ Sessions are grouped, top to bottom:
 
 | Group | What is in it |
 | --- | --- |
-| **Active** | Sessions running a turn or waiting for an approval or answer, in any engine. |
+| **Needs you** | Sessions waiting for an approval or answer, in any engine. |
+| **Working** | Sessions running a turn, in any engine. |
 | **Pinned** | Pinned sessions that are idle. |
 | **Recents** | Every other session with messages or a saved draft, newest activity first. When they span more than one age, Recents splits into **Today**, **Yesterday**, **This week** and **Older**. |
 | **New session** | The blank session on screen, until it has a message or a draft. |
 
-The order follows activity, not attention:
+A row under **Needs you** or **Working** says so under its title; the session on screen names its
+question, the approval it asks for, or its current plan step. Within Recents, the order follows
+activity, not attention:
 
-- **Only new messages move a session.** Opening a session touches its journal, and the engine
-  reports it as recently updated; Desktop keeps the session's previous position and age group
-  until its message count changes.
+- **Only conversation activity moves a session.** Recents uses the engine's last conversation timestamp, as does `dial -c`. With older engines Desktop preserves the previous position and age group until the message count changes.
 - **Selecting a session never changes Recents.** A blank session shows under **New session**,
   below Recents, so opening or leaving it does not shift other rows.
 - Titles and pins update in place.
@@ -35,6 +36,8 @@ Each running session has its own `dial rpc` engine (see `src-tauri/src/tabs.rs`)
 - A background engine closes when its turn ends and nothing waits for you.
 - Opening a session held by another Dial process (a terminal or another window) shows **Attached chat** in the Terminal panel. It lets you follow the conversation and send input to its owner without creating a copy. Detaching closes that view, not the original session.
   Older engines could interpret `attach <id>` as a new prompt instead. Desktop now checks for support first; old conversations named exactly like that command are searchable but not suggested in Recents.
+- `/dump` and `/trace` use the selected session's exact ID. Desktop will not launch a separate engine for a session-only command that the connected engine cannot serve.
+- `/sessions <id-prefix>` opens a chat only if the prefix is unique across the whole project, not just the visible sidebar. If an older engine cannot confirm that, select the chat in the sidebar or update the engine.
 
 While Desktop waits for the engine to open the session and replay its history, it shows the
 saved conversation instead of a blank **Loading conversation…**:
@@ -44,9 +47,9 @@ saved conversation instead of a blank **Loading conversation…**:
    Linux). It needs no engine, so it works while Dial is still starting. Copies over 4 MB are
    not kept, each project keeps its 200 most recent, and deleting a session permanently removes
    its copy.
-2. **Then from the running engine.** An engine that supports `session_messages` reads the saved
-   conversation without opening it or starting another engine, and Desktop shows (and keeps)
-   that newer copy.
+2. **If there is no local copy**, an engine that supports `session_messages` can read the
+   saved conversation without opening it. A cache hit skips this extra request. Either preview
+   stays visible at the remembered reading position until the engine supplies the live history.
 
 The preview is read-only: the composer waits, and approvals, questions and the plan appear once
 the session has opened. A session Desktop has never shown, opened with an older engine, still

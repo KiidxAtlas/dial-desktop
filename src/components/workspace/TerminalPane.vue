@@ -10,7 +10,8 @@ import { terminalRequest } from "../../commandRunner";
 import type { OpenSnapshot, ToolEntry } from "../../types";
 import Icon from "../Icon.vue";
 
-const props = defineProps<{ snap: OpenSnapshot; active: boolean }>();
+const props = defineProps<{ snap: OpenSnapshot; active: boolean; /** Shown below the other panels rather than as its own. */ docked: boolean }>();
+const emit = defineEmits<{ dock: [] }>();
 
 type TaskSlot = TerminalTask["kind"];
 const mode = ref<"shell" | TaskSlot | "agent">("shell");
@@ -174,6 +175,16 @@ watch(
       </template>
       <button class="icon-btn" title="New shell (keeps the others running)" @click="newShell">
         <Icon name="plus" :size="14" />
+      </button>
+      <button
+        class="icon-btn"
+        :class="{ on: docked }"
+        :aria-pressed="docked"
+        :aria-label="docked ? 'Show the terminal as its own panel' : 'Keep the terminal below the other panels'"
+        :title="docked ? 'Show the terminal as its own panel' : 'Keep the terminal below the other panels'"
+        @click="emit('dock')"
+      >
+        <Icon :name="docked ? 'expand' : 'panelBottom'" :size="14" />
       </button>
       <button v-if="mode === 'attach'" class="btn" @click="delete tasks.attach; mode = 'shell'">Detach</button>
       <button v-if="mode === 'slash' || mode === 'scheduler'" class="btn" @click="closeTask(mode)">{{ tasks[mode]?.ended ? "Close" : "End " + slotLabel[mode].toLowerCase() }}</button>

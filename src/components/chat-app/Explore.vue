@@ -85,9 +85,9 @@ function step(by: number) {
         </div>
       </Transition>
     </div>
-    <nav v-if="explorable.length > 1" class="nav">
-      <button type="button" @click="step(-1)">← prev</button>
-      <button type="button" @click="step(1)">next →</button>
+    <nav v-if="explorable.length > 1" class="nav" aria-label="Diagram parts">
+      <button type="button" class="btn btn-secondary" @click="step(-1)"><span aria-hidden="true">←</span> Previous</button>
+      <button type="button" class="btn btn-secondary next" @click="step(1)">Next <span aria-hidden="true">→</span></button>
     </nav>
   </div>
 </template>
@@ -129,17 +129,18 @@ function step(by: number) {
 @keyframes beckon { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 30%, transparent); } }
 .detail { min-height: 64px; padding: 12px 16px 14px; }
 h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 1em; font-weight: 600; }
-.dot { font-size: 11px; color: var(--accent); }
+.dot { font-size: var(--text-xs); color: var(--accent); }
 .text { color: var(--text-muted); }
-.hint { margin: 0; font: var(--text-xs) / 1.4 var(--font-mono); color: var(--text-faint); }
+.hint { margin: 0; font-size: var(--text-sm); line-height: 1.4; color: var(--text-faint); }
 .intro .text + .hint { margin-top: 8px; }
 .failed { margin: 8px 16px; color: var(--text-faint); font-size: var(--text-sm); }
 .ask { margin-top: 10px; padding: 4px 10px; border-radius: 999px; font-size: var(--text-sm); color: var(--text-muted); box-shadow: inset 0 0 0 1px var(--border-strong); }
 .ask span { color: var(--accent); }
 .ask:hover { color: var(--text); background: color-mix(in srgb, var(--accent) 9%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent); }
-.nav { display: flex; justify-content: space-between; padding: 4px 8px; border-top: 1px solid var(--border); font: var(--text-xs) / 1.4 var(--font-mono); }
-.nav button { padding: 5px 8px; border-radius: var(--radius-sm); color: var(--text-muted); }
-.nav button:hover { background: var(--hover); color: var(--accent); }
+.nav { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.nav .btn { height: 28px; }
+.nav .btn.next { margin-left: auto; }
+.nav .btn.next > :last-child { color: var(--accent); }
 .swap-enter-active, .swap-leave-active { transition: opacity 0.14s var(--ease), transform 0.14s var(--ease); }
 .swap-enter-from { opacity: 0; transform: translateY(4px); }
 .swap-leave-to { opacity: 0; }

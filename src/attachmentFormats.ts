@@ -5,6 +5,13 @@ import type { Attachment } from './types';
 export const MAX_ATTACHMENTS = 10;
 export const MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
+export const VIDEO_FILE = /\.(mp4|m4v|mov|webm|mkv|avi)$/i;
+export const AUDIO_FILE = /\.(mp3|m4a|wav|aac|flac|ogg|opus)$/i;
+export type MediaKind = 'video' | 'audio';
+/** Video and audio the desktop prepares on send (`src-tauri/src/attachments/media.rs::kind`). */
+export function mediaKind(name: string): MediaKind | null {
+  return VIDEO_FILE.test(name) ? 'video' : AUDIO_FILE.test(name) ? 'audio' : null;
+}
 const imageDataPrefix = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
 
 /** Picker, drop and paste previews contain the full image selected by the user. */
@@ -20,18 +27,33 @@ export function imageMime(file: File): string | null {
   return ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : null;
 }
 
+/** Containers the engine sends to a model natively (`dial_llm::media::media_type`). */
+const NATIVE_FILE = /\.(mp4|m4v|mov|webm|mpeg|mpg|mp3|wav|m4a|aac|flac|ogg|opus|aiff?)$/i;
+/** Native audio/video the active model takes (`ModelView.acceptsAudio`/`acceptsVideo`). */
+export interface NativeMedia { acceptsAudio?: boolean; acceptsVideo?: boolean }
+/** Whether this attachment goes to the model as the file itself rather than frames and a transcript. */
+export function sendsNatively(name: string, model: NativeMedia | null | undefined): boolean {
+  const kind = mediaKind(name);
+  return !!kind && NATIVE_FILE.test(name) && (kind === 'audio' ? !!model?.acceptsAudio : !!model?.acceptsVideo);
+}
+
 /** A thumbnail URL also identifies existing image-only drafts saved before file support. */
-export function attachmentPayload(attachments: readonly Attachment[], acceptsImages: boolean | null | undefined) {
+export function attachmentPayload(attachments: readonly Attachment[], acceptsImages: boolean | null | undefined, native?: NativeMedia | null) {
   const inlineImages: string[] = [];
-  const documents: Pick<Attachment, 'name' | 'path' | 'data'>[] = [];
-  for (const { name, url, path, data } of attachments) {
+  const documents: (Pick<Attachment, 'name' | 'path' | 'data'> & { prepare?: 'frames' | 'transcript' | 'native' })[] = [];
+  for (const { name, url, path, data, skipMedia } of attachments) {
     if (url) {
       if (acceptsImages === false) throw new Error('This model cannot view images. Choose a vision-capable model or remove the image before sending.');
       const bytes = previewBytes(url);
       if (!bytes) throw new Error(`Could not read the attached image ${name}. Attach it again before sending.`);
       inlineImages.push(bytes);
     } else {
-      documents.push({ name, path, data });
+      // Video and audio: frames (for a model that can view them) and a transcript, made on send.
+      // A model that takes the media itself gets the file (the desktop falls back to frames when too large).
+      const prepare = skipMedia || !mediaKind(name) ? undefined
+        : sendsNatively(name, native) ? 'native'
+        : acceptsImages === false || mediaKind(name) === 'audio' ? 'transcript' : 'frames';
+      documents.push(prepare ? { name, path, data, prepare } : { name, path, data });
     }
   }
   return { images: [], inlineImages, documents };

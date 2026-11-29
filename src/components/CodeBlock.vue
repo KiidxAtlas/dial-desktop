@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watchPostEffect } from "vue";
 import type { LineRange } from "../ui";
-import { codeBlock, highlighterVersion } from "../markdown";
+import { codeSurface, highlighterVersion } from "../markdown";
 
 // A captioned code block for tool details; tall output scrolls inside it.
 const props = defineProps<{ caption: string; text: string; lang?: string; maxHeight?: number; lines?: LineRange | null }>();
@@ -9,7 +9,7 @@ const block = ref<HTMLElement | null>(null);
 const unavailable = ref(false);
 const html = computed(() => {
   void highlighterVersion.value;
-  return codeBlock(props.text, props.lang ?? "", props.caption, false, !!props.lines);
+  return codeSurface(props.text, props.lang ?? "", false, !!props.lines);
 });
 watchPostEffect((cleanup) => {
   void html.value; // Reapply after syntax highlighting replaces the rendered nodes.
@@ -26,18 +26,24 @@ watchPostEffect((cleanup) => {
 </script>
 
 <template>
-  <div ref="block" class="detail-code" :class="{ anchored: lines }" :style="{ '--max': `${maxHeight ?? 260}px` }" v-html="html" />
+  <div class="detail-code code-block" :class="{ anchored: lines }" :style="{ '--max': `${maxHeight ?? 260}px` }">
+    <div class="code-head"><span>{{ caption }}</span><button type="button" class="copy" data-copy>Copy</button></div>
+    <div ref="block" class="code-viewport" v-html="html" />
+  </div>
   <small v-if="unavailable" role="status">The cited range extends beyond the displayed file.</small>
 </template>
 
 <style scoped>
-.detail-code :deep(.code-block) {
+.detail-code {
   margin: 0;
   background: var(--bg);
 }
-.detail-code :deep(pre) {
+.code-viewport {
   max-height: var(--max);
   overflow: auto;
+}
+.detail-code :deep(pre) {
+  overflow: visible;
   user-select: text;
   -webkit-user-select: text;
   white-space: pre-wrap;

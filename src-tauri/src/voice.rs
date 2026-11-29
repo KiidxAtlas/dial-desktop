@@ -86,7 +86,7 @@ impl Voice {
             }
             Phase::Paused if self.listen.is_none() => {
                 self.problem = None;
-                Some(Command::LiveListen)
+                Some(Command::LiveListen { client_context: None, identity_context: None })
             }
             _ => None,
         }
@@ -95,7 +95,7 @@ impl Voice {
     /// The main control: interrupt a reply being read to talk, or stop recording.
     pub fn tap(&mut self, turn_running: bool) -> Option<Command> {
         match self.phase {
-            Phase::Speaking if !turn_running && self.listen.is_none() => Some(Command::LiveListen),
+            Phase::Speaking if !turn_running && self.listen.is_none() => Some(Command::LiveListen { client_context: None, identity_context: None }),
             Phase::Listening if self.listen.is_some() && !self.transcribed => Some(Command::Abort),
             Phase::Paused => self.start(None),
             _ => None,
@@ -152,7 +152,7 @@ impl Voice {
 
     /// A command went out as request `id`.
     pub fn requested(&mut self, command: &Command, id: RequestId) {
-        if *command == Command::LiveListen {
+        if matches!(command, Command::LiveListen { .. }) {
             self.listen = Some(id);
             self.transcribed = false;
             self.spoke = false;
@@ -173,7 +173,7 @@ impl Voice {
         match result {
             Ok(session) => {
                 self.muted = session["muted"].as_bool().unwrap_or_default();
-                vec![Command::LiveListen]
+                vec![Command::LiveListen { client_context: None, identity_context: None }]
             }
             Err(error) => {
                 self.phase = Phase::Off;
@@ -248,7 +248,7 @@ impl Voice {
                 self.problem = Some("Update the Dial engine to talk hands-free".into());
                 Vec::new()
             }
-            Ok(_) if self.muted || self.spoke => vec![Command::LiveListen],
+            Ok(_) if self.muted || self.spoke => vec![Command::LiveListen { client_context: None, identity_context: None }],
             Ok(_) => {
                 self.phase = Phase::Speaking;
                 Vec::new()
@@ -272,7 +272,7 @@ impl Voice {
             // The turn's answer settles it; `listened` then listens again.
             return Vec::new();
         }
-        vec![Command::LiveListen]
+        vec![Command::LiveListen { client_context: None, identity_context: None }]
     }
 }
 

@@ -45,33 +45,31 @@ export function imageModelLabel(row: RoleModel, fallback?: string): string {
 }
 
 export function imageChoices(image: RoleModel[], catalog: RoleModel[], route?: ImageRoute): RoleModel[] {
-  const choices = new Map<string, RoleModel>();
-  function add(row: RoleModel) {
-    const key = `${row.provider}\u0000${row.model_id}`;
-    if (
-      row.enabled !== false &&
-      row.image_capability !== "incapable" &&
-      row.provider &&
-      row.model_id &&
-      !choices.has(key)
-    ) {
-      choices.set(key, row);
+  type Listing = { image?: RoleModel; catalog?: RoleModel };
+  const listings = new Map<string, Listing>();
+  function collect(rows: RoleModel[], source: keyof Listing) {
+    for (const row of rows) {
+      if (!row.provider || !row.model_id) continue;
+      const key = `${row.provider}\u0000${row.model_id}`;
+      const listing = listings.get(key) ?? {};
+      listing[source] ??= row;
+      listings.set(key, listing);
     }
   }
-  // Local generators and cached candidates in the image listing have image_api: null.
-  // Older engines return chat rows instead; vision input is not image output.
-  for (const row of image) {
-    if (
-      "image_api" in row ||
-      row.output_modalities?.includes("image") ||
-      row.image_capability === "capable" ||
-      row.image_capability === "candidate"
-    ) {
-      add(row);
-    }
+  collect(image, "image");
+  collect(catalog, "catalog");
+
+  const choices: RoleModel[] = [];
+  for (const listing of listings.values()) {
+    if (Object.values(listing).some(m => m.enabled === false || m.image_capability === "incapable")) continue;
+    const specific = listing.image, general = listing.catalog;
+    const row = specific && general ? { ...general, ...specific } : (specific ?? general)!;
+    // A null API identifies local generators only in the purpose-specific listing.
+    // Older engines may return chat rows there; vision input isn't image output.
+    if ((specific && "image_api" in specific) || general?.image_api ||
+        specific?.output_modalities?.includes("image") || general?.output_modalities?.includes("image") ||
+        row.image_capability === "capable" || row.image_capability === "candidate" ||
+        (general && matchesImageRoute(general, route))) choices.push(row);
   }
-  for (const row of catalog) {
-    if (row.image_api || row.output_modalities?.includes("image") || matchesImageRoute(row, route)) add(row);
-  }
-  return [...choices.values()];
+  return choices;
 }
