@@ -779,8 +779,8 @@ dependencies = [
 
 [[package]]
 name = "dial-client"
-version = "0.4.2"
-source = "git+https://github.com/KiidxAtlas/dial.git?rev=ceb418c81d5174d993dd533f38ce9dd008aca52a#ceb418c81d5174d993dd533f38ce9dd008aca52a"
+version = "0.4.3"
+source = "git+https://github.com/KiidxAtlas/dial.git?rev=f95287cbc4179e45474962129565acc423a08aca#f95287cbc4179e45474962129565acc423a08aca"
 dependencies = [
  "dial-protocol",
  "serde_json",
@@ -827,8 +827,8 @@ dependencies = [
 
 [[package]]
 name = "dial-protocol"
-version = "0.4.2"
-source = "git+https://github.com/KiidxAtlas/dial.git?rev=ceb418c81d5174d993dd533f38ce9dd008aca52a#ceb418c81d5174d993dd533f38ce9dd008aca52a"
+version = "0.4.3"
+source = "git+https://github.com/KiidxAtlas/dial.git?rev=f95287cbc4179e45474962129565acc423a08aca#f95287cbc4179e45474962129565acc423a08aca"
 
 [[package]]
 name = "digest"

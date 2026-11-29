@@ -21,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 # The only link to Dial: the versioned `dial rpc` wire protocol through its Rust client. Pinned to
 # a commit of Dial's main branch; bump `rev` deliberately. To develop against a local Dial checkout,
 # see "Developing against a local Dial" in README.md.
-dial-client = { git = "https://github.com/KiidxAtlas/dial.git", rev = "ceb418c81d5174d993dd533f38ce9dd008aca52a" }
+dial-client = { git = "https://github.com/KiidxAtlas/dial.git", rev = "f95287cbc4179e45474962129565acc423a08aca" }
 tauri = { version = "2", features = ["unstable", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
