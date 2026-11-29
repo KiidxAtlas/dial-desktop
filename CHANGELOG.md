@@ -17,8 +17,8 @@ engine are released separately; the engine's notes are in its own
   turn review did.
 - The summary card says how many of the turn's files no longer differ from the last commit, as the
   Changes panel marks them, and dims those files.
-- A running test command that reports results ("8 of 12 tests passed") shows passed, failed and
-  remaining counts, with passed and failed in their own colours on the bar.
+- A running test command that reports results ("8 of 12 tests passed") shows passed, skipped,
+  failed and remaining counts, with passed and failed in their own colours on the bar.
 - Copy and the other message actions are dimmed under each message instead of hidden until you
   hover; the last prompt's and answer's stay at full strength.
 - The context meter by the send button always shows the share of the window in use, not only

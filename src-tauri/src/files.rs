@@ -420,13 +420,13 @@ pub fn status(root: &Path, counts: bool) -> Result<GitStatusView, String> {
     let prefix = git_prefix(&root);
     let children = nested_worktrees(&root);
     let mut files = match &prefix {
-        Some(prefix) => repo_status(&root, prefix, counts, !children.is_empty())?,
+        Some(prefix) => repo_status(&root, prefix, counts)?,
         None => Vec::new(),
     };
     let mut nested_repos = Vec::new();
     for child in children {
         if !is_worktree_root(&child) { continue; }
-        let Ok(changes) = repo_status(&child, "", counts, true) else { continue };
+        let Ok(changes) = repo_status(&child, "", counts) else { continue };
         let path = relative(&root, &child);
         let prefix = format!("{path}/");
         // Git lists an embedded repository as an untracked directory. Its own status
@@ -438,11 +438,10 @@ pub fn status(root: &Path, counts: bool) -> Result<GitStatusView, String> {
     Ok(GitStatusView { repo: prefix.is_some(), branch: prefix.and_then(|_| current_branch(&root)), files, nested_repos })
 }
 
-fn repo_status(root: &Path, prefix: &str, counts: bool, nested: bool) -> Result<Vec<GitFileStatus>, String> {
-    let untracked = if nested { "--untracked-files=all" } else { "--untracked-files=normal" };
+fn repo_status(root: &Path, prefix: &str, counts: bool) -> Result<Vec<GitFileStatus>, String> {
     let output = git_in(
         root,
-        &["status", "--porcelain=v1", "-z", untracked, "--", "."],
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
     )?;
     if !output.status.success() {
         return Err(format!(

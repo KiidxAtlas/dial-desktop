@@ -93,7 +93,9 @@ const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.o
       <span v-if="activity.failed" class="badge failed">{{ activity.failed }} failed</span>
       <span v-if="activity.unknown" class="badge">{{ activity.unknown }} unknown</span>
       <span v-if="activity.running && counts" class="meter results" aria-hidden="true">
-        <span class="passed" :style="{ width: pct(counts.passed, counts.total) }" /><span class="failed" :style="{ width: pct(counts.failed, counts.total) }" />
+        <span class="passed" :style="{ width: pct(counts.passed, counts.total) }" />
+        <span v-if="counts.skipped" :style="{ width: pct(counts.skipped, counts.total) }" />
+        <span class="failed" :style="{ width: pct(counts.failed, counts.total) }" />
       </span>
       <span v-else-if="activity.running && fraction !== null" class="meter" aria-hidden="true"><span :style="{ width: `${Math.round(fraction * 100)}%` }" /></span>
       <span v-if="activity.running && counts" class="current truncate" :title="activity.current.progress ?? undefined">{{ progressCountsLabel(counts) }}</span>

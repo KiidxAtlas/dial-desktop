@@ -71,14 +71,21 @@ test("progress lines that state a count read as a fraction", () => {
 });
 
 test("test progress separates passed, failed and remaining", () => {
-  assert.deepEqual(progressCounts("8 of 12 tests passed"), { total: 12, passed: 8, failed: 0, remaining: 4 });
-  assert.deepEqual(progressCounts("10/12 done, 1 failed"), { total: 12, passed: 9, failed: 1, remaining: 2 });
-  assert.deepEqual(progressCounts("7 passed, 2 failed (9 of 12)"), { total: 12, passed: 7, failed: 2, remaining: 3 });
-  assert.deepEqual(progressCounts("3 of 5 failed"), { total: 5, passed: 0, failed: 3, remaining: 2 });
+  assert.deepEqual(progressCounts("8 of 12 tests passed"), { total: 12, passed: 8, skipped: 0, failed: 0, remaining: 4 });
+  assert.deepEqual(progressCounts("10/12 done, 1 failed"), { total: 12, passed: 9, skipped: 0, failed: 1, remaining: 2 });
+  assert.deepEqual(progressCounts("7 passed, 2 failed (9 of 12)"), { total: 12, passed: 7, skipped: 0, failed: 2, remaining: 3 });
+  assert.deepEqual(progressCounts("3 of 5 failed"), { total: 5, passed: 0, skipped: 0, failed: 3, remaining: 2 });
   assert.equal(progressCounts("step 3/10"), null);
   assert.equal(progressCounts("9 passed of 0"), null);
   assert.equal(progressCountsLabel(progressCounts("10/12 done, 1 failed")), "9 passed · 1 failed · 2 remaining");
   assert.equal(progressCountsLabel(progressCounts("12 of 12 tests passed")), "12 passed");
+});
+
+test("skipped tests are completed, not passed or remaining", () => {
+  for (const line of ["10/12 done, 2 skipped, 1 failed", "7 passed, 2 skipped, 1 failed (10 of 12)"]) {
+    assert.equal(progressCountsLabel(progressCounts(line)), "7 passed · 2 skipped · 1 failed · 2 remaining");
+  }
+  assert.equal(progressCountsLabel(progressCounts("3 of 3 tests skipped")), "0 passed · 3 skipped");
 });
 
 test("changed files carry the line counts their calls reported", () => {

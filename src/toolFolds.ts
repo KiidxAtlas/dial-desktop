@@ -226,15 +226,14 @@ export function progressFraction(text: string | null | undefined): number | null
   return total > 0 && done <= total ? done / total : null;
 }
 
-/** A test-style progress line as counts: how many passed and failed of the total, so a bar and
- *  its label can tell results apart from work still to run. */
-export interface ProgressCounts { total: number; passed: number; failed: number; remaining: number }
+/** Test results for the progress bar; remaining tests haven't finished yet. */
+export interface ProgressCounts { total: number; passed: number; skipped: number; failed: number; remaining: number }
 
-/** "8 of 12 tests passed" → 8 passed, 4 remaining; "10/12 done, 1 failed" → 9 passed, 1 failed,
- *  2 remaining. Only lines that say "passed" or "failed" count; a plain "3/10" is not a result. */
+/** A plain fraction is not a result. It either qualifies a result ("3 of 5 skipped")
+ *  or counts all completed tests ("10/12 done, 2 skipped, 1 failed"). */
 export function progressCounts(text: string | null | undefined): ProgressCounts | null {
   const line = text ?? "";
-  const of = /(\d+)\s*(?:of|\/)\s*(\d+)(\s+(?:[a-z]+\s+)?(passed|failed))?/i.exec(line);
+  const of = /(\d+)\s*(?:of|\/)\s*(\d+)(\s+(?:[a-z]+\s+)?(passed|failed|skipped)\b)?/i.exec(line);
   if (!of) return null;
   const [done, total] = [Number(of[1]), Number(of[2])];
   if (!(total > 0 && done <= total)) return null;
@@ -244,18 +243,18 @@ export function progressCounts(text: string | null | undefined): ProgressCounts 
     const m = new RegExp(`(\\d+)\\s+(?:[a-z]+\\s+)?${word}`, "i").exec(rest);
     return m ? Number(m[1]) : null;
   };
-  let passed = count("passed"), failed = count("failed");
-  if (passed === null && failed === null) return null;
-  // "10/12 done, 1 failed": the done count includes the failures.
-  if (passed === null) passed = of[4] ? 0 : Math.max(0, done - (failed ?? 0));
-  failed ??= 0;
-  if (passed + failed > total) return null;
-  return { total, passed, failed, remaining: total - Math.max(done, passed + failed) };
+  const passCount = count("passed"), failCount = count("failed"), skipCount = count("skipped");
+  if (passCount === null && failCount === null && skipCount === null) return null;
+  const failed = failCount ?? 0, skipped = skipCount ?? 0;
+  const passed = passCount ?? (of[4] ? 0 : done - failed - skipped);
+  const reported = passed + failed + skipped;
+  if (passed < 0 || reported > total) return null;
+  return { total, passed, skipped, failed, remaining: total - Math.max(done, reported) };
 }
 
 /** "8 passed · 1 failed · 3 remaining". */
-export function progressCountsLabel({ passed, failed, remaining }: ProgressCounts): string {
-  return [`${passed} passed`, failed && `${failed} failed`, remaining && `${remaining} remaining`].filter(Boolean).join(" · ");
+export function progressCountsLabel({ passed, skipped, failed, remaining }: ProgressCounts): string {
+  return [`${passed} passed`, skipped && `${skipped} skipped`, failed && `${failed} failed`, remaining && `${remaining} remaining`].filter(Boolean).join(" · ");
 }
 
 export interface FileChange {

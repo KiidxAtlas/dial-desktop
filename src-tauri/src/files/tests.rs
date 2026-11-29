@@ -432,7 +432,8 @@ fn status_reports_changes_with_line_counts() {
     git_ok(&root.0, &["add", "a.txt"]);
     git_ok(&root.0, &["commit", "-qm", "init"]);
     fs::write(root.0.join("a.txt"), "one\nthree\nfour\n").unwrap();
-    fs::write(root.0.join("new.txt"), "x\ny\n").unwrap();
+    fs::create_dir(root.0.join("new-dir")).unwrap();
+    fs::write(root.0.join("new-dir/new.txt"), "x\ny\n").unwrap();
 
     let view = status(&root.0, true).unwrap();
     assert!(view.repo);
@@ -443,7 +444,7 @@ fn status_reports_changes_with_line_counts() {
         .collect();
     assert_eq!(
         found,
-        [("a.txt", 'M', Some(2), Some(1)), ("new.txt", 'U', Some(2), Some(0))]
+        [("a.txt", 'M', Some(2), Some(1)), ("new-dir/new.txt", 'U', Some(2), Some(0))]
     );
     assert!(status(&root.0, false).unwrap().files.iter().all(|f| f.added.is_none()));
 }
