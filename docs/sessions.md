@@ -34,6 +34,9 @@ Each running session has its own `dial rpc` engine (see `src-tauri/src/tabs.rs`)
 - If that engine is working, it keeps running in the background and a second engine opens the
   session. Clicking a running session returns to the engine that owns it rather than opening a copy.
 - A background engine closes when its turn ends and nothing waits for you.
+- A runtime install started in **Settings → Updates** can also finish in the background. Its
+  result stays with the session that started it. Switching away discards any review you have not
+  confirmed, and reconnecting waits until the install is done.
 - Opening a session held by another Dial process (a terminal or another window) shows **Attached chat** in the Terminal panel. It lets you follow the conversation and send input to its owner without creating a copy. Detaching closes that view, not the original session.
   Older engines could interpret `attach <id>` as a new prompt instead. Desktop now checks for support first; old conversations named exactly like that command are searchable but not suggested in Recents.
 - `/dump` and `/trace` use the selected session's exact ID. Desktop will not launch a separate engine for a session-only command that the connected engine cannot serve.
@@ -57,6 +60,19 @@ shows **Loading conversation…** until it opens. The project's session list sta
 switching between engines, until the engine now on screen returns a fresh list.
 
 You can type while the engine starts. Press **Enter** or **Send** to queue the prompt for that conversation, and keep typing your next message. If startup fails or you switch away before it is ready, Desktop does not send the queued prompt to a different conversation.
+
+## Investigating a recording
+
+Attach a screen recording and choose **Investigate this recording** next to the media options.
+Dial adds an editable investigation request to your draft. Add the symptom or expected behavior and
+attach any logs or traces you want to compare, then send. The shortcut does not send anything,
+change your media settings, or request changes to the project.
+
+The request asks for a short timeline with source links, likely explanations, and a focused check.
+When Dial prepares frames on send, the reply can link directly to those images. They are samples
+at approximate seek times, not a continuous record. A model that receives video natively may not
+have separate prepared frames to link. Missing dependencies, model support, or unaligned clocks
+can limit what Dial can establish.
 
 ## Related
 

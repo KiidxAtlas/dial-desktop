@@ -8,6 +8,34 @@ engine are released separately; the engine's notes are in its own
 
 ## [Unreleased]
 
+### Conversation
+- **Investigate this recording** prepares an editable prompt after you attach a screen recording.
+  It asks for a timestamped timeline, clickable sampled frames when available, and a focused check
+  that separates what the sources show from a possible explanation.
+
+### Settings
+- **Runtime updates:** **Update all** no longer fails the runtimes that follow an earlier install;
+  each one is reviewed again just before its turn, and a plan that changed is shown for a new
+  confirmation. Progress, results and the restart prompt survive leaving the page and are cleared
+  when the engine restarts. The confirmation no longer shows terminal commands.
+  An install that has already started can finish after a conversation switch. Reconnect and
+  background-tab cleanup no longer interrupt it, and a restart prompt stays with its engine.
+  If a batch pauses, **Resume updates** rechecks the remaining plans without repeating completed
+  installs. Changed plans and plans from a previous engine still need fresh confirmation.
+- **Model library:** a size that could not be loaded is retried and labelled; a GGUF repository
+  with unknown sizes reads **Size unknown**, and one empty or folder entry no longer hides a
+  repository's size. Switching from Images to Language with a query runs one search.
+  The GGUF picker labels the largest file estimated to fit and shows a smaller eligible option
+  with its download size and estimated memory.
+
+### Fixed
+- An engine that lacks a method is recognised again, so image settings, integrations, computer
+  use, runtime updates and the doctor, account, share and commit-preview fallbacks say so or use
+  the CLI instead of showing a raw error.
+- Permanently deleting a session that an older engine no longer has clears it from Recently
+  Deleted and continues with the rest.
+- A repository whose GGUF total reads zero shows its safetensors parameter count.
+
 ## [0.4.3] - 2026-11-29
 
 ### Conversation

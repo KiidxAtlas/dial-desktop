@@ -34,13 +34,21 @@ fn a_video_yields_its_frames_and_notes() {
         .status()
         .unwrap();
     assert!(made.success());
-    let shown = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let relative = ".dial-attachments-test";
+    let shown = |p: &Path| format!("{relative}/{}", p.file_name().unwrap().to_string_lossy());
     // No Dial home: frames only, and the note says why there is no transcript.
     let prepared = prepare(&clip, Kind::Video, 3, &shown, None);
     assert_eq!(prepared.frames.len(), 3, "{:?}", prepared.notes);
-    assert!(prepared.frames.iter().all(|f| f.is_file() && f.starts_with(dir.path())));
-    assert!(prepared.notes[0].starts_with("3 frames over its 0:04 are attached as images, at 0:01, 0:02, 0:03"), "{:?}", prepared.notes);
-    assert!(prepared.notes[1].starts_with("no transcript"), "{:?}", prepared.notes);
+    assert!(prepared.notes[0].contains("partial samples, not continuous coverage"));
+    assert!(prepared.notes[0].contains("approximate requested seeks"));
+    for (i, seek) in ["0.667", "2.000", "3.333"].into_iter().enumerate() {
+        let file = format!("1-clip.mp4.frame-{:02}.jpg", i + 1);
+        let frame = dir.path().join(&file);
+        assert_eq!(prepared.frames[i], frame);
+        assert!(frame.is_file());
+        assert_eq!(prepared.notes[i + 1], format!("Requested ~{seek} s: `{relative}/{file}`"));
+    }
+    assert!(prepared.notes[4].starts_with("no transcript"), "{:?}", prepared.notes);
     // Transcript-only (a model without vision) takes no frames.
     let audio_only = prepare(&clip, Kind::Video, 0, &shown, None);
     assert!(audio_only.frames.is_empty());

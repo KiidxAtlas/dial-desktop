@@ -2,7 +2,6 @@
 //! model sees with the prompt, and a timestamped transcript it can read. Sending a file with
 //! "Include frames and transcript" on is the approval; nothing here asks the model or the network.
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,7 +118,8 @@ fn sibling(source: &Path, suffix: &str) -> PathBuf {
     source.with_file_name(name)
 }
 
-fn extract_frames(ffmpeg: &Path, source: &Path, duration: f64, count: usize) -> Result<Vec<(PathBuf, f64)>, String> {
+/// Keep the seek text passed to FFmpeg with each image; the decoded timestamp may differ.
+fn extract_frames(ffmpeg: &Path, source: &Path, duration: f64, count: usize) -> Result<Vec<(PathBuf, String)>, String> {
     let mut frames = Vec::new();
     for (i, at) in frame_times(duration, count).into_iter().enumerate() {
         let out = sibling(source, &format!(".frame-{:02}.jpg", i + 1));
@@ -136,7 +136,7 @@ fn extract_frames(ffmpeg: &Path, source: &Path, duration: f64, count: usize) -> 
             FRAME_TIMEOUT,
         )?;
         if out.is_file() {
-            frames.push((out, at));
+            frames.push((out, at_text));
         }
     }
     if frames.is_empty() {
@@ -203,12 +203,14 @@ pub(crate) fn prepare(source: &Path, kind: Kind, frames: usize, shown: &dyn Fn(&
             .and_then(|duration| extract_frames(&ffmpeg, source, duration, frames).map(|f| (duration, f)));
         match result {
             Ok((duration, taken)) => {
-                let mut note = format!("{} frames over its {} are attached as images, at", taken.len(), clock(duration));
-                for (i, (_, at)) in taken.iter().enumerate() {
-                    let _ = write!(note, "{}{}", if i == 0 { " " } else { ", " }, clock(*at));
+                prepared.notes.push(format!(
+                    "{} sampled frames from this ~{} video are attached as images. These are partial samples, not continuous coverage. Times are approximate requested seeks, not verified frame timestamps.",
+                    taken.len(), clock(duration),
+                ));
+                for (path, seek) in taken {
+                    prepared.notes.push(format!("Requested ~{seek} s: `{}`", shown(&path)));
+                    prepared.frames.push(path);
                 }
-                prepared.notes.push(note);
-                prepared.frames = taken.into_iter().map(|(path, _)| path).collect();
             }
             Err(problem) => prepared.notes.push(format!("no frames: {problem}")),
         }

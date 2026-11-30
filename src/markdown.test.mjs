@@ -45,6 +45,12 @@ test('a closed rich fence renders in a live reply; a partial fence stays source'
     const rendered = renderMarkdown(`\`\`\`ts\n${huge}\n\`\`\``);
     assert.ok(rendered.includes('<pre class="plain"><code>'));
     assert.ok(!rendered.includes('<script>'));
+
+    // Recording timelines cite the staged frame path verbatim so the viewer opens that file.
+    const framePath = '.dial-attachments-test/1-clip.mp4.frame-01.jpg';
+    const timeline = renderMarkdown(`- Requested ~0.667 s: \`${framePath}\``);
+    const [, viewerPath] = timeline.match(/<a\b[^>]*\bdata-image-path="([^"]*)"/) ?? [];
+    assert.equal(viewerPath, framePath);
   } finally {
     await vite.close();
   }

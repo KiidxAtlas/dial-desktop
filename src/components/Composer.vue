@@ -15,13 +15,13 @@ import { startupDestination } from '../startupPrompt';
 import { canCompact, promptHistory } from "../sessionActions";
 import { sendInType, typeIdFor, typeSessionOnScreen, types } from "../savedTypes";
 import { activeIdentityId } from "../identities";
-import { canUseTaskRecipes, taskRecipes } from "../taskRecipes";
+import { canUseTaskRecipes, RECORDING_INVESTIGATION, taskRecipes } from "../taskRecipes";
 import { engineCall, engineCommands, loadEngineCommands } from "../engineTools";
 import { matchSlash, slashCommands, type SlashCommand } from "../slashCommands";
 import { runTyped, typedCommand } from "../commandRunner";
 import CommandPanel from "./CommandPanel.vue";
 import { editQueued, enqueuePrompt, markTurnAborted, queueFor, removeQueued, sendQueuedNext } from "../queue";
-import { mention } from "../workspace";
+import { addToPrompt, mention } from "../workspace";
 import { isLegacyFunctionKey, normalizeArrowKey, sanitizeEditable } from "../macKeys";
 import { inTerminal } from "../keysGuard";
 import { denyKeyLabel, isDenyKey, mayAnswerFrom } from "../approvalKeys";
@@ -40,6 +40,9 @@ const draft = computed(() => draftFor(props.snap));
 const mediaMissing = computed(() => missingMediaTools(draft.value.attachments.map((a) => a.name), mediaTools.report));
 /** Attached video and audio, prepared on send unless the user turns it off (the one approval). */
 const mediaAttached = computed(() => draft.value.attachments.filter((a) => !a.url && mediaKind(a.name)));
+const canInvestigateRecording = computed(() =>
+  draftReady(draft.value) && mediaAttached.value.some((a) => mediaKind(a.name) === "video"),
+);
 /** Attached media the active model takes as the file itself, so nothing needs preparing. */
 const mediaNative = computed(() => mediaAttached.value.length > 0 && mediaAttached.value.every((a) => sendsNatively(a.name, props.snap.model)));
 const mediaLabel = computed(() => {
@@ -630,6 +633,10 @@ onMounted(focus);
           </label>
           <button v-for="tool in mediaNative ? [] : mediaMissing" :key="tool.id" :disabled="!!mediaTools.installing" :title="`Install ${tool.name} ${tool.why}`" @click="installMediaTool(tool)">
             {{ mediaTools.installing === tool.id ? `Setting up ${tool.name}…` : `Set up ${tool.name}` }}
+          </button>
+          <button v-if="canInvestigateRecording" type="button" title="Draft an investigation prompt using this recording and any supporting files"
+            :disabled="draft.text.includes(RECORDING_INVESTIGATION)" @click="addToPrompt(RECORDING_INVESTIGATION)">
+            Investigate this recording
           </button>
         </div>
         <textarea

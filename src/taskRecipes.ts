@@ -8,6 +8,12 @@ import { appearance } from "./appearance";
 
 export interface TaskRecipe { id: string; title: string; detail: string; prompt: string; needs?: "cards" | "diagrams" }
 
+export const RECORDING_INVESTIGATION = `Investigate the attached screen recording(s) in this workspace. Start with the supplied video or prepared frames and transcript. Inspect any supporting logs or traces I attach or name, then look at relevant code in this project if it can help explain the behavior. Do not edit project files.
+
+Return a short timeline with recording-relative times, what you directly observed, and a source for each entry. Cite prepared frames using their exact workspace-relative paths in inline code so they open in Desktop; cite file lines or retained evidence for other observations. Sampled frame times are approximate seeks; a gap between frames is not evidence that nothing happened. For a specific gap, use the video reader if available and approved, or the existing time selector on the staged video with approval. Say what you could not inspect rather than guessing.
+
+Correlate sources only when an event ID or a shared event gives you a basis; call out clock offsets and uncertainty, or keep incomparable clocks separate. Give the leading explanation, a plausible alternative if warranted, and the smallest focused check that would distinguish them. Clearly separate observations, inferences, and checks actually run.`;
+
 const ALL: TaskRecipe[] = [
   {
     id: "explain-visually",
