@@ -9,7 +9,7 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { reactive, ref, shallowRef } from "vue";
-import { readTrash, trashKey, updateTrash, type Deletable } from './deferredDelete';
+import { alreadyDeleted, readTrash, trashKey, updateTrash, type Deletable } from './deferredDelete';
 import { attachmentPayload } from './attachmentFormats';
 import type { KeyProvider } from './providerKeys';
 import { LastSubmission } from './promptEdit';
@@ -94,14 +94,16 @@ export interface DownloadStatus {
 }
 export interface CachedModelFile { revision: string; path: string; bytes: number }
 export interface CachedModel { repo: string; bytes: number; files: CachedModelFile[] }
-export interface HubModel { id: string; downloads: number; likes: number; pipeline_tag: string | null }
+export interface HubModel { id: string; downloads: number; likes: number; pipeline_tag: string | null; params?: number | null; contextLength?: number | null; lastModified?: string | null }
+export type HubSort = 'downloads' | 'trending' | 'likes' | 'recent';
 export interface HubFile { path: string; size: number; split: boolean }
 export const modelDownloads = {
   setup: () => invoke<boolean>('model_hub_setup'),
   status: () => invoke<DownloadStatus>('model_download_status'),
   cancel: () => invoke<DownloadStatus>('model_download_cancel'),
   cached: () => invoke<CachedModel[]>('model_cache_list'),
-  search: (query: string, format: 'MLX' | 'GGUF') => invoke<HubModel[]>('model_hub_search', { query, format }),
+  search: (query: string, format: 'MLX' | 'GGUF' | 'Images', sort: HubSort = 'downloads') => invoke<HubModel[]>('model_hub_search', { query, format, sort }),
+  hostMemory: () => invoke<number | null>('model_host_memory'),
   files: (repo: string) => invoke<HubFile[]>('model_hub_files', { repo }),
   async start(repo: string, size: string, bytes: number, file?: string) {
     const what = file ? `${file} from ${repo}` : repo;
@@ -352,7 +354,11 @@ export async function purgeSessions(root: string, sessions: Deletable[]) {
   for (const { id } of sessions) {
     if (snapshot.value?.workspace?.root !== root) break;
     if (!hiddenSessions.has(id)) continue;
-    if (!await call('delete_sessions', { workspaceRoot: root, sessionIds: [id], confirmRemoval: true }) || !restoreSessions(root, [id])) break;
+    // An engine without `missing_ok` answers not_found for a journal that is already gone: the
+    // session is deleted all the same, so forget it and go on with the rest.
+    const gone = await invoke('delete_sessions', { workspaceRoot: root, sessionIds: [id], confirmRemoval: true })
+      .then(() => true, error => alreadyDeleted(error) || (showToast(String(error)), false));
+    if (!gone || !restoreSessions(root, [id])) break;
   }
 }
 
@@ -545,7 +551,7 @@ export const engine = {
   /** `default` restores the model's own level. */
   setThinking: (snap: import("./types").OpenSnapshot, level: string) => call("set_thinking", { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, level }),
   setApproval: (mode: ApprovalMode) => call("set_approval", { mode }),
-  reconnect: () => call("reconnect"),
+  reconnect: (scope?: { workspaceRoot: string; expectSession: import("./engineTools").SessionScope }) => call("reconnect", scope),
   /** Reconnect without a toast; resolves to `null`, or why the app refused (work still protected). */
   reconnectQuietly: () => invoke("reconnect").then(() => null, (error) => String(error)),
   /** The question is on screen; the engine starts its answer timeout. */

@@ -353,9 +353,13 @@ impl Shared {
         Ok(true)
     }
 
-    fn reconnect(&self) -> Result<(), String> {
+    fn reconnect(&self, expected: Option<(&str, &SessionScope)>) -> Result<(), String> {
         let mut inner = self.lock();
         inner.tabs.allow_work()?;
+        if let Some((root, scope)) = expected {
+            check_scope(&inner, root, scope)
+                .map_err(|_| "The active session changed; restart from that session".to_owned())?;
+        }
         let root = inner
             .workspace
             .as_ref()
@@ -499,6 +503,7 @@ fn snapshot_of(inner: &mut Inner) -> Snapshot {
         time::now(),
         &mut inner.entry_views,
     );
+    snapshot.engine_id = Some(inner.tabs.active().id);
     snapshot.history_loading |= inner.tabs.active().opening_session();
     snapshot.startup_draft_key = inner.tabs.active().startup_draft_key().map(str::to_owned);
     // Resume and history recovery are separate RPCs. Keep a matching preview until the
@@ -874,8 +879,12 @@ fn open_workspace(
 }
 
 #[tauri::command]
-fn reconnect(shared: State<'_, Shared>) -> Result<(), String> {
-    shared.reconnect()
+fn reconnect(shared: State<'_, Shared>, workspace_root: Option<String>, expect_session: Option<SessionScope>) -> Result<(), String> {
+    match (workspace_root.as_deref(), expect_session.as_ref()) {
+        (None, None) => shared.reconnect(None),
+        (Some(root), Some(scope)) => shared.reconnect(Some((root, scope))),
+        _ => Err("A scoped reconnect must name its workspace and session".into()),
+    }
 }
 
 /// The Appearance switches changed (or the window reports them at startup). Engines started from
@@ -902,7 +911,7 @@ fn set_answer_style(shared: State<'_, Shared>, cards: bool, diagrams: bool) -> R
     };
     if has_engine {
         // A running turn keeps its engine; the next one started picks the switches up.
-        let _ = shared.reconnect();
+        let _ = shared.reconnect(None);
     }
     Ok(())
 }
@@ -1006,10 +1015,9 @@ fn cli_cwd(shared: &Shared) -> Option<PathBuf> {
 pub(crate) fn main_only(webview: &tauri::Webview, what: &str) -> Result<(), String> {
     if webview.label() == "main" { Ok(()) } else { Err(format!("Only the app UI can {what}")) }
 }
-/// Whether an RPC error message indicates the connected engine does not yet implement the method.
+/// Whether an RPC reply error says the connected engine does not implement the method.
 fn rpc_method_unsupported(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("unknown method") || lower.contains("unknown_method")
+    engine::method_unsupported(error)
 }
 
 /// Try calling a native `dial rpc` method on the active tab's live engine.
@@ -1322,20 +1330,32 @@ fn check_session(
 #[serde(rename_all = "camelCase")]
 struct SessionScope {
     session_id: Option<String>,
+    engine_id: Option<u64>,
 }
 
 /// Refuses unless `scope`'s session is the one shown in `workspace_root`, with no switch queued.
-fn check_scope(inner: &Inner, workspace_root: &str, scope: &SessionScope) -> Result<(), String> {
-    if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root) {
-        return Err(crate::tabs::SCOPE_CHANGED.into());
-    }
-    inner.tabs.active().check_scope(scope.session_id.as_deref())
+fn check_scope(inner: &Inner, workspace_root: &str, scope: &SessionScope) -> Result<(), engine::RpcFailure> {
+    let scoped = if inner.workspace.as_ref().map(|w| w.root.as_str()) == Some(workspace_root)
+        && scope.engine_id.is_none_or(|id| id == inner.tabs.active().id)
+    {
+        inner.tabs.active().check_scope(scope.session_id.as_deref())
+    } else {
+        Err(crate::tabs::SCOPE_CHANGED.into())
+    };
+    scoped.map_err(|message| engine::RpcFailure::Coded { code: "scope_changed".into(), message })
 }
 
 async fn rpc_reply(
     reply: engine::RpcReply,
     timeout: Option<Duration>,
 ) -> Result<serde_json::Value, String> {
+    rpc_reply_coded(reply, timeout).await.map_err(|error| error.to_string())
+}
+
+async fn rpc_reply_coded(
+    reply: engine::RpcReply,
+    timeout: Option<Duration>,
+) -> Result<serde_json::Value, engine::RpcFailure> {
     tauri::async_runtime::spawn_blocking(move || match timeout {
         Some(timeout) => reply
             .recv_timeout(timeout)
@@ -1354,7 +1374,7 @@ fn workspace_rpc(
     method: &'static str,
     params: serde_json::Value,
 ) -> Result<engine::RpcReply, String> {
-    workspace_rpc_scoped(shared, root, None, method, params)
+    workspace_rpc_scoped(shared, root, None, method, params).map_err(|error| error.to_string())
 }
 
 /// Sends `method` to the open tab's engine. With `scope`, the send happens only while that tab still
@@ -1365,20 +1385,20 @@ fn workspace_rpc_scoped(
     scope: Option<&SessionScope>,
     method: &'static str,
     params: serde_json::Value,
-) -> Result<engine::RpcReply, String> {
+) -> Result<engine::RpcReply, engine::RpcFailure> {
     let inner = shared.lock();
     inner.tabs.allow_work()?;
-    if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root) {
-        return Err("The project changed. Try again from the current project.".into());
-    }
     if let Some(scope) = scope {
         check_scope(&inner, root, scope)?;
+    } else if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root) {
+        return Err("The project changed. Try again from the current project.".into());
     }
     let tab = inner.tabs.active();
     tab.engine
         .as_ref()
         .ok_or("Dial is not connected")?
         .rpc(method, params)
+        .map_err(Into::into)
 }
 
 /// Engine methods the UI may call directly through [`engine_call`], with how long each may take.
@@ -1466,6 +1486,7 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("collaboration_invite", 30),
     ("collaboration_answer", 30),
     ("research_status", 30),
+    ("runtime_update", 1800),
     ("training_status", 30),
     // Training exports (fuse, GGUF conversion/quantization, EXL3 quantization) can take minutes.
     ("training_action", 1800),
@@ -1492,22 +1513,28 @@ async fn engine_call(
     method: String,
     params: Option<serde_json::Value>,
     expect_session: Option<SessionScope>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, engine::RpcFailure> {
     let &(method, secs) = ENGINE_CALLS
         .iter()
         .find(|(name, _)| *name == method)
         .ok_or_else(|| format!("Dial Desktop does not call `{method}`"))?;
-    if method == "side_thread" && expect_session.is_none() {
-        return Err("Side questions must name the session they were asked in".into());
+    if matches!(method, "side_thread" | "runtime_update") && expect_session.is_none() {
+        return Err(format!("`{method}` must name the session it was requested in").into());
     }
     let params = params.unwrap_or_else(|| serde_json::json!({}));
     let reply = workspace_rpc_scoped(&shared, &workspace_root, expect_session.as_ref(), method, params)?;
-    let result = rpc_reply(reply, Some(Duration::from_secs(secs))).await?;
-    if let Some(scope) = &expect_session {
-        // The reply came from the session shown when the call was sent. It is not handed back once
-        // another session is shown, so the caller never acts on a session it no longer shows.
-        check_scope(&shared.lock(), &workspace_root, scope)?;
-    }
+    let result = if method == "runtime_update" {
+        // The settings store records the reply in its originating scope. Once dispatched, changing
+        // the viewed conversation cannot redirect an install, and must not hide its outcome.
+        rpc_reply_coded(reply, Some(Duration::from_secs(secs))).await?
+    } else {
+        let result = rpc_reply(reply, Some(Duration::from_secs(secs))).await?;
+        if let Some(scope) = &expect_session {
+            // Session-bound views must not act on replies after the user has switched away.
+            check_scope(&shared.lock(), &workspace_root, scope)?;
+        }
+        result
+    };
     if matches!(method, "restart_model" | "warm_local_model") {
         let inner = shared.lock();
         if inner.workspace.as_ref().map(|w| w.root.as_str()) == Some(workspace_root.as_str())
@@ -3113,6 +3140,7 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             runtime_setup,
             crate::model_library::model_hub_search,
             crate::model_library::model_hub_files,
+            crate::model_library::model_host_memory,
             discover_models,
             set_model,
             set_thinking,

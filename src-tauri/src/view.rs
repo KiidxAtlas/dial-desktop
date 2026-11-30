@@ -644,6 +644,8 @@ pub struct Snapshot {
     /// `None` until the user picks a folder; the UI then shows the welcome screen.
     pub workspace: Option<Workspace>,
     pub connection: ConnectionView,
+    /// Identifies the running engine tab independently of the selected conversation.
+    pub engine_id: Option<u64>,
     pub title: String,
     pub model: Option<ModelView>,
     /// Approval mode in force: `readonly`, `ask`, `write` or `auto`.
@@ -800,6 +802,7 @@ impl Snapshot {
             apple_silicon: crate::app_runner::runtime::host_is_apple_silicon(),
             workspace: workspace.cloned(),
             connection: model.connection().into(),
+            engine_id: None,
             model: ModelView::of(model),
             approval: model.approval.clone(),
             title: model.title(),
@@ -1059,6 +1062,7 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
         apple_silicon,
         workspace,
         connection,
+        engine_id,
         title,
         model,
         approval,
@@ -1094,6 +1098,7 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
     field!(apple_silicon, "appleSilicon");
     field!(workspace, "workspace");
     field!(connection, "connection");
+    field!(engine_id, "engineId");
     field!(title, "title");
     field!(model, "model");
     field!(approval, "approval");

@@ -26,3 +26,9 @@ export function updateTrash(store: Pick<Storage, 'getItem' | 'setItem' | 'remove
   else store.removeItem(key);
   return next;
 }
+
+/** Whether a permanent delete failed only because the engine has no such session (`not_found`):
+ *  there is nothing left to delete, so the entry can leave the list. */
+export function alreadyDeleted(error: unknown): boolean {
+  return /^(?:not_found\s*:\s*)?session id not found\b/i.test(String(error instanceof Error ? error.message : error));
+}

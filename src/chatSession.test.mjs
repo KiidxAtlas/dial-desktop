@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readTrash, updateTrash, trashKey } from './deferredDelete.ts';
+import { alreadyDeleted, readTrash, updateTrash, trashKey } from './deferredDelete.ts';
 import { denyKeyLabel, isDenyKey, mayAnswerFrom } from "./approvalKeys.ts";
 import { initialReconnect, nextReconnect } from "./autoReconnect.ts";
 import { turnAnnouncement } from "./turnAnnounce.ts";
@@ -17,6 +17,16 @@ test('Recently Deleted survives reload, deduplicates and restores only in its ow
   store.setItem(trashKey('/two'), 'broken');
   assert.throws(() => updateTrash(store, '/two', ['b'], false));
   assert.equal(store.getItem(trashKey('/two')), 'broken');
+});
+
+test('only an engine that no longer has the session counts as already deleted', () => {
+  for (const [error, gone] of [
+    ['session id not found in launched project', true],
+    [new Error('not_found: session id not found in launched project'), true],
+    ['session is open in another process; close it there first', false],
+    ['Open a different session before deleting this one permanently.', false],
+    ['Dial is not connected', false],
+  ]) assert.equal(alreadyDeleted(error), gone, String(error));
 });
 
 test("⌘⌫ (macOS) and Ctrl+Backspace (elsewhere) deny; other chords do not", () => {

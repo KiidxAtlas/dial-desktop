@@ -47,13 +47,13 @@ test('session prefixes resolve across the whole project before choosing a tab', 
   const selected = { workspace: { root: '/project' } };
   snapshot.value = selected;
   const opened = [];
-  let legacy = false;
+  let legacy = '';
   const catalogue = [{ session_id: 'abc1' }, ...Array.from({ length: 499 }, (_, n) => ({ session_id: `other${n}` })), { session_id: 'abc2' }];
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
     if (cmd === 'resume') { opened.push(args.sessionId); return; }
     if (args.method === 'list_sessions') return { sessions: catalogue.slice(0, 500), total: catalogue.length, next_offset: catalogue.length > 500 ? 500 : null };
     assert.equal(args.method, 'resolve_session');
-    if (legacy) throw new Error('unknown_method: unknown RPC method');
+    if (legacy) throw new Error(legacy);
     const matches = catalogue.filter(row => row.session_id.startsWith(args.params.prefix));
     if (matches.length !== 1) throw new Error('session id prefix is ambiguous');
     return matches[0];
@@ -64,14 +64,31 @@ test('session prefixes resolve across the whole project before choosing a tab', 
   runTyped(selected, 'sessions', 'abc2', []);
   await new Promise(setImmediate);
   assert.deepEqual(opened, ['abc2']);
-  legacy = true;
+  legacy = 'unknown_method: unknown RPC method';
   runTyped(selected, 'sessions', 'abc', []);
   await new Promise(setImmediate);
   assert.deepEqual(opened, ['abc2'], 'a truncated legacy page is not proof of uniqueness');
   catalogue.splice(1);
-  runTyped(selected, 'sessions', 'abc', []);
-  await new Promise(setImmediate);
-  assert.deepEqual(opened, ['abc2', 'abc1'], 'a complete legacy catalogue still works');
+  // Every text an engine without the method can produce reaches the fallback.
+  for (legacy of ['unknown_method: unknown RPC method', 'unknown RPC method', 'unknown RPC method: the engine does not serve `resolve_session` on this connection', 'the engine does not serve `resolve_session` on this connection']) {
+    opened.length = 0;
+    runTyped(selected, 'sessions', 'abc', []);
+    await new Promise(setImmediate);
+    assert.deepEqual(opened, ['abc1'], `a complete legacy catalogue still works: ${legacy}`);
+  }
+});
+
+test('engine errors read as one sentence without RPC wording', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { readable } = await vite.ssrLoadModule('/src/engineTools.ts');
+  for (const [error, expected] of [
+    [new Error('agent busy; use steer, abort or approve'), 'Dial is busy; try again when the turn ends.'],
+    ['busy: agent busy; use steer, abort or approve', 'Dial is busy; try again when the turn ends.'],
+    ['busy: another skill change is still running', 'another skill change is still running'],
+    ['invalid_params: Choose check, review or apply', 'Choose check, review or apply'],
+    ['The agent busy light is on', 'The agent busy light is on'],
+  ]) assert.equal(readable(error), expected);
 });
 
 test('changelog uses the Engine RPC and displays the returned sections', async t => {

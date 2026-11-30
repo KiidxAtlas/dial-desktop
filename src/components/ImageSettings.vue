@@ -5,7 +5,7 @@
 import { computed, onMounted, ref } from "vue";
 import type { OpenSnapshot } from "../types";
 import { engine, showToast } from "../bridge";
-import { applySaved, engineCall, readable } from "../engineTools";
+import { applySaved, engineCall, engineTooOld, readable } from "../engineTools";
 import { assignRole, unassignRole } from "../roles";
 import { imageChoices, imageModelLabel, matchesImageRoute, type ImageModelsChecked, type RoleModel } from "../imageModels";
 import { ui } from "../ui";
@@ -72,7 +72,7 @@ async function load(refresh = false) {
       return;
     }
   } catch (e) {
-    error.value = /does not call|unknown method|method_not_found/i.test(readable(e))
+    error.value = engineTooOld(e) || /does not call/i.test(readable(e))
       ? "This Dial engine is too old for image settings. Update the engine, then reopen this page."
       : readable(e);
   } finally {

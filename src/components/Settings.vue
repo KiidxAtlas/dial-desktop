@@ -75,7 +75,7 @@ const DESKTOP: { title: string; pages: PageInfo[] }[] = [
       { id: "appearance", label: "Appearance", icon: "sun", about: "Theme, zoom, what answers draw, and the background behind sessions, on this computer.", words: "theme dark light system zoom in out size background image wallpaper dim interactive cards diagrams charts mermaid calculator answers" },
       { id: "notifications", label: "Notifications", icon: "volume", about: "Desktop alerts while Dial works in the background.", words: "alert notify desktop notifications sound finished needs you" },
       { id: "types", label: "Types", icon: "folder", about: "Where new Types are saved: in the app for every project, or in this project.", words: "type collection save project folder global location storage where new types" },
-      { id: "updates", label: "Updates", icon: "download", about: "Versions of the app and the engine, which engine Desktop runs, and startup problems.", words: "version upgrade install check engine path binary dial_bin diagnostics warnings shell environment browser tools reconnect desktop copy" },
+      { id: "updates", label: "Updates", icon: "download", about: "Update the app, engine and installed runtimes, or choose which engine Desktop runs.", words: "version upgrade install check runtime engine path binary dial_bin diagnostics warnings shell environment browser tools reconnect desktop copy" },
       { id: "health", label: "Health & setup", icon: "shield", about: "What Dial can use on this computer, what is missing, what it keeps and runs, and safe cleanups.", words: "doctor setup install capability language server lsp voice whisper piper ollama llama mlx runtime path terminal command cli fix missing check storage disk space gc garbage clean cleanup cache images purge archive processes ps running stop kill memory local model server rules stream" },
     ],
   },
@@ -84,7 +84,7 @@ const DESKTOP: { title: string; pages: PageInfo[] }[] = [
     // One "Models" entry: providers, the library, roles and image generation are tabs on it.
     pages: [
       { id: "providers", label: "Providers", icon: "globe", about: "Sign in to a model provider or configure an API key.", words: "models login sign in out account authentication credentials api key token subscription hosted setup anthropic openai" },
-      { id: "library", label: "Model library", icon: "brain", about: "Models you have, and downloading more.", words: "models download hugging face local delete mlx gguf cache" },
+      { id: "library", label: "Model library", icon: "brain", about: "Download language and image models for local use.", words: "models download image generation diffusion hugging face local delete mlx gguf cache" },
       { id: "roles", label: "Roles & presets", icon: "list", about: "Which model handles which job, and saved setups to switch between.", words: "models role preset profile embedding thinking helper model" },
       { id: "images", label: "Image generation", icon: "image", about: "Which model makes images, and how it renders them.", words: "models image picture flux diffusion steps seed lora strength size quality moderation edit background mlx serve stable" },
       { id: "training", label: "LoRA training", icon: "activity", about: "Train a local adapter from approved examples, then test it against the base model.", words: "models fine tune finetune dataset learn lora mlx gguf adapter training" },

@@ -4,7 +4,7 @@
 //! every polled [`Message`] back as an [`Update`], then wakes the UI. The worker never answers
 //! anything on the user's behalf: approvals, aborts and prompts only come from commands.
 
-use dial_client::{Client, Decision, Launch, Message, PollWaker, Ready, RequestId};
+use dial_client::{Client, ClientError, Decision, Launch, Message, PollWaker, Ready, RequestId, RpcError};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -614,8 +614,77 @@ pub enum Update {
     Message(Message),
 }
 
-type ReplySender = Sender<Result<Value, String>>;
-pub type RpcReply = Receiver<Result<Value, String>>;
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+pub enum RpcFailure {
+    Message(String),
+    Coded { code: String, message: String },
+}
+
+impl From<String> for RpcFailure {
+    fn from(message: String) -> Self { Self::Message(message) }
+}
+
+impl From<&str> for RpcFailure {
+    fn from(message: &str) -> Self { message.to_owned().into() }
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Message(message) | Self::Coded { message, .. } => message,
+        };
+        f.write_str(message)
+    }
+}
+
+// A runtime install protects the worker until its actual reply or disconnect, even if the caller
+// times out or the session moves off screen. The guard travels with the queued and pending reply.
+struct ReplySender {
+    tx: Sender<Result<Value, RpcFailure>>,
+    install_guard: Option<Arc<()>>,
+}
+
+impl ReplySender {
+    fn send(self, result: Result<Value, RpcFailure>) {
+        // Release the worker before waking an installer that may immediately request a restart.
+        drop(self.install_guard);
+        let _ = self.tx.send(result);
+    }
+}
+
+pub type RpcReply = Receiver<Result<Value, RpcFailure>>;
+
+/// What a reply error says when the engine does not implement the requested method. The engine's
+/// own `unknown_method` refusal and the client's refusal of a method the handshake did not list
+/// both carry it, so callers here and in the UI recognise an engine that is too old by one phrase.
+pub const UNSUPPORTED_METHOD: &str = "unknown RPC method";
+
+/// Whether a reply error means the engine does not implement the method that was called.
+pub fn method_unsupported(error: &str) -> bool {
+    error.contains(UNSUPPORTED_METHOD)
+}
+
+/// The reply error for a request the client would not send.
+fn refusal(error: &ClientError) -> String {
+    match error {
+        ClientError::Unsupported(_) => format!("{UNSUPPORTED_METHOD}: {error}"),
+        _ => error.to_string(),
+    }
+}
+
+/// The reply error for a request the engine answered with `error`.
+fn failure(error: &RpcError) -> RpcFailure {
+    let message = if error.code.as_deref() == Some("unknown_method") && !method_unsupported(&error.message) {
+        format!("{UNSUPPORTED_METHOD}: {}", error.message)
+    } else {
+        error.message.clone()
+    };
+    match &error.code {
+        Some(code) => RpcFailure::Coded { code: code.clone(), message },
+        None => message.into(),
+    }
+}
 
 struct Work {
     call: Call,
@@ -659,6 +728,7 @@ pub struct Engine {
     commands: Sender<Work>,
     updates: Receiver<Update>,
     stop: Arc<AtomicBool>,
+    runtime_install: Arc<()>,
     poll_waker: Arc<OnceLock<PollWaker>>,
     done: Receiver<()>,
     worker: Option<JoinHandle<()>>,
@@ -715,6 +785,7 @@ impl Engine {
             commands,
             updates,
             stop,
+            runtime_install: Arc::new(()),
             poll_waker,
             done,
             worker: Some(worker),
@@ -747,6 +818,10 @@ impl Engine {
         self.with_reply(Call::Rpc(method, params))
     }
 
+    pub fn installing_runtime(&self) -> bool {
+        Arc::strong_count(&self.runtime_install) > 1
+    }
+
     pub(crate) fn watch(&self, session: String, request: watch::Request) -> Result<RpcReply, String> {
         self.with_reply(Call::Watch { session, request })
     }
@@ -758,9 +833,11 @@ impl Engine {
 
     fn with_reply(&self, call: Call) -> Result<RpcReply, String> {
         let (tx, rx) = mpsc::channel();
+        let guard = matches!(&call, Call::Rpc("runtime_update", params) if params["action"] == "apply")
+            .then(|| self.runtime_install.clone());
         self.queue(Work {
             call,
-            reply: Some(tx),
+            reply: Some(ReplySender { tx, install_guard: guard }),
         })?;
         Ok(rx)
     }
@@ -926,7 +1003,11 @@ fn run(
                     let mut board_read = None;
                     let (command, method, params) = match call {
                         Call::Command(command) => {
-                            let (_, method, params) = command.negotiated_request(prepare_local_model_supported);
+                            let (_, method, mut params) = command.negotiated_request(prepare_local_model_supported);
+                            // Only the engine can distinguish an absent journal from an unreadable one.
+                            if reply.is_some() && matches!(&*command, Command::DeleteSession(_)) {
+                                params["missing_ok"] = json!(true);
+                            }
                             (Some(*command), method, params)
                         }
                         Call::Rpc(method, params) => (None, method, params),
@@ -937,11 +1018,11 @@ fn run(
                                     (None, method, params)
                                 }
                                 Ok(watch::Action::Cached(view)) => {
-                                    if let Some(reply) = reply { let _ = reply.send(Ok(view)); }
+                                    if let Some(reply) = reply { reply.send(Ok(view)); }
                                     continue;
                                 }
                                 Err(error) => {
-                                    if let Some(reply) = reply { let _ = reply.send(Err(error)); }
+                                    if let Some(reply) = reply { reply.send(Err(error.into())); }
                                     continue;
                                 }
                             }
@@ -958,7 +1039,7 @@ fn run(
                                 }
                             }
                             if let Some(reply) = reply {
-                                let _ = reply.send(result.map(|()| Value::Null));
+                                reply.send(result.map(|()| Value::Null).map_err(Into::into));
                             }
                             continue;
                         }
@@ -974,7 +1055,7 @@ fn run(
                         }
                         Err(error) => {
                             if let Some(reply) = reply {
-                                let _ = reply.send(Err(error.to_string()));
+                                reply.send(Err(refusal(&error).into()));
                             }
                             if let Some(command) = command {
                                 emit(Update::RequestFailed {
@@ -1009,12 +1090,12 @@ fn run(
                 && let Some((_, reply, board_read)) = replies.remove(id)
             {
                 let answer = match (result, board_read) {
-                    (Err(error), _) => Err(error.message.clone()),
+                    (Err(error), _) => Err(failure(error)),
                     (Ok(_), Some(epoch)) if epoch != board.epoch => Err("The worker board changed. Refresh Activity".into()),
-                    (Ok(value), Some(_)) => board.status_view(value),
+                    (Ok(value), Some(_)) => board.status_view(value).map_err(Into::into),
                     (Ok(value), None) => Ok(value.clone()),
                 };
-                let _ = reply.send(answer);
+                reply.send(answer);
             }
             // A turn reply normally arrives at the end. Confirm an accepted send sooner once
             // this exact request produces observable work, so the composer can take notes.
@@ -1029,7 +1110,7 @@ fn run(
                     .is_some_and(|(method, _, _)| *method == "send")
                 && let Some((_, reply, _)) = replies.remove(&id)
             {
-                let _ = reply.send(Ok(Value::Null));
+                reply.send(Ok(Value::Null));
             }
             emit(Update::Message(message));
             if ended {

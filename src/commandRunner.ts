@@ -9,7 +9,7 @@ import { engine, folders, openExternal, sessionToolsApi, setupApi, showToast, sn
 import { workspaceGitApi, type ReviewTarget } from "./workspaceGitApi";
 import { copyText } from "./sessionActions";
 import { addToPrompt } from "./workspace";
-import { applySaved, engineCall, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand, type SessionScope } from "./engineTools";
+import { applySaved, engineCall, engineTooOld, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand, type SessionScope } from "./engineTools";
 import { openSession, startRename } from "./sessionActions";
 import { editQueued, queueFor, removeQueued } from "./queue";
 import { showPanel, showSidebar } from "./workspace";
@@ -211,7 +211,7 @@ async function sessionByPrefix(prefix: string, root: string) {
   try {
     return await engineCall<{ session_id: string }>("resolve_session", { prefix }, root);
   } catch (error) {
-    if (!/unknown_method|unknown RPC method|does not support.*resolve_session/i.test(String(error))) throw error;
+    if (!engineTooOld(error) && !/does not support.*resolve_session/i.test(String(error))) throw error;
     // Older engines can prove uniqueness only if a single reply covers the whole project.
     const page = await engineCall<{ sessions: { session_id: string }[]; total: number; next_offset?: number | null }>("list_sessions", { limit: 500, include_empty: true }, root);
     if (page.next_offset != null || page.sessions.length !== page.total) throw new Error("Update the engine to open a session by prefix in this project, or select it in the sidebar.");

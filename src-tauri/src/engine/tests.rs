@@ -480,3 +480,176 @@ fn queued_commands_and_shutdown_wake_idle_poll_immediately() {
         shutdown_started.elapsed()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_confirmed_delete_of_a_missing_session_settles_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("fake-dial");
+    std::fs::write(
+        &script,
+        r##"#!/bin/sh
+printf '%s\n' '{"event":"ready","session_id":"s1","model":"m","supported_protocol_versions":[1],"methods":["delete_session","shutdown"]}'
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"delete_session"'*)
+      n=$((n+1))
+      case "$line" in
+        *'"session_id":"legacy"'*) printf '{"id":%d,"error":{"code":"not_found","message":"ambiguous missing session"}}\n' "$n" ;;
+        *'"session_id":"gone"'*) case "$line" in
+          *'"missing_ok":true'*) printf '{"id":%d,"result":{"session_id":"gone","deleted":false}}\n' "$n" ;;
+          *) printf '{"id":%d,"error":{"code":"not_found","message":"missing_ok not requested"}}\n' "$n" ;;
+        esac ;;
+        *) printf '{"id":%d,"error":{"code":"busy","message":"session is open elsewhere"}}\n' "$n" ;;
+      esac ;;
+    *'"method":"shutdown"'*) printf '%s\n' '{"id":99,"result":{"ok":true}}'; exit 0 ;;
+  esac
+done
+"##,
+    )
+    .expect("write fake dial script");
+    let mut perms = std::fs::metadata(&script).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let mut engine = Engine::spawn(Launch::new(&script), Arc::new(|| {}));
+    let update = engine
+        .updates
+        .recv_timeout(Duration::from_secs(5))
+        .expect("connected update");
+    assert!(matches!(update, Update::Connected(_)), "{update:?}");
+
+    // A submitted delete reports its outcome to the caller and to the model from one settled reply.
+    let gone = engine
+        .submit(Command::DeleteSession("gone".into()))
+        .expect("queue gone");
+    let busy = engine
+        .submit(Command::DeleteSession("busy".into()))
+        .expect("queue busy");
+    let legacy = engine.submit(Command::DeleteSession("legacy".into())).unwrap();
+    let gone = gone
+        .recv_timeout(Duration::from_secs(5))
+        .expect("gone reply");
+    let absent = json!({"session_id": "gone", "deleted": false});
+    assert_eq!(gone, Ok(absent.clone()));
+    let busy = busy
+        .recv_timeout(Duration::from_secs(5))
+        .expect("busy reply");
+    assert_eq!(busy.unwrap_err().to_string(), "session is open elsewhere");
+    assert_eq!(legacy.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err().to_string(), "ambiguous missing session");
+
+    let mut settled = Vec::new();
+    while settled.len() < 3 {
+        match engine.updates.recv_timeout(Duration::from_secs(5)) {
+            Ok(Update::Message(Message::Response { method, result, .. })) if method == "delete_session" => {
+                settled.push(result.map_err(|error| error.code));
+            }
+            Ok(_) => {}
+            Err(error) => panic!("no delete responses reached the model: {error}"),
+        }
+    }
+    assert_eq!(
+        settled,
+        [Ok(absent), Err(Some("busy".to_owned())), Err(Some("not_found".to_owned()))],
+        "the model must see the same settled outcome as the caller"
+    );
+    engine.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_replies_keep_error_codes_and_protect_runtime_installs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("fake-dial");
+    std::fs::write(
+        &script,
+        r##"#!/bin/sh
+printf '%s\n' '{"event":"ready","session_id":"s1","model":"m","supported_protocol_versions":[1],"methods":["doctor","share_session","state","runtime_update","shutdown"]}'
+n=0
+pending=
+reply() { n=$((n+1)); printf '{"id":%d,"error":{"code":"%s","message":"%s"}}\n' "$n" "$1" "$2"; }
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"doctor"'*) reply unknown_method 'unknown RPC method' ;;
+    *'"method":"share_session"'*) reply unknown_method 'not served here' ;;
+    *'"method":"state"'*)
+      if [ -n "$pending" ]; then
+        printf '{"id":%d,"error":{"code":"conflict","message":"review needs renewal"}}\n' "$pending"
+        pending=
+      fi
+      reply busy 'agent busy' ;;
+    *'"method":"runtime_update"'*) n=$((n+1)); pending=$n ;;
+    *'"method":"shutdown"'*) printf '%s\n' '{"id":99,"result":{"ok":true}}'; exit 0 ;;
+  esac
+done
+"##,
+    )
+    .expect("write fake dial script");
+    let mut perms = std::fs::metadata(&script).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let engine = Engine::spawn(Launch::new(&script), Arc::new(|| {}));
+    let update = engine
+        .updates
+        .recv_timeout(Duration::from_secs(5))
+        .expect("connected update");
+    assert!(matches!(update, Update::Connected(_)), "{update:?}");
+
+    for (method, expected, unsupported) in [
+        // Not in the handshake's method list: the client refuses without sending.
+        (
+            "commit_preview",
+            "unknown RPC method: the engine does not serve `commit_preview` on this connection",
+            true,
+        ),
+        // Listed, but the engine answers with the `unknown_method` code.
+        ("doctor", "unknown RPC method", true),
+        ("share_session", "unknown RPC method: not served here", true),
+        // Any other refusal is a real error, never a reason to fall back.
+        ("state", "agent busy", false),
+    ] {
+        let error = engine
+            .rpc(method, json!({}))
+            .expect("queue rpc")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rpc reply")
+            .expect_err(method);
+        assert_eq!(error.to_string(), expected, "{method}");
+        assert_eq!(method_unsupported(&error.to_string()), unsupported, "{method}");
+    }
+
+    // The fixture holds the apply reply until we let the worker process another request. Until
+    // then, reconnect and tab cleanup must not interrupt the installer, even off screen.
+    use crate::{
+        model::Model,
+        tabs::{Route, Tab, Tabs},
+    };
+    let mut tabs = Tabs::new(Tab::new(Model::starting(), Some(engine)));
+    let apply = tabs
+        .active()
+        .engine
+        .as_ref()
+        .unwrap()
+        .rpc("runtime_update", json!({"action":"apply", "id":"runtime", "receipt":"reviewed"}))
+        .unwrap();
+    assert!(tabs.active().protects_work());
+    assert_eq!(tabs.route_new(), Route::Spawn);
+    tabs.open(Tab::new(Model::starting(), None));
+    assert!(tabs.close_idle().is_empty());
+
+    let original = tabs.get_mut(0).unwrap().engine.as_ref().unwrap();
+    let state = original.rpc("state", json!({})).unwrap();
+    let error = apply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        json!({ "code": "conflict", "message": "review needs renewal" }),
+    );
+    assert!(state.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+    assert_eq!(tabs.close_idle().len(), 1, "the installer has answered, so the old tab can close");
+}

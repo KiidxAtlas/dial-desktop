@@ -31,6 +31,7 @@ pub const SCOPE_CHANGED: &str = "The active session changed while this side answ
 /// One engine and what it showed.
 pub struct Tab {
     pub model: Model,
+    pub id: u64,
     /// `None` in the design preview.
     pub engine: Option<Engine>,
     /// The user was told this background tab is waiting for them.
@@ -59,15 +60,17 @@ pub struct Tab {
 impl Tab {
     pub fn new(model: Model, engine: Option<Engine>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         Self {
             model,
+            id,
             engine,
             alerted: false,
             notified: HashSet::new(),
             turn_ended: false,
             opening: None,
             creating: false,
-            startup_key: format!("startup:{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            startup_key: format!("startup:{id}"),
             startup_session: None,
             restore_target: None,
             turn_queued: false,
@@ -105,7 +108,11 @@ impl Tab {
     }
 
     pub fn protects_work(&self) -> bool {
-        self.busy() || self.waiting() || self.transitioning()
+        self.busy() || self.waiting() || self.transitioning() || self.installing_runtime()
+    }
+
+    fn installing_runtime(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::installing_runtime)
     }
 
     pub fn enqueue(&mut self, command: Command) -> Result<(), String> {
@@ -530,7 +537,7 @@ impl Tabs {
     /// Where starting a fresh session goes.
     pub fn route_new(&self) -> Route {
         let tab = self.active();
-        if tab.busy() || tab.transitioning()
+        if tab.busy() || tab.transitioning() || tab.installing_runtime()
             || matches!(tab.model.connection(), crate::model::Connection::Ended | crate::model::Connection::Failed(_))
         {
             Route::Spawn
@@ -614,11 +621,7 @@ impl Tabs {
         let mut closed = Vec::new();
         let mut index = 0;
         while index < self.tabs.len() {
-            if index != self.active
-                && !self.tabs[index].busy()
-                && !self.tabs[index].transitioning()
-                && !self.tabs[index].waiting()
-            {
+            if index != self.active && !self.tabs[index].protects_work() {
                 let tab = self.tabs.remove(index);
                 if let Some(id) = tab.session() {
                     let lifetime = tab

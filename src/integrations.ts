@@ -98,9 +98,10 @@ export function sshFromDraft(draft: SshDraft, taken: string[]): { name: string; 
   return { name, value };
 }
 
-/** Whether an error means the running engine predates a method (the client refuses it locally). */
+/** Whether an error means the running engine predates a method. The app's text always contains
+ *  `unknown RPC method`; the client's own refusal reads "the engine does not serve `x` on this connection". */
 export function engineTooOld(error: unknown): boolean {
-  return /does not serve `|unknown method|method not found/i.test(String(error instanceof Error ? error.message : error));
+  return /unknown(?:[ _]rpc)?[ _]method|does not serve `|method[ _]not[ _]found/i.test(String(error instanceof Error ? error.message : error));
 }
 
 /** Change only computer use in the layer that supplies the effective integrations list. */

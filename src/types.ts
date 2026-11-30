@@ -247,6 +247,7 @@ export interface Snapshot {
   /** `null` until a folder is opened: the UI shows the welcome screen. */
   workspace: Workspace | null;
   connection: Connection;
+  engineId?: number | null;
   title: string;
   model: ModelInfo | null;
   approval: ApprovalMode | null;

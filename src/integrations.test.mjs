@@ -35,8 +35,17 @@ test('an ssh draft needs a fresh valid name and host, and a real port', () => {
 });
 
 test('only a missing method reads as an old engine', () => {
-  assert.equal(engineTooOld(new Error('the engine does not serve `ssh_hosts` on this connection')), true);
-  assert.equal(engineTooOld('invalid_params: bad'), false);
+  for (const text of [
+    'the engine does not serve `ssh_hosts` on this connection',
+    'unknown RPC method',
+    'unknown RPC method: the engine does not serve `ssh_hosts` on this connection',
+    'unknown_method: unknown RPC method',
+    'unknown method',
+  ]) {
+    assert.equal(engineTooOld(new Error(text)), true, text);
+    assert.equal(engineTooOld(text), true, text);
+  }
+  for (const text of ['invalid_params: bad', 'session id not found in launched project', 'agent busy; use steer, abort or approve']) assert.equal(engineTooOld(text), false, text);
 });
 
 test('computer use changes only its entry in the effective settings layer', () => {

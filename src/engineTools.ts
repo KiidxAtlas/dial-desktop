@@ -6,7 +6,7 @@ import { ref } from "vue";
 import { showToast, snapshot } from "./bridge";
 
 /** The session a call was made for. Sent only with calls that must never reach another session. */
-export interface SessionScope { sessionId: string | null }
+export interface SessionScope { sessionId: string | null; engineId?: number | null }
 
 /** Call an engine method the desktop allows in the open project; throws a readable message. With
  *  `scope`, the app refuses the call unless that session is still the one shown when it is sent. */
@@ -25,13 +25,17 @@ export async function tryEngine<T = Record<string, unknown>>(method: string, par
   }
 }
 
-/** An engine error as one sentence (v2 errors arrive as `code: message`). */
+/** An engine error as one sentence. The app forwards the engine's message; where a reply still
+ *  arrives as `code: message`, the code is dropped. */
 export function readable(error: unknown): string {
-  const text = String(error instanceof Error ? error.message : error);
-  return text.replace(/^(busy|invalid_params|failed|not_found|not_pending)\s*:\s*/i, (_, code: string) =>
-    code.toLowerCase() === "busy" ? "Dial is busy; try again when the turn ends. " : "",
-  );
+  const message = error && typeof error === "object" && "message" in error ? error.message : error;
+  const text = String(message).replace(/^(busy|invalid_params|failed|not_found|not_pending)\s*:\s*/i, "");
+  // The engine's refusal during a turn names RPC verbs ("use steer, abort or approve") the page does not offer.
+  return /^agent busy\b/i.test(text) ? "Dial is busy; try again when the turn ends." : text;
 }
+
+/** Whether an error means the running engine is too old to serve the method called. */
+export { engineTooOld } from "./integrations";
 
 /** Apply settings saved through `engineCall` to the running session (one rebuild). */
 export async function applySaved() {

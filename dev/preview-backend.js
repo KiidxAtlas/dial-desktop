@@ -239,6 +239,21 @@ export async function startPreview() {
         return null;
       }
       if (cmd === 'engine_call') {
+        if (args.method === 'runtime_update') {
+          const id = 'llama-cpp';
+          const receipt = 'preview-runtime-update-receipt';
+          if (args.params?.action === 'check') return { rows: [
+            { id, status: 'Available', detail: '1.0 → 1.1 (Homebrew)' },
+            { id: 'browser-runtime', status: 'Manual', detail: 'Installed with Dial.' },
+          ] };
+          if (args.params?.action === 'review' && args.params.id === id) return {
+            detail: `llama-cpp: Available — 1.0 → 1.1 (Homebrew)\nDestination: /opt/homebrew/bin/llama-server\nargv: "/opt/homebrew/bin/brew" ["upgrade", "llama.cpp"]\nenv: []\nOnly if approved: /setup update ${id} yes`,
+            receipt,
+          };
+          if (args.params?.action === 'apply' && args.params.id === id && args.params.receipt === receipt)
+            return { detail: 'Simulated update complete' };
+          throw new Error('Review the demo update first.');
+        }
         const fixtures = {
           training_status: { format: args.params?.model === 'demo/gguf' ? 'gguf' : 'mlx', gguf_file: args.params?.model === 'demo/gguf' ? '/models/example.gguf' : null, unavailable: args.params?.model === 'demo/gguf' ? 'GGUF weights cannot be trained in place. Prepare a separate checkpoint or choose the matching MLX source weights.' : null, enabled: true, compute_paused: false, paused: false, minimum: 24, validation_minimum: 1, verified_turns: 4, approved_snapshots: 12, job: null, version: null },
           stats: { report: { by_tool: [
