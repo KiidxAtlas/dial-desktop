@@ -549,7 +549,7 @@ fn drain_project(
     tabs: &mut Tabs,
     ui_focus: Option<&UiFocus>,
     browser_state: Option<&crate::browser::BrowserState>,
-    identity: Option<&crate::engine::IdentityContext>,
+    identity: &dyn Fn() -> Option<crate::engine::IdentityContext>,
 ) -> (Vec<String>, Vec<Tab>, Vec<crate::tabs::SessionNotice>) {
     let before = tabs.busy_states();
     let mut messages = Vec::new();
@@ -588,16 +588,25 @@ fn publish(app: &AppHandle) {
         let browser_state = app.state::<crate::browser::Browser>().current();
         let identity_store = app.state::<crate::identities::Store>();
         let ui_focus = inner.last_ui_focus.clone();
-        let active_identity = inner
-            .last_identity_id
-            .as_deref()
-            .and_then(|id| identity_store.build_rpc_context(id));
+        // Reading an Identity loads its files from disk. Only a follow-up `Retry` or
+        // `LiveListen` uses it, so load it when one is queued, not on every published frame.
+        let identity_id = inner.last_identity_id.clone();
+        let loaded_identity = std::cell::OnceCell::new();
+        let active_identity = || {
+            loaded_identity
+                .get_or_init(|| {
+                    identity_id
+                        .as_deref()
+                        .and_then(|id| identity_store.build_rpc_context(id))
+                })
+                .clone()
+        };
         let (mut messages, mut closed, active_notices) = drain_project(
             app,
             &mut inner.tabs,
             ui_focus.as_ref(),
             Some(&browser_state),
-            active_identity.as_ref(),
+            &active_identity,
         );
         // session in a second engine, as for a turn Desktop already knows is running.
         let refused: Vec<(bool, String)> = {
@@ -620,7 +629,7 @@ fn publish(app: &AppHandle) {
             let Inner { tabs, parked, workspace, previews, .. } = &mut *inner;
             if let Some(w) = workspace { take_reads(tabs, &w.root, previews); }
             for (root, tabs) in parked.iter_mut() {
-                let (news, idle, alerts) = drain_project(app, tabs, None, None, None);
+                let (news, idle, alerts) = drain_project(app, tabs, None, None, &|| None);
                 for tab in tabs.iter_mut() {
                     if tab.take_busy_refusal().is_some() {
                         messages.push(format!("{root}: Could not open the session: Dial is still working; stop the turn first"));
@@ -1626,7 +1635,7 @@ fn attach_turn_contexts(
     ui_focus: Option<&UiFocus>,
     browser: &crate::browser::BrowserState,
     identity_supported: bool,
-    identity: Option<&crate::engine::IdentityContext>,
+    identity: &dyn Fn() -> Option<crate::engine::IdentityContext>,
 ) {
     for command in commands {
         match command {
@@ -1638,7 +1647,7 @@ fn attach_turn_contexts(
                     *client_context = build_client_context(true, ui_focus.cloned(), browser.clone());
                 }
                 if identity_supported && identity_context.is_none() {
-                    *identity_context = identity.cloned();
+                    *identity_context = identity();
                 }
             }
             Command::Retry {
@@ -1649,7 +1658,7 @@ fn attach_turn_contexts(
                     *client_context = build_client_context(false, ui_focus.cloned(), browser.clone());
                 }
                 if identity_supported && identity_context.is_none() {
-                    *identity_context = identity.cloned();
+                    *identity_context = identity();
                 }
             }
             _ => {}
@@ -2486,16 +2495,18 @@ fn voice_start(
         return Err("Wait for the session to finish opening".into());
     }
     let mut commands: Vec<Command> = tab.model.start_voice()?.into_iter().collect();
-    let active_identity = identity_id
-        .as_deref()
-        .and_then(|id| identities.build_rpc_context(id));
+    let active_identity = || {
+        identity_id
+            .as_deref()
+            .and_then(|id| identities.build_rpc_context(id))
+    };
     attach_turn_contexts(
         &mut commands,
         tab.model.client_context_supported,
         ui_focus.as_ref(),
         &browser.current(),
         tab.model.identity_context_supported,
-        active_identity.as_ref(),
+        &active_identity,
     );
     dispatch(&app, tab.engine.as_ref(), commands);
     Ok(())
@@ -2516,16 +2527,18 @@ fn voice_tap(
     inner.last_identity_id = identity_id.clone();
     let tab = inner.tabs.active_mut();
     let mut commands: Vec<Command> = tab.model.voice_tap().into_iter().collect();
-    let active_identity = identity_id
-        .as_deref()
-        .and_then(|id| identities.build_rpc_context(id));
+    let active_identity = || {
+        identity_id
+            .as_deref()
+            .and_then(|id| identities.build_rpc_context(id))
+    };
     attach_turn_contexts(
         &mut commands,
         tab.model.client_context_supported,
         ui_focus.as_ref(),
         &browser.current(),
         tab.model.identity_context_supported,
-        active_identity.as_ref(),
+        &active_identity,
     );
     dispatch(&app, tab.engine.as_ref(), commands);
 }
