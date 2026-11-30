@@ -26,8 +26,9 @@ pub fn updater_configured(updater: Option<&serde_json::Value>) -> bool {
         .is_some_and(|key| !key.trim().is_empty())
 }
 
-/// Unix installer: Dial's short address, which redirects to the latest release's signed
-/// `install.sh`.
+/// Unix installer: Dial's short address, where dial-web serves terminal clients its own
+/// `install.sh`. That script installs the CLI through the release's signed installer and then
+/// Dial Desktop.
 const INSTALL_UNIX: &str = "curl -fsSL https://dial.rootatlas.dev/install | sh";
 /// Windows installer: the same address serves `install.ps1` to PowerShell.
 const INSTALL_WINDOWS: &str = "irm https://dial.rootatlas.dev/install | iex";

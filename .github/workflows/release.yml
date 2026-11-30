@@ -215,4 +215,4 @@ jobs:
           URL: ${{ vars.DIAL_WEB_REFRESH_URL }}
           TOKEN: ${{ secrets.DIAL_WEB_REFRESH_TOKEN }}
         run: |
-          curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$URL" || echo "::warning::website refresh failed; it refetches within an hour"
+          curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$URL" || echo "::warning::website refresh failed; the site re-checks GitHub on its own within one to five minutes"
