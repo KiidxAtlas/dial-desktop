@@ -26,6 +26,26 @@ function storageError() {
   showToast("Could not save or restore a local draft. Drafts still work while the app is open.");
 }
 
+/** How long typed text may wait before it is saved. */
+const SAVE_PAUSE_MS = 300;
+/** Saves waiting for that pause; all are made at once when the window is hidden or closed. */
+const unsaved = new Set<() => void>();
+function saveAll() {
+  for (const save of [...unsaved]) save();
+}
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.addEventListener("pagehide", saveAll);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveAll(); });
+}
+
+function sameAttachments(a: readonly Attachment[], b: readonly Attachment[]) {
+  return a.length === b.length && a.every((one, i) => {
+    const x = one as unknown as Record<string, unknown>, y = b[i] as unknown as Record<string, unknown>;
+    const keys = Object.keys(x);
+    return keys.length === Object.keys(y).length && keys.every((key) => x[key] === y[key]);
+  });
+}
+
 export function draftRecord(text: string, attachments: readonly Attachment[]) {
   return text || attachments.length ? { text, attachments: attachments.map((a) => ({ ...a })) } : undefined;
 }
@@ -50,9 +70,22 @@ async function attachPersistence(key: string, draft: Draft) {
   }
   // Created after the async read: this watcher belongs to the cached draft, not
   // the component that first opened it. Batch changes to a pending send into one write.
-  watch(() => recoverable(draft), (record) => {
+  let latest: ReturnType<typeof draftRecord>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const save = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    unsaved.delete(save);
+    void writeLocal(key, { [DRAFTS]: latest }).catch(storageError);
+  };
+  watch(() => recoverable(draft), (record, previous) => {
     if (record) storedKeys.add(key); else storedKeys.delete(key);
-    void writeLocal(key, { [DRAFTS]: record }).catch(storageError);
+    latest = record;
+    // A write stores the attachments too, images included. While only the text changes, save
+    // the latest once per pause instead of once per keystroke; anything else is saved at once.
+    if (!record || !previous || draft.pending || !sameAttachments(record.attachments, previous.attachments)) return save();
+    unsaved.add(save);
+    timer ??= setTimeout(save, SAVE_PAUSE_MS);
   }, { immediate: edited });
 }
 
