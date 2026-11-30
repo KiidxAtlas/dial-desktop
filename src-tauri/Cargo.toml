@@ -67,3 +67,6 @@ tokio = { version = "1", features = ["time"] }
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[profile.release]
+strip = true
