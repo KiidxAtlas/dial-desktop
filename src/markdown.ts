@@ -3,54 +3,72 @@
 import MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
 import { ref } from "vue";
-import type { HighlighterCore } from "shiki/core";
+import type { DynamicImportLanguageRegistration, HighlighterCore } from "shiki/core";
 import { diagramName } from "./diagram";
 import { appearance } from "./appearance";
 
 /** Code colours for each theme; the page picks one through the `--shiki-light`/`--shiki-dark` variables. */
 export const THEMES = { dark: "vesper", light: "github-light" } as const;
 
-/** Bumped when the highlighter becomes available, so rendered markdown refreshes. */
+/** Bumped when a grammar becomes available, so rendered Markdown and code views refresh. */
 export const highlighterVersion = ref(0);
 let highlighter: HighlighterCore | null = null;
+let core: Promise<HighlighterCore | null> | undefined;
 
-export async function loadHighlighter() {
-  // The optional JS regex engine uses newer RegExp features than older WebKit can load.
-  // Keep it outside the startup graph so plain code blocks and the rest of the UI still work.
-  try { new RegExp('(?<=a)b', 'd'); } catch { return; } // Grammar matching needs lookbehind and match indices.
+// Shiki's per-language modules contain the grammars they embed. Group aliases so requests
+// for the same bundle share one load, including requests made before the core is ready.
+const grammarBundles: [string[], DynamicImportLanguageRegistration][] = [
+  [['rust', 'rs'], () => import('shiki/langs/rust.mjs')],
+  [['typescript', 'ts', 'cts', 'mts'], () => import('shiki/langs/typescript.mjs')],
+  [['tsx'], () => import('shiki/langs/tsx.mjs')],
+  [['javascript', 'js', 'cjs', 'mjs'], () => import('shiki/langs/javascript.mjs')],
+  [['vue', 'html-derivative', 'markdown-vue', 'vue-directives', 'vue-interpolations', 'vue-sfc-style-variable-injection'], () => import('shiki/langs/vue.mjs')],
+  [['json'], () => import('shiki/langs/json.mjs')],
+  [['toml'], () => import('shiki/langs/toml.mjs')],
+  [['yaml', 'yml'], () => import('shiki/langs/yaml.mjs')],
+  [['shellscript', 'bash', 'sh', 'shell', 'zsh'], () => import('shiki/langs/shellscript.mjs')],
+  [['python', 'py'], () => import('shiki/langs/python.mjs')],
+  [['go'], () => import('shiki/langs/go.mjs')],
+  [['c'], () => import('shiki/langs/c.mjs')],
+  [['cpp', 'c++', 'cpp-macro', 'glsl', 'regexp', 'regex'], () => import('shiki/langs/cpp.mjs')],
+  [['java'], () => import('shiki/langs/java.mjs')],
+  [['swift'], () => import('shiki/langs/swift.mjs')],
+  [['html'], () => import('shiki/langs/html.mjs')],
+  [['css'], () => import('shiki/langs/css.mjs')],
+  [['sql'], () => import('shiki/langs/sql.mjs')],
+  [['diff'], () => import('shiki/langs/diff.mjs')],
+  [['markdown', 'md'], () => import('shiki/langs/markdown.mjs')],
+];
+const grammars = new Map(grammarBundles.flatMap(([names, load]) => names.map(name => [name, load] as const)));
+const requestedGrammars = new Set<DynamicImportLanguageRegistration>();
+
+async function loadCore() {
+  // Older WebKit cannot load the JS regex engine. Keep it out of the startup graph.
+  try { new RegExp('(?<=a)b', 'd'); } catch { return null; }
   const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
-    import("shiki/core"), import("shiki/engine/javascript"),
+    import('shiki/core'), import('shiki/engine/javascript'),
   ]);
-  highlighter = await createHighlighterCore({
-    themes: [import("shiki/themes/vesper.mjs"), import("shiki/themes/github-light.mjs")],
-    langs: [
-      import("shiki/langs/rust.mjs"),
-      import("shiki/langs/typescript.mjs"),
-      import("shiki/langs/tsx.mjs"),
-      import("shiki/langs/javascript.mjs"),
-      import("shiki/langs/vue.mjs"),
-      import("shiki/langs/json.mjs"),
-      import("shiki/langs/toml.mjs"),
-      import("shiki/langs/yaml.mjs"),
-      import("shiki/langs/shellscript.mjs"),
-      import("shiki/langs/python.mjs"),
-      import("shiki/langs/go.mjs"),
-      import("shiki/langs/c.mjs"),
-      import("shiki/langs/cpp.mjs"),
-      import("shiki/langs/java.mjs"),
-      import("shiki/langs/swift.mjs"),
-      import("shiki/langs/html.mjs"),
-      import("shiki/langs/css.mjs"),
-      import("shiki/langs/sql.mjs"),
-      import("shiki/langs/diff.mjs"),
-      import("shiki/langs/markdown.mjs"),
-    ],
+  return highlighter = await createHighlighterCore({
+    themes: [import('shiki/themes/vesper.mjs'), import('shiki/themes/github-light.mjs')],
+    langs: [],
     // The JavaScript engine needs no WebAssembly, so the strict CSP stays as is.
     engine: createJavaScriptRegexEngine(),
   });
-  highlighted.clear();
-  highlightedBytes = 0;
-  highlighterVersion.value++;
+}
+
+function requestGrammar(name: string) {
+  const load = grammars.get(name);
+  if (!load || requestedGrammars.has(load)) return;
+  requestedGrammars.add(load);
+  core ??= loadCore().catch(error => {
+    console.warn('syntax highlighting unavailable', error);
+    return null;
+  });
+  void core.then(async ready => {
+    if (!ready || ready.getLoadedLanguages().includes(name)) return;
+    await ready.loadLanguage(load());
+    highlighterVersion.value++;
+  }).catch(error => console.warn(`syntax highlighting unavailable for ${name}`, error));
 }
 
 function escape(text: string) {
@@ -66,10 +84,14 @@ const HIGHLIGHT_CACHE_BYTES = 4 * 1024 * 1024;
 const MAX_HIGHLIGHT_BYTES = 128 * 1024;
 let highlightedBytes = 0;
 
-/** Highlighted `<pre>` for `code`, or `null` when the language is unknown or oversized. */
+/** Highlighted `<pre>` for `code`, or `null` while loading or if unsupported. */
 export function highlight(code: string, lang: string): string | null {
   const name = lang.trim().toLowerCase();
-  if (!highlighter || !name || code.length > MAX_HIGHLIGHT_BYTES) return null;
+  if (!name || code.length > MAX_HIGHLIGHT_BYTES) return null;
+  if (!highlighter?.getLoadedLanguages().includes(name)) {
+    requestGrammar(name);
+    return null; // Do not cache plain code while its grammar loads.
+  }
   const key = `${name}\0${code}`;
   const cached = highlighted.get(key);
   if (cached !== undefined) {
@@ -79,12 +101,10 @@ export function highlight(code: string, lang: string): string | null {
     return cached.html;
   }
   let html: string | null = null;
-  if (highlighter.getLoadedLanguages().includes(name)) {
-    try {
-      html = highlighter.codeToHtml(code, { lang: name, themes: THEMES, defaultColor: false });
-    } catch {
-      html = null;
-    }
+  try {
+    html = highlighter.codeToHtml(code, { lang: name, themes: THEMES, defaultColor: false });
+  } catch {
+    html = null;
   }
   const bytes = key.length + (html?.length ?? 0);
   if (bytes <= HIGHLIGHT_CACHE_BYTES) {
@@ -190,18 +210,22 @@ md.renderer.rules.text = (tokens, idx) => {
   return out + escape(text.slice(last));
 };
 
-interface RenderEnv { streaming: boolean; cards: boolean; diagrams: boolean }
+interface RenderEnv { streaming: boolean; cards: boolean; diagrams: boolean; references?: unknown }
 
-/** Keep completed blocks in stable DOM fragments. Appending prose then patches only the tail,
- * preserving image decodes, interactive cards, selections and code scroll positions. Parse the
- * whole document so later reference definitions can still change the rendering of earlier text. */
-export function renderMarkdownParts(text: string, streaming = false): string[] {
-  const env: RenderEnv = { streaming, cards: appearance.cards, diagrams: appearance.diagrams };
+function renderEnv(streaming: boolean): RenderEnv {
+  return { streaming, cards: appearance.cards, diagrams: appearance.diagrams };
+}
+
+function renderParts(text: string, env: RenderEnv, paragraphEnd?: (line: number, count: number) => void): string[] {
   const tokens = md.parse(text, env);
   const parts: string[] = [];
   let from = 0;
   const flush = (end: number) => {
-    if (end > from) parts.push(md.renderer.render(tokens.slice(from, end), md.options, env));
+    if (end > from) {
+      parts.push(md.renderer.render(tokens.slice(from, end), md.options, env));
+      const block = tokens[from];
+      if (block.type === 'paragraph_open' && block.map) paragraphEnd?.(block.map[1], parts.length);
+    }
     from = end;
   };
   for (const [i, token] of tokens.entries()) {
@@ -210,6 +234,70 @@ export function renderMarkdownParts(text: string, streaming = false): string[] {
   }
   flush(tokens.length);
   return parts;
+}
+
+/** Keep top-level blocks in stable DOM fragments. Later reference definitions can still
+ * change the rendering of earlier text. */
+export function renderMarkdownParts(text: string, streaming = false): string[] {
+  return renderParts(text, renderEnv(streaming));
+}
+
+const MAX_STREAM_TEXT = 256 * 1024;
+const MAX_STREAM_HTML = 512 * 1024;
+
+/** One append-only cache per rendered message, using blank lines after top-level paragraphs
+ * as barriers. A paragraph before a whole blank line cannot become a table or setext heading,
+ * and earlier containers and fences have already ended. Everything past the barrier is reparsed. */
+export function createMarkdownStream() {
+  let cache: { text: string; offset: number; parts: string[]; size: number; env: RenderEnv; version: number } | undefined;
+  return (text: string, streaming = false): string[] => {
+    const version = highlighterVersion.value;
+    const env = renderEnv(streaming);
+    if (!streaming || text.length > MAX_STREAM_TEXT) {
+      cache = undefined;
+      return renderParts(text, env);
+    }
+    if (cache && (cache.version !== version || cache.env.cards !== env.cards || cache.env.diagrams !== env.diagrams ||
+        !text.startsWith(cache.text))) cache = undefined;
+
+    const offset = cache?.offset ?? 0;
+    const tail = text.slice(offset);
+    let cut = 0, count = 0, line = 0, lineStart = 0;
+    const newline = /\r\n?|\n/g;
+    const blankLine = /[ \t]*(?:\r\n?|\n)/y;
+    const parts = renderParts(tail, env, (endLine, partCount) => {
+      while (line < endLine) {
+        if (!newline.exec(tail)) {
+          lineStart = tail.length;
+          return;
+        }
+        line++;
+        lineStart = newline.lastIndex;
+      }
+      blankLine.lastIndex = lineStart;
+      if (blankLine.test(tail)) {
+        // Keep the blank line in the tail, so a chunk ending in CR can still form CRLF.
+        cut = lineStart;
+        count = partCount;
+      }
+    });
+    // References are document-wide, including ones newly completed in the tail.
+    if (env.references) {
+      cache = undefined;
+      return offset ? renderMarkdownParts(text, streaming) : parts;
+    }
+
+    const prefix = cache?.parts ?? [];
+    const size = cache?.size ?? 0;
+    const committed = parts.slice(0, count);
+    const nextSize = committed.reduce((sum, html) => sum + html.length, size);
+    if (cut && nextSize <= MAX_STREAM_HTML) {
+      cache = { text, offset: offset + cut, parts: prefix.concat(committed), size: nextSize, env, version };
+    } else if (cache) {
+      cache.text = text;
+    }
+    return prefix.concat(parts);
+  };
 }
 
 export function renderMarkdown(text: string, streaming = false): string {

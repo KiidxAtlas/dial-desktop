@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { highlighterVersion, renderMarkdownParts } from '../markdown';
+import { createMarkdownStream } from '../markdown';
 import MarkdownPart from './MarkdownPart.vue';
 
 /** `nested`: Markdown inside an interactive card, which does not mount cards of its own.
@@ -10,10 +10,10 @@ const props = defineProps<{ text: string; workspaceRoot: string; streaming?: boo
 // Once drawn it stays drawn, so a rendered answer never falls back to its source.
 const drawn = ref(!props.defer);
 watch(() => props.defer, (defer) => { if (!defer) drawn.value = true; });
+const render = createMarkdownStream();
 const parts = computed(() => {
   if (!drawn.value) return [];
-  void highlighterVersion.value;
-  return renderMarkdownParts(props.text, props.streaming);
+  return render(props.text, props.streaming);
 });
 // Ordinary fragments contain only renderer-produced HTML, with no cards or assets to mount.
 const interactive = (html: string) => /(?:class="reply-(?:app|diagram)"|<img [^>]*data-workspace-image=)/.test(html);

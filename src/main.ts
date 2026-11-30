@@ -2,7 +2,6 @@ import "./webviewCompat";
 import { createApp } from "vue";
 import App from "./App.vue";
 import { connect, openExternal, showToast, snapshot } from "./bridge";
-import { loadHighlighter } from "./markdown";
 import { startAppearance } from "./appearance";
 import { openInBrowser, previewUrlsIn, showFile } from "./workspace";
 import { IMAGE_EXT, viewImage } from "./imageViewer";
@@ -26,7 +25,6 @@ createApp(App).mount("#app");
 void connect();
 startNotifications().catch((error) => showToast(`Could not initialize notifications: ${error}`));
 startTypes().catch((error) => showToast(`Could not load your types: ${error}`));
-loadHighlighter().catch((error) => console.warn("syntax highlighting unavailable", error));
 
 // Web links open in the browser: this computer's (a dev server) in the Browser panel, others in
 // the system browser. Image files open in the image viewer; other project file links in the Files
