@@ -374,22 +374,31 @@ export function paintCanvas(canvas: HTMLCanvasElement, p: Preset, time = STILL_T
 
 /**
  * Keep `canvas` showing `p`: animated at about 30 frames a second when it moves and motion is
- * allowed, else painted once and again after resizing. Returns the function that stops it.
+ * allowed, else painted once and again after resizing. `still` holds a moving background still.
+ * Nothing is scheduled while the window is hidden. Returns the function that stops it.
  */
-export function show(canvas: HTMLCanvasElement, p: Preset): () => void {
+export function show(canvas: HTMLCanvasElement, p: Preset, still = false): () => void {
   const ready = p.prepare?.().catch(() => { /* Keep the printed layout if an asset cannot load. */ });
-  if (p.moving && motionAllowed()) {
+  if (p.moving && !still && motionAllowed()) {
     const start = performance.now() - STILL_TIME * 1000;
     let last = -Infinity;
     let frame = 0;
     const tick = (now: number) => {
       frame = requestAnimationFrame(tick);
-      if (now - last < FRAME_MS || document.hidden) return;
+      if (now - last < FRAME_MS) return;
       last = now;
       paintCanvas(canvas, p, (now - start) / 1000);
     };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    const run = () => {
+      cancelAnimationFrame(frame);
+      frame = document.hidden ? 0 : requestAnimationFrame(tick);
+    };
+    document.addEventListener("visibilitychange", run);
+    run();
+    return () => {
+      document.removeEventListener("visibilitychange", run);
+      cancelAnimationFrame(frame);
+    };
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const repaint = () => paintCanvas(canvas, p);
