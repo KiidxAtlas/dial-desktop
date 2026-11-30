@@ -20,6 +20,17 @@ test('shows reported phases and token counts without inventing a total or hiding
   }
 });
 
+test('elapsed time accompanies indeterminate model phases, but not output or numeric prefill', () => {
+  for (const modelProgress of [null, { phase: 'loading' }, { phase: 'processing', promptTokens: 100 }]) {
+    const status = turnProgress({ ...active, modelProgress }, 65.9);
+    assert.equal(status.meta, '1m 5s elapsed');
+    assert.equal(status.showElapsed, true);
+  }
+  for (const modelProgress of [{ phase: 'generating' }, { phase: 'processing', processedTokens: 12 }]) {
+    assert.equal(turnProgress({ ...active, modelProgress }, 65.9).meta, undefined);
+  }
+});
+
 test('recognizes streamed reasoning and answers from engines without telemetry, not history', () => {
   for (const [streaming, text, reasoning, label] of [
     [true, '', 'hmm', 'Thinking…'], [true, 'Hi', 'hmm', 'Generating response…'],

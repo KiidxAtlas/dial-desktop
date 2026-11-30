@@ -103,6 +103,30 @@ fn progress_belongs_only_to_the_active_prompt() {
 }
 
 #[test]
+fn request_progress_clears_on_inference_boundaries() {
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    requested(&mut model, prompt("hello", 0), 7);
+    let progress = |body| event(json!({
+        "event":"model_progress", "session_id":"s1", "request_id":7, "progress":body
+    }));
+    let prefill = json!({"phase":"processing"});
+    model.apply(progress(json!({"phase":"generating"})));
+    model.apply(progress(prefill.clone()));
+    assert_eq!(model.model_progress.unwrap().phase, InferencePhase::Generating);
+    for boundary in [
+        progress(Value::Null),
+        event(json!({"event":"inference_done","id":"inference-1"})),
+        event(json!({"event":"notice","kind":"retry","message":"retrying"})),
+    ] {
+        model.apply(progress(prefill.clone()));
+        assert!(model.model_progress.is_some());
+        model.apply(boundary);
+        assert!(model.model_progress.is_none());
+    }
+}
+
+#[test]
 fn cloud_usage_and_cached_usage_populate_last_inference_for_cache_badge() {
     let mut model = Model::starting();
     model.apply(Update::Connected(Box::new(ready("s1"))));

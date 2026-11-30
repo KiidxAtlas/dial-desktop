@@ -235,7 +235,22 @@ watch([term, matches], ([q, list], [old]) => {
 }, { flush: 'post' });
 
 const empty = computed(() => props.snap.entries.length === 0 && !props.snap.turnRunning);
-const progress = computed(() => turnProgress(props.snap));
+const progressState = computed(() => turnProgress(props.snap));
+const elapsedSecs = ref(0);
+watch([
+  () => progressState.value?.showElapsed ? progressState.value.label : null,
+  () => props.snap.workspace.root,
+  () => props.snap.sessionId,
+], ([label], _, onCleanup) => {
+  elapsedSecs.value = 0;
+  if (!label) return;
+  const started = performance.now();
+  const timer = setInterval(() => { elapsedSecs.value = (performance.now() - started) / 1000; }, 1000);
+  onCleanup(() => clearInterval(timer));
+}, { immediate: true });
+const progress = computed(() => progressState.value?.showElapsed
+  ? turnProgress(props.snap, elapsedSecs.value)
+  : progressState.value);
 /** The engine is gone: calls it was running will not finish, so they show as interrupted. */
 const stalled = computed(() => props.snap.connection.state === "failed" || props.snap.connection.state === "ended");
 /** The indicator names what the running call does ("Reading…", "Editing…") rather than "Running a tool…". */

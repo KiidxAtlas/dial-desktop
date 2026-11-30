@@ -1494,6 +1494,12 @@ impl Model {
                     && event.body["session_id"].as_str().is_none_or(|s| Some(s) == self.conversation.session_id())
                     && event.request_id().is_some_and(|id| matches!(self.pending.get(&id), Some(Purpose::Turn | Purpose::Listen))) => {
                     let next: Option<ModelProgress> = serde_json::from_value(event.body["progress"].clone()).ok();
+                    // Older engines can report delayed prefill after generation has begun.
+                    let next = match (self.model_progress, next) {
+                        (Some(prev), Some(p)) if prev.phase == InferencePhase::Generating
+                            && p.phase != InferencePhase::Generating => Some(prev),
+                        (_, next) => next,
+                    };
                     if let Some(p) = next {
                         let merged = match self.last_inference {
                             Some(prev) => ModelProgress {
@@ -1572,7 +1578,8 @@ impl Model {
                 "state_node" if event.body["node"]["kind"] == "inference"
                     && event.body["node"]["parent"].is_null()
                     && event.body["node"]["result"]["phase"] == "completed" => self.model_progress = None,
-                "tool_call" | "retry" => self.model_progress = None,
+                "tool_call" | "retry" | "inference_done" => self.model_progress = None,
+                "notice" if event.body["kind"] == "retry" => self.model_progress = None,
                 "context_usage" => {
                     self.context = event.body["tokens"].as_u64().map(|tokens| ContextUsage {
                         tokens,
