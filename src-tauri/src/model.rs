@@ -1295,7 +1295,7 @@ impl Model {
                     // A switch can change the model, its reasoning levels and the approval mode.
                     (Purpose::SetModel | Purpose::SetThinking | Purpose::SetApproval, Ok(result)) => {
                         if let Some(model) = result["model"].as_str() {
-                            self.media_input = MediaInput::reported(&result, model);
+                            self.media_input = MediaInput::reported(result, model);
                         }
                         follow.push(Command::State);
                     }

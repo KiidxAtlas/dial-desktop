@@ -196,7 +196,7 @@ export function commands(snap: OpenSnapshot): Command[] {
   const page = (tab: SettingsTab) => () => { ui.settingsTab = tab; ui.settingsOpen = true; };
   // Labels match the Settings menu, and each names its terminal command, so one name works in both.
   add({ id: "roles", group: "Project", label: "Roles & presets", icon: "gear", keywords: "/models roles presets small task coach tester memory /modelpreset", run: page("roles") }, live);
-  add({ id: "library", group: "App", label: "Model library", icon: "gear", keywords: "/models download local models mlx gguf hugging face delete", run: page("library") });
+  add({ id: "library", group: "App", label: "Model library", icon: "gear", keywords: "/models download local language image models diffusion mlx gguf hugging face delete", run: page("library") });
   add({ id: "providers", group: "App", label: "Providers", icon: "gear", keywords: "login account api key provider settings sign-in /providers", run: page("providers") });
   add({ id: "images", group: "App", label: "Image generation", icon: "gear", keywords: "image model picture flux /images", run: page("images") });
   add({ id: "appearance", group: "App", label: "Appearance", icon: "gear", keywords: "theme background zoom cards diagrams /theme", run: page("appearance") });

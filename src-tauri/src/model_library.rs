@@ -160,12 +160,21 @@ fn hf_json<T: DeserializeOwned>(program: &Path, args: &[String]) -> Result<T, St
     serde_json::from_slice(&stdout).map_err(|e| format!("Unexpected Hugging Face output: {e}"))
 }
 
-/// `hf models list` arguments: the most downloaded `format` (MLX or GGUF) models matching `query`.
-fn search_args(query: &str, format: &str) -> Result<Vec<String>, String> {
+/// `hf models list` arguments: `format` (MLX, GGUF or Images) models matching `query`, ordered
+/// by `sort`, with the metadata the library shows (parameter count, context length, age).
+fn search_args(query: &str, format: &str, sort: &str) -> Result<Vec<String>, String> {
     let filter = match format {
         "MLX" => "mlx",
         "GGUF" => "gguf",
-        _ => return Err("Choose MLX or GGUF".into()),
+        "Images" => "text-to-image",
+        _ => return Err("Choose MLX, GGUF or Images".into()),
+    };
+    let sort = match sort {
+        "" | "downloads" => "downloads",
+        "trending" => "trending_score",
+        "likes" => "likes",
+        "recent" => "last_modified",
+        _ => return Err("Sort by downloads, trending, likes or recent".into()),
     };
     let mut args = vec!["models".to_string(), "list".into()];
     if !query.trim().is_empty() {
@@ -175,9 +184,11 @@ fn search_args(query: &str, format: &str) -> Result<Vec<String>, String> {
         "--filter",
         filter,
         "--sort",
-        "downloads",
+        sort,
         "--limit",
         "40",
+        "--expand",
+        "downloads,likes,pipeline_tag,lastModified,safetensors,gguf",
         "--format",
         "json",
     ] {
@@ -186,9 +197,16 @@ fn search_args(query: &str, format: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-/// A model found on the Hub.
-#[derive(Serialize, Deserialize)]
-pub struct HubModel {
+/// `safetensors` or `gguf` metadata from `--expand`; only the fields shown are read.
+#[derive(Deserialize, Default)]
+struct WeightInfo {
+    total: Option<u64>,
+    context_length: Option<u64>,
+}
+
+/// One search result as `hf models list --format json` prints it.
+#[derive(Deserialize)]
+struct HubListing {
     id: String,
     #[serde(default)]
     downloads: u64,
@@ -196,16 +214,65 @@ pub struct HubModel {
     likes: u64,
     #[serde(default)]
     pipeline_tag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+    #[serde(default)]
+    safetensors: Option<WeightInfo>,
+    #[serde(default)]
+    gguf: Option<WeightInfo>,
 }
 
-/// Search the Hub for MLX or GGUF models, most downloaded first.
+/// A model found on the Hub.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubModel {
+    id: String,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    likes: u64,
+    #[serde(default, rename = "pipeline_tag")]
+    pipeline_tag: Option<String>,
+    /// Parameter count reported by the Hub, from GGUF or safetensors metadata. The Hub counts a
+    /// quantized MLX repo's packed weights as the parameters they encode, so its total is used as is.
+    #[serde(default)]
+    params: Option<u64>,
+    #[serde(default)]
+    context_length: Option<u64>,
+    #[serde(default)]
+    last_modified: Option<String>,
+}
+
+impl From<HubListing> for HubModel {
+    fn from(m: HubListing) -> Self {
+        let gguf = m.gguf.unwrap_or_default();
+        let tensors = m.safetensors.unwrap_or_default();
+        Self {
+            id: m.id,
+            downloads: m.downloads,
+            likes: m.likes,
+            pipeline_tag: m.pipeline_tag,
+            params: gguf.total.filter(|&n| n > 0).or(tensors.total).filter(|&n| n > 0),
+            context_length: gguf.context_length.filter(|&n| n > 0),
+            last_modified: m.last_modified,
+        }
+    }
+}
+
+/// Search the Hub for MLX, GGUF or image models.
 #[tauri::command]
-pub async fn model_hub_search(app: tauri::AppHandle, query: String, format: String) -> Result<Vec<HubModel>, String> {
+pub async fn model_hub_search(
+    app: tauri::AppHandle,
+    query: String,
+    format: String,
+    sort: Option<String>,
+) -> Result<Vec<HubModel>, String> {
     let program = setup::hf_program(&app)?;
-    let args = search_args(&query, &format)?;
-    tauri::async_runtime::spawn_blocking(move || hf_json(&program, &args))
+    let args = search_args(&query, &format, sort.as_deref().unwrap_or(""))?;
+    let found: Vec<HubListing> = tauri::async_runtime::spawn_blocking(move || hf_json(&program, &args))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    Ok(found.into_iter().map(HubModel::from).collect())
 }
 
 /// A file in a Hub repo.
@@ -235,6 +302,50 @@ pub async fn model_hub_files(app: tauri::AppHandle, repo: String) -> Result<Vec<
         file.split = split_gguf(&file.path);
     }
     Ok(files)
+}
+
+/// Physical memory on this computer, so the library can judge model fit before any engine runs.
+#[tauri::command]
+pub fn model_host_memory() -> Option<u64> {
+    host_memory().filter(|&n| n > 0)
+}
+
+#[cfg(target_os = "macos")]
+fn host_memory() -> Option<u64> {
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a u64; `len` names the buffer's size and no new value is set.
+    let ok = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut len, std::ptr::null_mut(), 0)
+    } == 0;
+    ok.then_some(bytes)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn host_memory() -> Option<u64> {
+    // SAFETY: sysconf only reads system configuration.
+    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
+}
+
+#[cfg(windows)]
+fn host_memory() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `status` is a correctly sized MEMORYSTATUSEX with dwLength set.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok().map(|_| status.ullTotalPhys)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn host_memory() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn host_memory_reports_physical_ram() {
+    let bytes = model_host_memory().expect("physical memory");
+    assert!(bytes >= 512 << 20, "{bytes}");
 }
 
 #[derive(Default)]
@@ -604,23 +715,50 @@ mod tests {
 
     #[test]
     fn search_passes_the_query_as_a_value_never_an_option() {
-        let args = search_args(" --token x ", "GGUF").unwrap();
+        let args = search_args(" --token x ", "GGUF", "").unwrap();
         assert_eq!(args[2], "--search=--token x");
         assert!(args.windows(2).any(|w| w == ["--filter", "gguf"]));
+        assert!(args.windows(2).any(|w| w == ["--sort", "downloads"]));
+        assert!(search_args("", "Images", "").unwrap().windows(2).any(|w| w == ["--filter", "text-to-image"]));
+        assert!(search_args("", "MLX", "recent").unwrap().windows(2).any(|w| w == ["--sort", "last_modified"]));
         assert!(
-            !search_args("", "MLX")
+            !search_args("", "MLX", "")
                 .unwrap()
                 .iter()
                 .any(|a| a.starts_with("--search"))
         );
-        assert!(search_args("q", "exe").is_err());
+        assert!(search_args("q", "exe", "").is_err());
+        assert!(search_args("q", "GGUF", "--token").is_err());
+    }
+
+    #[test]
+    fn search_results_carry_size_metadata_from_gguf_or_safetensors() {
+        let raw = r#"[{"id":"a/gguf","downloads":3,"gguf":{"total":3075098624,"context_length":65536,"chat_template":"x"},"last_modified":"2025-07-08T23:42:28+00:00"},
+            {"id":"b/mlx","safetensors":{"parameters":{"BF16":5},"total":27356728560}},{"id":"c/none"}]"#;
+        let found: Vec<HubModel> = serde_json::from_str::<Vec<HubListing>>(raw).unwrap().into_iter().map(HubModel::from).collect();
+        assert_eq!((found[0].params, found[0].context_length), (Some(3075098624), Some(65536)));
+        assert_eq!(found[0].last_modified.as_deref(), Some("2025-07-08T23:42:28+00:00"));
+        assert_eq!((found[1].params, found[1].context_length), (Some(27356728560), None));
+        assert_eq!((found[2].params, found[2].downloads), (None, 0));
+        // A quantized MLX repo reports the parameters its packed weights encode; an empty GGUF
+        // total does not hide the safetensors one.
+        let raw = r#"[{"id":"d/mlx-4bit","safetensors":{"parameters":{"U32":3212574720,"F16":175104},"total":3212749824}},
+            {"id":"e/both","gguf":{"total":0},"safetensors":{"total":7}},{"id":"f/empty","gguf":{"total":0}}]"#;
+        let params: Vec<_> = serde_json::from_str::<Vec<HubListing>>(raw).unwrap().into_iter().map(|m| HubModel::from(m).params).collect();
+        assert_eq!(params, [Some(3212749824), Some(7), None]);
+        let json = serde_json::to_value(&found[0]).unwrap();
+        assert_eq!((json["pipeline_tag"].is_null(), json["contextLength"].as_u64()), (true, Some(65536)));
     }
 
     /// Searches the live Hub: `cargo test -- --ignored live_hub_search --nocapture`.
     #[test]
     #[ignore]
     fn live_hub_search() {
-        let found: Vec<HubModel> = hf_json(Path::new("hf"), &search_args("qwen coder", "GGUF").unwrap()).unwrap();
+        let found: Vec<HubModel> = hf_json::<Vec<HubListing>>(Path::new("hf"), &search_args("qwen coder", "GGUF", "").unwrap())
+            .unwrap()
+            .into_iter()
+            .map(HubModel::from)
+            .collect();
         assert!(found.len() > 4, "only {} results", found.len());
         let files: Vec<HubFile> = hf_json(
             Path::new("hf"),

@@ -29,16 +29,19 @@ test('local suggestions and default Hub format follow the native host capability
   const { snapshot } = await server.ssrLoadModule('/src/bridge.ts');
   const { default: Library } = await server.ssrLoadModule('/src/components/ModelLibrary.vue');
   for (const [platform, appleSilicon] of [['macos', true], ['macos', false], ['windows', false], ['linux', false]]) {
+    // Image browsing is opt-in; language suggestions do not mix in image-generation weights.
     snapshot.value = { platform, appleSilicon };
     const html = await renderToString(createSSRApp({ render: () => h(Library, { preview: true }) }));
     assert.equal(html.includes('Inkling 2 Mini IQ2_M'), appleSilicon, platform);
     assert.equal(html.includes('mlx-community/'), appleSilicon, platform);
+    assert.match(html, />Image models<\/button>/);
+    assert.ok(!html.includes('segmind/tiny-sd'));
     assert.match(html, /SmolLM2 1.7B Instruct/);
-    assert.match(html, /<h3\b[^>]*>Suggested\b.*<h3\b[^>]*>Browse Hugging Face/s, 'offline suggestions first');
+    assert.match(html, /<h3\b[^>]*>\s*Suggested\b.*<h3\b[^>]*>Browse Hugging Face/s, 'offline suggestions first');
     const firstDownload = html.match(/aria-label="Download ([^"]+)"/)[1];
     assert.equal(firstDownload, appleSilicon ? 'Qwen2.5 Coder 1.5B (MLX)' : 'SmolLM2 1.7B Instruct (GGUF)');
-    assert.match(html, /Search online/);
-    assert.ok(!html.includes('aria-label="Search Hugging Face models"'), 'online search is closed initially');
+    assert.match(html, />\s*Show models\s*</); // Preview never contacts the Hub; the live library lists models on open.
+    assert.ok(!html.includes('aria-label="Search Hugging Face models"'), 'preview does not search the Hub');
     assert.match(html, new RegExp(`aria-checked="true"[^>]*>${appleSilicon ? 'MLX' : 'GGUF'}</button>`));
   }
 });
@@ -79,6 +82,25 @@ test('a confirmed model selection survives helper setup, but never bypasses eith
   }
 });
 
+test('image search uses the text-to-image catalog; downloads require consent for the whole repository', async t => {
+  const server = await createServer({ configFile: false, server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { modelDownloads } = await server.ssrLoadModule('/src/bridge.ts');
+  const calls = [];
+  fakeIpc(t, async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === 'model_hub_search') return [{ id: 'org/artist', pipeline_tag: 'text-to-image' }];
+    if (cmd === 'plugin:dialog|message') return 'Yes';
+    if (cmd === 'model_download_start') return { running: true };
+    assert.fail(cmd);
+  });
+  const [row] = await modelDownloads.search('artist', 'Images');
+  assert.deepEqual(calls, [['model_hub_search', { query: 'artist', format: 'Images', sort: 'downloads' }]]);
+  await modelDownloads.start(row.id, '4 GB', 4e9);
+  assert.equal(calls[1][0], 'plugin:dialog|message');
+  assert.deepEqual(calls[2], ['model_download_start', { repo: row.id, file: null, expectedBytes: 4e9 }]);
+});
+
 test('file removal requires consent and only sends the selected snapshot entry to native', async t => {
   const server = await createServer({ configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
   t.after(() => server.close());
@@ -96,4 +118,83 @@ test('file removal requires consent and only sends the selected snapshot entry t
       assert.deepEqual(calls, consent ? [['model_cache_remove_file', selected]] : []);
     });
   }
+});
+
+test('Hub rows offer the largest GGUF that fits RAM as the one-click download, and the whole repo otherwise', async t => {
+  const server = await createServer({ configFile: false, server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { quant, hubDownloadOptions, isGgufWeight } = await server.ssrLoadModule('/src/hubSizes.ts');
+  const GB = 1e9, ram = 16 * 1024 ** 3;
+  const files = [
+    { path: 'README.md', size: 1000, split: false },
+    { path: 'm-Q2_K.gguf', size: 3 * GB, split: false },
+    { path: 'm-Q4_K_M.gguf', size: 5 * GB, split: false },
+    { path: 'm-Q8_0.gguf', size: 9 * GB, split: false },
+    { path: 'mmproj-F16.gguf', size: 0.5 * GB, split: false },
+    { path: 'BF16/m-BF16-00001-of-00002.gguf', size: 8 * GB, split: true },
+  ];
+  assert.deepEqual(['m-Q4_K_M.gguf', 'UD-IQ2_XXS/x-UD-IQ2_XXS.gguf', 'x.Q8_0.gguf', 'odd.gguf'].map(quant), ['Q4_K_M', 'IQ2_XXS', 'Q8_0', 'odd.gguf']);
+  // 9 GB * 1.25 + 1.5 GiB exceeds 60% of 16 GiB; 5 GB fits.
+  const options = hubDownloadOptions(files, true, ram);
+  assert.deepEqual(options.pick, { bytes: 5 * GB, file: 'm-Q4_K_M.gguf', label: 'Q4_K_M · 5.00 GB' });
+  assert.equal(hubDownloadOptions(files, true, null).pick.file, 'm-Q2_K.gguf', 'unknown RAM: smallest');
+  assert.equal(hubDownloadOptions(files, true, 1024 ** 3).pick.file, 'm-Q2_K.gguf', 'nothing fits: smallest');
+  assert.equal(options.summary, '3 files · 3.00 GB–9.00 GB');
+  assert.equal(hubDownloadOptions(files, false, ram).pick.bytes, 25.5 * GB + 1000);
+  assert.equal(hubDownloadOptions([{ path: 'a', size: 0, split: false }], false, ram).pick, null, 'unknown size is never offered');
+  assert.equal(hubDownloadOptions([{ path: 'a-00001-of-00002.gguf', size: 5, split: true }], true, ram).summary, 'Split GGUF only · not supported');
+  // Projectors pair with a weight file; the expanded quant list must not offer them as models.
+  assert.deepEqual(options.quants.map(f => f.path), ['m-Q2_K.gguf', 'm-Q4_K_M.gguf', 'BF16/m-BF16-00001-of-00002.gguf', 'm-Q8_0.gguf'], 'split shards stay listed so the UI can label them');
+  assert.deepEqual(['mmproj-F16.gguf', 'vision/MMPROJ-model-f16.GGUF', 'm-Q4_K_M.gguf', 'README.md'].map(isGgufWeight), [false, false, true, false]);
+});
+
+test('a missing size is reported as unknown, never as a missing file or a smaller download', async t => {
+  const server = await createServer({ configFile: false, server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { hubDownloadOptions, repoTotal, weightFit } = await server.ssrLoadModule('/src/hubSizes.ts');
+  const GB = 1e9, ram = 16 * 1024 ** 3;
+  const file = (path, size = 0, split = false) => ({ path, size, split });
+  // GGUF weights the Hub listed without a size are still files the row can open.
+  const unknown = hubDownloadOptions([file('README.md', 10), file('m-Q4_K_M.gguf')], true, ram);
+  assert.equal(unknown.summary, 'Size unknown');
+  assert.equal(unknown.pick, null);
+  assert.equal(unknown.fit, null);
+  assert.equal(hubDownloadOptions([file('README.md', 10)], true, ram).summary, 'No GGUF files');
+  assert.equal(hubDownloadOptions([file('m-Q2_K.gguf'), file('m-Q4_K_M.gguf', 5 * GB)], true, ram).summary, '5.00 GB', 'a sized quant is still offered');
+  // A folder entry or an empty marker file does not blank the total; a weight without a size does.
+  const repo = [file('unet'), file('unet/diffusion_pytorch_model.safetensors', 3 * GB), file('vae/config.json', 500), file('.gitkeep'), file('model_index.json', 500)];
+  assert.equal(repoTotal(repo), 3 * GB + 1000);
+  assert.deepEqual(hubDownloadOptions(repo, false, ram).pick, { bytes: 3 * GB + 1000, label: '3.00 GB' });
+  assert.equal(repoTotal([...repo, file('text_encoder/model.safetensors')]), 0);
+  assert.equal(hubDownloadOptions([...repo, file('text_encoder/model.safetensors')], false, ram).summary, 'Size unknown');
+  assert.equal(repoTotal([file('unet'), file('.gitkeep')]), 0, 'nothing sized');
+  // 5 GB * 1.25 + 1.5 GiB is 7.3 GiB; the tooltip states both figures in the unit RAM is counted in.
+  assert.match(weightFit(5 * GB, ram).tip, /~7\.3 GiB resident against 16 GiB system RAM/);
+});
+
+
+test('a smaller choice is strictly smaller than the largest fitting GGUF and shows both costs', async t => {
+  const server = await createServer({ configFile: false, server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { hubDownloadOptions } = await server.ssrLoadModule('/src/hubSizes.ts');
+  const GB = 1e9, GiB = 1024 ** 3;
+  const files = [
+    { path: 'm-Q5_K.gguf', size: 5 * GB, split: false },
+    { path: 'm-Q2_K.gguf', size: 2 * GB, split: false },
+    { path: 'm-Q3_K.gguf', size: 3 * GB, split: false },
+    { path: 'm-Q4_K.gguf', size: 5 * GB, split: false },
+    { path: 'm-Q4_K-00001-of-00002.gguf', size: 4 * GB, split: true },
+    { path: 'm-Q6_K.gguf', size: 0, split: false },
+    { path: 'mmproj-m-F16.gguf', size: 4 * GB, split: false },
+  ];
+  const choices = (files, ram) => hubDownloadOptions(files, true, ram).quants
+    .filter(f => f.choice).map(f => [f.path, f.choice, f.downloadSize, f.fit?.estimatedMemory]);
+  assert.deepEqual(choices(files, 16 * GiB), [
+    ['m-Q3_K.gguf', 'smaller', '3.00 GB', '~5.0 GiB'],
+    ['m-Q4_K.gguf', 'largest', '5.00 GB', '~7.3 GiB'],
+  ]);
+  for (const ram of [null, 4 * GiB]) assert.deepEqual(choices(files, ram), [], 'no fit claim on fallback');
+  assert.deepEqual(choices(files.filter(f => f.size >= 4 * GB), 16 * GiB), [
+    ['m-Q4_K.gguf', 'largest', '5.00 GB', '~7.3 GiB'],
+  ], 'same-size variants and smaller split shards are not offered as smaller choices');
 });
