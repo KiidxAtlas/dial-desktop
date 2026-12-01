@@ -55,6 +55,19 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Doctor also accepts a validated Ollama model name under the explicit embedding setup prefix.
+fn valid_doctor_id(id: &str) -> bool {
+    valid_id(id)
+        || id.strip_prefix("embeddings:").is_some_and(|model| {
+            !model.is_empty()
+                && model.len() <= 128
+                && !model.starts_with('-')
+                && model.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':')
+                })
+        })
+}
+
 /// Split a doctor row at its column gap (two or more spaces).
 fn columns(row: &str) -> (&str, &str) {
     match row.find("  ") {
@@ -272,7 +285,7 @@ pub fn doctor_fix(
     id: &str,
     apply: bool,
 ) -> Result<String, String> {
-    if !valid_id(id) {
+    if !valid_doctor_id(id) {
         return Err(format!("`{id}` is not a capability id"));
     }
     let mut command = dial(program, cwd);

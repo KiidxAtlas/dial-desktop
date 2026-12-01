@@ -119,14 +119,25 @@ test('project reports use advertised RPC methods and keep the CLI fallback for o
   t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
     calls.push([cmd, args]);
-    if (args.method === 'project_understanding') return { architecture: { summary: 'Parser architecture' } };
+    if (args.method === 'project_understanding' || args.kind === 'understanding') return {
+      indexed_files: 48, saved_findings: 1, coverage_partial: true,
+      architecture: { components: [{ area: 'src/parser', representative_files: ['src/parser/mod.rs'], status: 'fresh' }] },
+      synthesis: { sections: [{ title: 'Parser architecture', summary: 'The parser owns syntax trees.', status: 'unchecked', sources: [{ path: 'src/parser/mod.rs' }] }] },
+      findings: [{ topic: 'Parser entry point', summary: 'Parse starts here.', status: 'fresh', sources: [{ path: 'src/parser/mod.rs' }] }],
+    };
     return { entries: [{ title: 'Recorded recipe' }] };
   } } };
   const snap = { workspace: { root: '/project' } };
   const commands = ['understanding', 'experience'].map(name => ({ name, kind: 'builtin', rpc: { surface: 'method', method: `project_${name}` } }));
   runTyped(snap, 'understanding', 'parser', commands);
   await new Promise(setImmediate);
-  assert.equal(commandResult.value.text, 'Parser architecture');
+  assert.match(commandResult.value.text, /48 files indexed · 1 saved findings · partial/);
+  const [section, finding, component] = commandResult.value.rows;
+  assert.equal(section.title, 'Parser architecture');
+  assert.match(section.detail, /unchecked.*src\/parser\/mod\.rs.*owns syntax trees/s);
+  assert.equal(finding.title, 'Parser entry point');
+  assert.match(finding.detail, /fresh.*src\/parser\/mod\.rs.*Parse starts here/s);
+  assert.equal(component.title, 'src/parser');
   runTyped(snap, 'experience', '', commands);
   await new Promise(setImmediate);
   assert.equal(commandResult.value.rows[0].title, 'Recorded recipe');
@@ -138,4 +149,8 @@ test('project reports use advertised RPC methods and keep the CLI fallback for o
   await new Promise(setImmediate);
   assert.deepEqual(calls.at(-1), ['engine_report', { kind: 'experience', apply: false, target: null }]);
   assert.equal(commandResult.value.rows[0].title, 'Recorded recipe');
+  runTyped(snap, 'understanding', 'parser', []);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.at(-1), ['engine_report', { kind: 'understanding', apply: false, target: 'parser' }]);
+  assert.equal(commandResult.value.rows[0].title, 'Parser architecture');
 });

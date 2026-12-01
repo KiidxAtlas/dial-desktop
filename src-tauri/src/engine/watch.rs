@@ -1,5 +1,5 @@
-//! A narrow Activity adapter over the engine that actually owns the session. `task_status`
-//! requires the idle actor, so during a turn use the worker nodes already streamed by RPC.
+//! Activity adapter for the active session. Older engines require an idle actor for
+//! `task_status`, so their worker nodes provide a fallback during a turn.
 use dial_client::{Message, Ready};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -59,6 +59,24 @@ fn row(id: &str, data: &Value, epoch: u64, node: Option<&str>) -> Value {
     }
     for key in ["steps", "tools", "started_ms", "updated_ms", "elapsed_ms"] {
         if let Some(n) = data[key].as_u64() { row[key] = n.into(); }
+    }
+    let collaboration = &data["collaboration"];
+    if collaboration.is_object() || data["waiting_for_outputs"] == true {
+        let mut summary = json!({"queued": collaboration["queued"] == true || data["waiting_for_outputs"] == true});
+        for key in ["waiting", "blocked", "stale"] {
+            let refs: Vec<_> = collaboration[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|reference| reference.len() <= 128)
+                .take(32)
+                .collect();
+            if !refs.is_empty() {
+                summary[key] = json!(refs);
+            }
+        }
+        row["collaboration"] = summary;
     }
     row
 }
@@ -158,7 +176,9 @@ impl Board {
         }
         let params = match req {
             Request::Workers { id, running } => {
-                if running || id.as_deref().is_some_and(|s| s.starts_with("node:")) || pending.iter().any(|p| matches!(p.method.as_str(), "send" | "retry" | "live_listen")) {
+                let cached_only = id.as_deref().is_some_and(|s| s.starts_with("node:"));
+                let busy = running || pending.iter().any(|p| matches!(p.method.as_str(), "send" | "retry" | "live_listen"));
+                if cached_only || (busy && ready.raw["features"]["worker_draft_collaboration"] != true) {
                     let view = match id {
                         Some(id) => self.workers.get(&id).cloned().ok_or("That worker is not on the live board")?,
                         None => Value::Array(self.workers.values().cloned().collect()),
@@ -171,6 +191,9 @@ impl Board {
                 worker_number(&id).ok_or("Choose one worker by its task ID")?;
                 if token.is_empty() || self.workers.get(&id).is_none_or(|row| row["watchToken"] != token) {
                     return Err("That worker was replaced; select the worker again".into());
+                }
+                if self.workers[&id]["collaboration"]["queued"] == true {
+                    return Err("That worker cannot receive messages until it starts".into());
                 }
                 if self.workers[&id]["status"] != "running" || self.workers.iter().any(|(other, row)| other != &id && row["status"] == "running" && row["name"] == id) {
                     return Err("That worker is no longer an unambiguous live recipient; refresh Activity".into());

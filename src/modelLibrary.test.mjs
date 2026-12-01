@@ -28,13 +28,19 @@ test('local suggestions and default Hub format follow the native host capability
   t.after(() => server.close());
   const { snapshot } = await server.ssrLoadModule('/src/bridge.ts');
   const { default: Library } = await server.ssrLoadModule('/src/components/ModelLibrary.vue');
+  const { ui } = await server.ssrLoadModule('/src/ui.ts');
+  const render = () => renderToString(createSSRApp({ render: () => h(Library, { preview: true }) }));
+  t.after(() => { snapshot.value = null; ui.modelLibrarySection = 'Language models'; });
   for (const [platform, appleSilicon] of [['macos', true], ['macos', false], ['windows', false], ['linux', false]]) {
     // Image browsing is opt-in; language suggestions do not mix in image-generation weights.
     snapshot.value = { platform, appleSilicon };
-    const html = await renderToString(createSSRApp({ render: () => h(Library, { preview: true }) }));
+    const html = await render();
     assert.equal(html.includes('Inkling 2 Mini IQ2_M'), appleSilicon, platform);
     assert.equal(html.includes('mlx-community/'), appleSilicon, platform);
     assert.match(html, />Image models<\/button>/);
+    assert.match(html, />Embedding models<\/button>/);
+    assert.match(html, />Decision models<\/button>/);
+    assert.ok(!html.includes('embeddinggemma'));
     assert.ok(!html.includes('segmind/tiny-sd'));
     assert.match(html, /SmolLM2 1.7B Instruct/);
     assert.match(html, /<h3\b[^>]*>\s*Suggested\b.*<h3\b[^>]*>Browse Hugging Face/s, 'offline suggestions first');
@@ -44,6 +50,19 @@ test('local suggestions and default Hub format follow the native host capability
     assert.ok(!html.includes('aria-label="Search Hugging Face models"'), 'preview does not search the Hub');
     assert.match(html, new RegExp(`aria-checked="true"[^>]*>${appleSilicon ? 'MLX' : 'GGUF'}</button>`));
   }
+  ui.modelLibrarySection = 'Embedding models';
+  const embeddings = await render();
+  assert.match(embeddings, /aria-pressed="true"[^>]*>Embedding models<\/button>/);
+  assert.match(embeddings, /Available embedding models/);
+  assert.match(embeddings, /Suggested Ollama models/);
+  assert.match(embeddings, /disabled[^>]*aria-label="Download and use embeddinggemma"/);
+  assert.doesNotMatch(embeddings, /Browse Hugging Face|SmolLM2|Choose a downloaded model for this session/);
+  ui.modelLibrarySection = 'Decision models';
+  const decisions = await render();
+  assert.match(decisions, /aria-pressed="true"[^>]*>Decision models<\/button>/);
+  assert.match(decisions, /Available decision models/);
+  assert.match(decisions, /Open a project with a connected Dial engine/);
+  assert.doesNotMatch(decisions, /Browse Hugging Face|embeddinggemma|Choose a downloaded model for this session/);
 });
 
 // Exercise the real bridge and dialog plugin against a fake native IPC boundary. No window,
@@ -53,6 +72,43 @@ function fakeIpc(t, invoke) {
   t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
   globalThis.window = { __TAURI_INTERNALS__: { invoke } };
 }
+
+test('embedding setup reviews first, assigns only after consent, and applies in its originating workspace', async t => {
+  const server = await createServer({ configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { snapshot } = await server.ssrLoadModule('/src/bridge.ts');
+  const { setupEmbeddingModel } = await server.ssrLoadModule('/src/embeddingModels.ts');
+  t.after(() => { snapshot.value = null; });
+  for (const [name, confirm, switches] of [['decline', false, false], ['confirm', true, false], ['leave during pull', true, true]]) {
+    await t.test(name, async s => {
+      const workspaceRoot = '/project';
+      snapshot.value = { workspace: { root: workspaceRoot } };
+      const calls = [];
+      fakeIpc(s, async (cmd, args) => {
+        calls.push([cmd, args]);
+        if (cmd === 'plugin:dialog|message') {
+          assert.equal(args.message, 'Review plan');
+          return confirm ? 'Download and use' : 'Cancel';
+        }
+        if (cmd === 'doctor_fix') {
+          if (!args.apply) return 'Review plan';
+          if (switches) snapshot.value = { workspace: { root: '/other' } };
+          return 'Setup finished';
+        }
+        if (cmd === 'apply_saved_settings') return;
+        assert.fail(cmd);
+      });
+      assert.equal(await setupEmbeddingModel('embeddinggemma', workspaceRoot), confirm ? 'Setup finished' : null);
+      const id = 'embeddings:embeddinggemma';
+      assert.deepEqual(calls[0], ['doctor_fix', { id, apply: false, workspaceRoot }]);
+      assert.equal(calls[1][0], 'plugin:dialog|message');
+      assert.deepEqual(calls.slice(2), confirm ? [
+        ['doctor_fix', { id, apply: true, workspaceRoot }],
+        ...(!switches ? [['apply_saved_settings', { workspaceRoot }]] : []),
+      ] : []);
+    });
+  }
+});
 
 test('a confirmed model selection survives helper setup, but never bypasses either consent', async t => {
   const server = await createServer({ configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
@@ -197,4 +253,68 @@ test('a smaller choice is strictly smaller than the largest fitting GGUF and sho
   assert.deepEqual(choices(files.filter(f => f.size >= 4 * GB), 16 * GiB), [
     ['m-Q4_K.gguf', 'largest', '5.00 GB', '~7.3 GiB'],
   ], 'same-size variants and smaller split shards are not offered as smaller choices');
+});
+
+test('chat model selection needs runtime setup consent and stays with the original session', async t => {
+  const server = await createServer({ configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { useConversationModelChoice } = await server.ssrLoadModule('/src/conversationModelChoice.ts');
+  const model = { provider: 'mlx', modelId: 'local-chat', label: 'Local chat', local: true,
+    localEngine: { selected: 'auto', choices: ['auto'], default: 'mlx', installed: { mlx: false } } };
+  for (const [name, accepted, switchAt] of [
+    ['accepted', true, null], ['declined', false, null],
+    ['session changes during setup', true, 'runtime_setup'], ['session changes during discovery', true, 'discover_models'],
+  ]) {
+    await t.test(name, async s => {
+      const workspaceRoot = '/fixture/project', sessionId = 'original-chat';
+      let snap = { workspace: { root: workspaceRoot }, sessionId, engineId: 1, connection: { state: 'live' } };
+      const calls = [];
+      fakeIpc(s, async (command, args) => {
+        calls.push([command, args]);
+        if (command === switchAt) snap = { ...snap, sessionId: 'different-chat' };
+        if (command === 'runtime_setup') return accepted;
+        assert.ok(command === 'discover_models' || command === 'set_model', command);
+      });
+      const ok = accepted && switchAt === null;
+      assert.equal(await useConversationModelChoice(() => snap).choose(model), ok);
+      assert.deepEqual(calls, [
+        ['runtime_setup', { runtime: 'mlx' }],
+        ...(accepted && switchAt !== 'runtime_setup' ? [['discover_models', { force: true }]] : []),
+        ...(ok ? [['set_model', { workspaceRoot, sessionId, provider: 'mlx', modelId: 'local-chat' }]] : []),
+      ]);
+    });
+  }
+});
+
+test('image model discovery refreshes the image purpose and retains cached rows if the scan fails', async t => {
+  const server = await createServer({ configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { discoverImageModels } = await server.ssrLoadModule('/src/imageModelDiscovery.ts');
+  const root = '/fixture/project';
+  const artist = { provider: 'image-server', model_id: 'artist', label: 'Artist', image_api: null };
+  const route = { ok: true, model: 'artist', role: { provider: 'image-server', model: 'artist' } };
+  for (const failed of [false, true]) {
+    await t.test(failed ? 'serve cached choices' : 'serve refreshed choices', async s => {
+      const calls = [];
+      fakeIpc(s, async (command, args) => {
+        assert.equal(command, 'engine_call');
+        assert.equal(args.workspaceRoot, root);
+        calls.push([args.method, args.params]);
+        if (args.method === 'image_settings') return route;
+        if (args.params.purpose === 'image') {
+          if (args.params.refresh && failed) throw new Error('Scan unavailable');
+          return { models: [artist] };
+        }
+        return { models: [] };
+      });
+      const result = await discoverImageModels(root, true);
+      assert.deepEqual(result.rows, [artist]);
+      assert.deepEqual(result.route, route);
+      assert.equal(result.warning, failed ? 'Scan unavailable' : '');
+      assert.deepEqual(calls.slice(0, failed ? 2 : 1), [
+        ['list_models', { purpose: 'image', refresh: true }],
+        ...(failed ? [['list_models', { purpose: 'image' }]] : []),
+      ]);
+    });
+  }
 });

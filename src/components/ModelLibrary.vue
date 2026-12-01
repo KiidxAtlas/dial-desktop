@@ -19,7 +19,11 @@ import {
   type HubModel,
   type HubSort,
 } from "../bridge";
-import { ui } from "../ui";
+import { MODEL_LIBRARY_SECTIONS, ui } from "../ui";
+import { embeddingCatalog, isOllamaModelListed, listEmbeddingModels, setupEmbeddingModel, type EmbeddingModel } from "../embeddingModels";
+import { readable } from "../engineTools";
+import { assignDecisionModel, assignListedRole, listDecisionModels, type DecisionModel } from "../roles";
+import AvailableModels from "./AvailableModels.vue";
 const props = defineProps<{ preview: boolean }>();
 const query = ref(""),
   format = ref("All"),
@@ -142,8 +146,114 @@ const SORTS: { value: HubSort; label: string }[] = [
   { value: "likes", label: "Most liked" },
   { value: "recent", label: "Recently updated" },
 ];
-const section = ref<"Language models" | "Image models">("Language models");
+const section = computed(() => ui.modelLibrarySection);
 const images = computed(() => section.value === "Image models");
+const embeddings = computed(() => section.value === "Embedding models");
+const decisions = computed(() => section.value === "Decision models");
+const modelRoleRoot = computed(() =>
+  !props.preview && snapshot.value?.connection.state === "live" ? snapshot.value.workspace?.root : undefined,
+);
+const embeddingRoot = modelRoleRoot;
+const decisionQuery = ref("");
+const decisionRows = ref<DecisionModel[]>([]);
+const decisionLoading = ref(false);
+const decisionError = ref("");
+const decisionNotice = ref("");
+const decisionBusy = ref(false);
+let decisionVersion = 0;
+const decisionPicked = computed(() => decisionRows.value.find(m => m.current));
+const visibleDecisions = computed(() => {
+  const filter = decisionQuery.value.trim().toLowerCase();
+  return decisionRows.value.filter(m => `${m.label} ${m.model_id} ${m.provider_label ?? m.provider}`.toLowerCase().includes(filter))
+    .sort((a, b) => Number(!!b.decision_service) - Number(!!a.decision_service));
+});
+async function loadDecisions(refresh = false) {
+  const root = modelRoleRoot.value;
+  if (!root) return;
+  const request = ++decisionVersion;
+  const here = () => mounted && request === decisionVersion && modelRoleRoot.value === root;
+  decisionLoading.value = true;
+  decisionError.value = "";
+  try {
+    const { rows, notice } = await listDecisionModels(refresh, root);
+    if (here()) {
+      decisionRows.value = rows;
+      decisionNotice.value = notice;
+    }
+  } catch (e) {
+    if (here()) decisionError.value = readable(e);
+  } finally {
+    if (here()) decisionLoading.value = false;
+  }
+}
+async function useDecision(model: DecisionModel) {
+  const root = modelRoleRoot.value;
+  if (!root || decisionBusy.value || snapshot.value?.turnRunning) return;
+  decisionBusy.value = true;
+  try {
+    if (await assignDecisionModel(model, null, root) && mounted && modelRoleRoot.value === root)
+      await loadDecisions();
+  } finally {
+    decisionBusy.value = false;
+  }
+}
+const embeddingQuery = ref("");
+const embeddingRows = ref<EmbeddingModel[]>([]);
+const embeddingLoading = ref(false);
+const embeddingError = ref("");
+const embeddingBusy = ref("");
+const embeddingResult = ref("");
+let embeddingVersion = 0;
+const matchesEmbedding = (text: string) => text.toLowerCase().includes(embeddingQuery.value.trim().toLowerCase());
+const availableEmbeddings = computed(() => embeddingRows.value.filter((m) => matchesEmbedding(`${m.model_id} ${m.label} ${m.provider_label}`)));
+const suggestedEmbeddings = computed(() => embeddingCatalog.filter((m) =>
+  matchesEmbedding(`${m.name} ${m.description} Ollama`) && !isOllamaModelListed(m.name, embeddingRows.value),
+));
+async function loadEmbeddings(refresh = false) {
+  const root = embeddingRoot.value;
+  if (!root) return;
+  const request = ++embeddingVersion;
+  embeddingLoading.value = true;
+  embeddingError.value = "";
+  try {
+    const rows = await listEmbeddingModels(refresh, root);
+    if (mounted && request === embeddingVersion) embeddingRows.value = rows;
+  } catch (e) {
+    if (mounted && request === embeddingVersion) embeddingError.value = readable(e);
+  } finally {
+    if (request === embeddingVersion) embeddingLoading.value = false;
+  }
+}
+const embeddingKey = (m: EmbeddingModel) => `${m.provider}/${m.model_id}`;
+async function embeddingAction(key: string, run: (root: string) => Promise<void>) {
+  const root = embeddingRoot.value;
+  if (!root || embeddingBusy.value) return;
+  embeddingBusy.value = key;
+  embeddingResult.value = "";
+  embeddingError.value = "";
+  try {
+    await run(root);
+  } catch (e) {
+    if (mounted && embeddingRoot.value === root) embeddingError.value = readable(e);
+  } finally {
+    embeddingBusy.value = "";
+  }
+}
+function downloadEmbedding(name: string) {
+  return embeddingAction(name, async (root) => {
+    const result = await setupEmbeddingModel(name, root);
+    if (!result || !mounted || embeddingRoot.value !== root) return;
+    embeddingResult.value = result;
+    await loadEmbeddings(true);
+  });
+}
+function useEmbedding(model: EmbeddingModel) {
+  return embeddingAction(embeddingKey(model), async (root) => {
+    if (!await assignListedRole("embedding", model, root)) return;
+    if (!mounted || embeddingRoot.value !== root) return;
+    await loadEmbeddings();
+  });
+}
 // Offline starting points. Fetch the current file list and size before offering a download.
 const imagePicks = ["segmind/tiny-sd", "stabilityai/sdxl-turbo"];
 // Hub results replace the offline image picks only while a search is working or has results.
@@ -234,9 +344,8 @@ function rowFacts(m: HubModel) {
     .filter(Boolean)
     .join(" · ");
 }
-function changeSection(next: typeof section.value) {
-  if (next === section.value) return;
-  section.value = next;
+watch(section, (next, previous) => {
+  if (next === previous) return;
   online.value = false;
   ++hubVersion;
   clearTimeout(typing);
@@ -247,8 +356,8 @@ function changeSection(next: typeof section.value) {
   opened.value = null;
   hubError.value = "";
   hubBusy.value = false;
-  if (!props.preview && !images.value) void searchHub();
-}
+  if (!props.preview && next === "Language models") void searchHub();
+}, { flush: "sync" });
 const hub = ref<HubModel[] | null>(null),
   hubBusy = ref(false),
   hubError = ref("");
@@ -362,6 +471,7 @@ watch(
   },
   { flush: "sync" },
 );
+const inventoryRevision = ref(0);
 const removing = ref("");
 async function removeCached(m: CachedModel, file?: CachedModelFile) {
   if (removing.value) return;
@@ -373,6 +483,7 @@ async function removeCached(m: CachedModel, file?: CachedModelFile) {
     if (removed) {
       showToast(`Removed ${file ? file.path : m.repo}`);
       await loadCached();
+      inventoryRevision.value++;
       if (snapshot.value?.connection.state === "live")
         void engine.refreshModels();
     }
@@ -424,6 +535,7 @@ watch(
   (now, was) => {
     if (!was || now) return;
     void loadCached();
+    inventoryRevision.value++;
     if (snapshot.value?.connection.state === "live")
       void engine.refreshModels();
   },
@@ -432,7 +544,9 @@ onMounted(() => {
   void refresh();
   void loadCached();
   // Show what's available straight away; the search box narrows it.
-  if (!props.preview) void searchHub();
+  if (embeddings.value) void loadEmbeddings(true);
+  else if (decisions.value) void loadDecisions(true);
+  else if (!props.preview && !images.value) void searchHub();
   if (!props.preview)
     modelDownloads.hostMemory().then(
       (n) => {
@@ -440,6 +554,26 @@ onMounted(() => {
       },
       () => {},
     );
+});
+watch([embeddings, embeddingRoot], ([shown, root], [wasShown, oldRoot]) => {
+  if (root !== oldRoot) {
+    ++embeddingVersion;
+    embeddingRows.value = [];
+    embeddingLoading.value = false;
+    embeddingError.value = "";
+    embeddingResult.value = "";
+  }
+  if (shown && (!wasShown || root !== oldRoot)) void loadEmbeddings(true);
+});
+watch([decisions, modelRoleRoot], ([shown, root], [wasShown, oldRoot]) => {
+  if (root !== oldRoot) {
+    ++decisionVersion;
+    decisionRows.value = [];
+    decisionLoading.value = false;
+    decisionError.value = "";
+    decisionNotice.value = "";
+  }
+  if (shown && (!wasShown || root !== oldRoot)) void loadDecisions(true);
 });
 onBeforeUnmount(() => {
   mounted = false;
@@ -456,21 +590,29 @@ onBeforeUnmount(() => {
       aria-label="Model library category"
     >
       <button
-        v-for="s in ['Language models', 'Image models'] as const"
+        v-for="s in MODEL_LIBRARY_SECTIONS"
         :key="s"
         :aria-pressed="section === s"
         :class="{ on: section === s }"
-        @click="changeSection(s)"
+        @click="ui.modelLibrarySection = s"
       >
         {{ s }}
       </button>
     </div>
+    <AvailableModels v-if="!preview && !embeddings && !decisions" :kind="images ? 'image' : 'chat'" :inventory-revision="inventoryRevision" />
     <p v-if="images" class="note">
-      These models generate images. After downloading, choose a compatible model
-      under Image generation. Your chat model stays unchanged.
+      Select an available image generator above or download a compatible checkpoint below.
+      Your chat model stays unchanged.
     </p>
-    <template v-else
-      ><p class="note">
+    <p v-else-if="embeddings" class="note">
+      Embedding models turn text into vectors for code search and semantic memory.
+      Choosing one changes the embedding role, not your chat model.
+    </p>
+    <p v-else-if="decisions" class="note">
+      Decision models make typed choices for the harness. Choose a compatible chat model or a dedicated decision service without changing your conversation model.
+    </p>
+    <template v-else>
+      <p class="note">
         Download a local model for offline use. Choose MLX for Apple silicon, or
         GGUF for a compatible local runner. Downloading doesn’t change the model
         in your session.
@@ -502,6 +644,7 @@ onBeforeUnmount(() => {
         </select>
       </div>
     </template>
+    <template v-if="!decisions">
     <p v-if="preview">
       Preview only. Open Desktop normally to download models.
     </p>
@@ -547,6 +690,78 @@ onBeforeUnmount(() => {
     >
       Retry download · {{ retry.file || retry.repo }}
     </button>
+    </template>
+    <template v-if="embeddings">
+      <div class="filters">
+        <input v-model="embeddingQuery" aria-label="Filter embedding models" placeholder="Filter embedding models…" />
+      </div>
+      <p v-if="!preview && !embeddingRoot" class="note">Open a project with a connected Dial engine to find, download, or select embedding models.</p>
+      <h3>
+        Available embedding models
+        <button v-if="embeddingRoot" class="guide reload" :disabled="embeddingLoading || !!embeddingBusy" @click="loadEmbeddings(true)">Refresh</button>
+      </h3>
+      <aside v-if="embeddingError" role="alert">{{ embeddingError }}</aside>
+      <p v-if="embeddingLoading" role="status">Checking configured providers for embedding models…</p>
+      <p v-else-if="embeddingRoot && !embeddingError && !embeddingRows.length">No embedding models found. Download a suggested model below, or start a configured embedding server and refresh.</p>
+      <p v-else-if="embeddingRows.length && !availableEmbeddings.length">No available embedding models match.</p>
+      <article v-for="model in availableEmbeddings" :key="embeddingKey(model)">
+        <div>
+          <strong>{{ model.label }}</strong>
+          <p>{{ model.provider_label }}<template v-if="model.label !== model.model_id"> · {{ model.model_id }}</template></p>
+        </div>
+        <button class="btn btn-secondary" :disabled="model.current || embeddingLoading || !!embeddingBusy"
+          :aria-label="model.current ? 'Current embedding model' : `Use ${model.label} for embeddings`" @click="useEmbedding(model)">
+          {{ model.current ? "In use" : "Use for embeddings" }}
+        </button>
+      </article>
+      <h3>Suggested Ollama models</h3>
+      <p class="note">Ollama downloads each model to its model store. Review the setup before downloading and assigning it.</p>
+      <p v-if="embeddingBusy && suggestedEmbeddings.some(m => m.name === embeddingBusy)" role="status">Setting up {{ embeddingBusy }}. Downloads can take a few minutes.</p>
+      <aside v-if="embeddingResult" class="embedding-result" role="status">{{ embeddingResult }}</aside>
+      <article v-for="model in suggestedEmbeddings" :key="model.name">
+        <div>
+          <strong>{{ model.name }}</strong>
+          <p>{{ model.description }} · {{ model.dims }} dimensions · About {{ size(model.sizeMb * 1e6) }}</p>
+        </div>
+        <button class="btn btn-secondary" :disabled="!embeddingRoot || embeddingLoading || !!embeddingBusy"
+          :aria-label="`Download and use ${model.name}`" @click="downloadEmbedding(model.name)">
+          {{ embeddingBusy === model.name ? "Setting up…" : "Download & use" }}
+        </button>
+      </article>
+      <p v-if="!suggestedEmbeddings.length">{{ embeddingQuery.trim() ? "No suggested models match." : "All suggested models are already available." }}</p>
+    </template>
+    <template v-else-if="decisions">
+      <p v-if="!modelRoleRoot" class="note">Open a project with a connected Dial engine to discover and select decision models.</p>
+      <div v-if="modelRoleRoot" class="filters">
+        <input v-model="decisionQuery" aria-label="Filter decision models" placeholder="Filter decision models…" />
+      </div>
+      <h3>
+        Available decision models
+        <button v-if="modelRoleRoot" class="guide reload" :disabled="decisionLoading || decisionBusy" @click="loadDecisions(true)">Refresh</button>
+      </h3>
+      <aside v-if="decisionError" role="alert">{{ decisionError }}</aside>
+      <p v-if="decisionNotice" class="note">{{ decisionNotice }}</p>
+      <p v-if="decisionLoading" role="status">Checking configured providers for decision models…</p>
+      <p v-else-if="modelRoleRoot && !decisionError && !decisionRows.length">No decision models found. Set up a compatible provider and refresh.</p>
+      <p v-else-if="decisionRows.length && !visibleDecisions.length">No decision models match.</p>
+      <article v-for="model in visibleDecisions" :key="`${model.provider}/${model.model_id}`">
+        <div>
+          <strong>{{ model.label }}</strong>
+          <p>{{ model.provider_label ?? model.provider }} · {{ model.decision_service ? 'Dedicated decision service' : 'Chat model' }}</p>
+          <p v-if="model.enabled === false && model.setup_hint">{{ model.setup_hint }}</p>
+          <p v-if="model.provider === 'laya' && model.enabled">Checkpoint configured or installed. Service health not checked.</p>
+          <p v-if="model.provider === 'typesafe'">Supports shared judgments, not active-message steering.</p>
+        </div>
+        <button class="btn btn-secondary"
+          :disabled="model.enabled === false || model.current || decisionLoading || decisionBusy || snapshot?.turnRunning"
+          :aria-label="model.current ? `Current decision model: ${model.label}` : model.enabled === false ? `${model.label}: setup required` : `Use ${model.label} for decisions`"
+          @click="useDecision(model)">
+          {{ model.current ? "In use" : model.enabled === false ? "Setup required" : "Use for decisions" }}
+        </button>
+      </article>
+      <p v-if="modelRoleRoot && !decisionPicked && !decisionLoading && !decisionError" class="note">To review or clear your assignment, open Roles &amp; presets. Without an assignment Dial uses Small, then the conversation model.</p>
+    </template>
+    <template v-else>
     <template v-if="!images">
       <aside v-if="cacheError" role="alert">
         Couldn’t read the local cache. {{ cacheError }}
@@ -920,6 +1135,7 @@ onBeforeUnmount(() => {
       </article>
     </div>
     <p>Downloads use your Hugging Face cache.</p>
+    </template>
   </section>
 </template>
 <style scoped>
@@ -970,6 +1186,9 @@ aside {
   padding: 10px;
   background: var(--raised);
   border-radius: var(--radius-sm);
+.embedding-result {
+  white-space: pre-wrap;
+}
 }
 .guide {
   text-decoration: underline;

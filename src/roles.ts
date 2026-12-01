@@ -1,11 +1,15 @@
 // Model roles and presets, as the terminal's Roles tab and /modelpreset keep them in settings:
 // `model_roles.<role>` is one helper model with its thinking level, and `model_presets.<name>`
 // a saved set of the conversation model plus every role. Reads come flattened from
-// `get_settings`; writes go through `set_setting`, then one `apply_settings`.
+// `get_settings`; choices with engine-owned routing use `set_role_model`, while other
+// settings writes use `set_setting`. Both are followed by one scoped settings reload.
 
 import { invoke } from "@tauri-apps/api/core";
-import { applySaved, engineCall, readable } from "./engineTools";
-import { engine, showToast } from "./bridge";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { applySaved, engineCall, engineTooOld, readable, type SessionScope } from "./engineTools";
+import { engine, showToast, snapshot } from "./bridge";
+import { listEmbeddingModels } from "./embeddingModels";
+import { imageChoices, type ImageRoute, type RoleModel } from "./imageModels";
 
 export const ROLES: { id: string; label: string; detail: string; chat: boolean }[] = [
   { id: "small", label: "Small", detail: "Fast background work: compaction, commit messages, scouts", chat: true },
@@ -21,11 +25,102 @@ export const ROLES: { id: string; label: string; detail: string; chat: boolean }
 export interface Selection { provider: string; model: string; thinking?: string | null; [key: string]: unknown }
 export interface Preset { name: string; main: Selection | null; roles: Record<string, Selection> }
 
+export interface ListedRoleModel extends RoleModel { thinking_levels: string[]; sources: string[] }
+
+export interface DecisionModel extends ListedRoleModel {
+  decision_service?: boolean;
+  setup_hint?: string;
+}
+
+const legacyDecisionNotice = "Update the Dial engine to discover dedicated decision services. Compatible chat models are still listed.";
+
+/** Older engines only expose the canonical chat list; never infer a dedicated backend from it. */
+export async function listDecisionModels(refresh: boolean, root: string, legacyRows?: ListedRoleModel[]): Promise<{ rows: DecisionModel[]; notice: string }> {
+  const params = refresh ? { refresh: true } : {};
+  let ignoredPurpose: ListedRoleModel[] | undefined;
+  try {
+    const { models } = await engineCall<{ models: DecisionModel[] }>("list_models", { purpose: "decision", ...params }, root);
+    if (models.every(m => typeof m.provider_label === "string")) return { rows: models, notice: "" };
+    // Some engines ignore unknown purposes and instead return the chat picker rows.
+    ignoredPurpose = models;
+  } catch (e) {
+    if (!/^purpose must be\b/i.test(readable(e))) throw e;
+  }
+  const [rows, flat] = await Promise.all([
+    legacyRows ?? ignoredPurpose ?? engineCall<{ models: ListedRoleModel[] }>("list_models", params, root).then(reply => reply.models),
+    readSettings(root),
+  ]);
+  const selection = rolesIn(flat).decision;
+  return {
+    rows: rows.filter(m => m.provider !== "laya" && m.provider !== "typesafe").map(m => ({
+      ...m,
+      current: m.provider === selection?.provider && m.model_id === selection.model,
+    })),
+    notice: legacyDecisionNotice,
+  };
+}
+
+/** A decision service's route is engine-owned and has no chat thinking level. */
+export function assignDecisionModel(model: DecisionModel, thinking: string | null, root: string) {
+  return saveListedRole("decision", model, model.decision_service ? null : thinking, root);
+}
+
+export function assignListedRole(role: "embedding" | "image", model: RoleModel, root: string) {
+  return saveListedRole(role, model, null, root);
+}
+
+async function saveListedRole(role: "image" | "embedding" | "decision", model: RoleModel, thinking: string | null, root: string) {
+  if (model.enabled === false) return false;
+  const snap = snapshot.value;
+  if (!snap || snap.workspace?.root !== root) return false;
+  const scope = { sessionId: snap.sessionId, engineId: snap.engineId };
+  try {
+    await engineCall("set_role_model", { role, provider: model.provider, model_id: model.model_id, thinking }, root, scope);
+  } catch (error) {
+    showToast(engineTooOld(readable(error)) ? "Update the Dial engine to assign discovered role models." : `Could not assign the role: ${readable(error)}`);
+    return false;
+  }
+  await applyRoleSaved(root, scope, snap);
+  return true;
+}
+
+async function applyRoleSaved(root: string, scope: SessionScope, snap: NonNullable<typeof snapshot.value>) {
+  try {
+    await applySaved(root, scope);
+    if (snapshot.value === snap) void engine.refreshModels();
+  } catch (error) {
+    showToast(`Role saved, but the original session couldn't reload settings: ${readable(error)}`);
+  }
+}
+
+/** Refresh providers once (also rechecking image capability), then reuse the scan for other purposes. */
+export async function loadRoleModels(refresh: boolean, root: string) {
+  const image = (params: Record<string, unknown>) => engineCall<{ models: RoleModel[] }>("list_models", { purpose: "image", ...params }, root);
+  const cachedImages = () => image({}).catch(() => ({ models: [] }));
+  const images = refresh ? await image({ refresh: true }).catch(cachedImages) : cachedImages();
+  const [imageReply, models, embedding, route] = await Promise.all([
+    images,
+    engineCall<{ models: ListedRoleModel[] }>("list_models", undefined, root),
+    listEmbeddingModels(false, root).then(rows => ({ rows, error: "" }), e => ({ rows: [], error: readable(e) })),
+    engineCall<ImageRoute>("image_settings", undefined, root).catch(() => undefined),
+  ]);
+  const listed = models.models ?? [];
+  const decision = await listDecisionModels(false, root, listed).then(
+    result => ({ ...result, error: "" }),
+    e => ({ rows: [], notice: "", error: readable(e) }),
+  );
+  return {
+    listed,
+    decision,
+    embeddingError: embedding.error,
+    forRole: { embedding: embedding.rows, image: imageChoices(imageReply.models ?? [], listed, route) },
+  };
+}
 type Flat = Map<string, unknown>;
 
 /** Engine settings as `key → value`, leaving out redacted values. */
-export async function readSettings(): Promise<Flat> {
-  const reply = await engineCall<{ settings: { key: string; value: unknown; redacted: boolean }[] }>("get_settings");
+export async function readSettings(root?: string): Promise<Flat> {
+  const reply = await engineCall<{ settings: { key: string; value: unknown; redacted: boolean }[] }>("get_settings", undefined, root);
   return new Map(reply.settings.filter((s) => !s.redacted).map((s) => [s.key, s.value]));
 }
 
@@ -81,20 +176,20 @@ export function validPresetName(name: string) {
   return /^[A-Za-z][A-Za-z0-9_-]*$/.test(name);
 }
 
-async function write(key: string, value: unknown) {
-  await engineCall("set_setting", { key, value, scope: "global" });
+async function write(key: string, value: unknown, root?: string) {
+  await engineCall("set_setting", { key, value, scope: "global" }, root);
 }
 
-async function remove(key: string) {
-  return (await engineCall<{ removed: boolean }>("reset_setting", { key, scope: "global" })).removed;
+async function remove(key: string, root?: string) {
+  return (await engineCall<{ removed: boolean }>("reset_setting", { key, scope: "global" }, root)).removed;
 }
 
 /** Do `work`, then re-read and apply the saved settings once and refresh the model list. */
-async function run(what: string, work: () => Promise<unknown>, done?: string) {
+async function run(what: string, work: () => Promise<unknown>, done?: string, root = snapshot.value?.workspace?.root) {
   try {
     await work();
-    await applySaved();
-    void engine.refreshModels();
+    await applySaved(root);
+    if (root === snapshot.value?.workspace?.root) void engine.refreshModels();
     if (done) showToast(done);
     return true;
   } catch (error) {
@@ -103,18 +198,36 @@ async function run(what: string, work: () => Promise<unknown>, done?: string) {
   }
 }
 
-/** Assign `role` (provider and model, keeping the level only when the model stays). `baseUrl` is
- *  the endpoint a listed non-chat model (embedding, image) is served from, saved as the terminal
- *  saves it with the role. */
-export function assignRole(role: string, provider: string, model: string, thinking: string | null, baseUrl?: string | null) {
+/** Assign a chat helper role (not a purpose-specific catalog selection). */
+export function assignRole(role: string, provider: string, model: string, thinking: string | null, root?: string) {
   const value: Selection = { provider, model };
   if (thinking) value.thinking = thinking;
-  if (baseUrl) value.base_url = baseUrl;
-  return run("Could not assign the role", () => write(`model_roles.${role}`, value));
+  return run("Could not assign the role", () => write(`model_roles.${role}`, value, root), undefined, root);
 }
 
-export function unassignRole(role: string) {
-  return run("Could not clear the role", () => remove(`model_roles.${role}`));
+export async function unassignRole(role: string, root = snapshot.value?.workspace?.root) {
+  const snap = snapshot.value;
+  if (!root || !snap || snap.workspace?.root !== root || !ROLES.some(r => r.id === role)) return false;
+  const session = { sessionId: snap.sessionId, engineId: snap.engineId };
+  const key = `model_roles.${role}`;
+  try {
+    const { scope } = await engineCall<{ scope?: "project" | "global" }>("get_settings", { key }, root, session);
+    if (scope === "project") {
+      if (!(await ask("Unassign this role in the current project? Its global assignment, if any, will stay in effect in other projects.", { title: "Clear project role", okLabel: "Unassign here" }))) return false;
+      // Replace the whole table: inherit masks any global role without leaving old route fields.
+      await engineCall("set_setting", { key, scope, value: { provider: "inherit", model: "" } }, root, session);
+    } else if (scope === "global") {
+      const { removed } = await engineCall<{ removed: boolean }>("reset_setting", { key, scope }, root, session);
+      if (!removed) throw new Error("No global assignment was removed. Check the role and try again.");
+    } else {
+      throw new Error("Dial couldn't determine which settings layer assigns this role.");
+    }
+  } catch (error) {
+    showToast(`Could not clear the role: ${readable(error)}`);
+    return false;
+  }
+  await applyRoleSaved(root, session, snap);
+  return true;
 }
 
 /** Save the conversation model and every role as preset `name`. */

@@ -4,7 +4,7 @@
 
 /** Engine tab → the desktop page it sits beside, and the two tab labels (page, engine tab). */
 const PAIRED: Record<string, { page: string; labels: [string, string] }> = {
-  Memory: { page: "memory", labels: ["Remembered facts", "Memory settings"] },
+  Memory: { page: "memory", labels: ["Saved memory", "Memory settings"] },
   Connections: { page: "integrations", labels: ["Integrations", "Connection settings"] },
 };
 /** Engine tabs folded under "More". */

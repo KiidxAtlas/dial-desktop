@@ -6,8 +6,9 @@ import { computed, onMounted, ref } from "vue";
 import type { OpenSnapshot } from "../types";
 import { engine, showToast } from "../bridge";
 import { applySaved, engineCall, engineTooOld, readable } from "../engineTools";
-import { assignRole, unassignRole } from "../roles";
-import { imageChoices, imageModelLabel, matchesImageRoute, type ImageModelsChecked, type RoleModel } from "../imageModels";
+import { assignListedRole, unassignRole } from "../roles";
+import { imageModelLabel, matchesImageRoute, type ImageModelsChecked, type RoleModel } from "../imageModels";
+import { discoverImageModels } from "../imageModelDiscovery";
 import { ui } from "../ui";
 import Icon from "./Icon.vue";
 import SPage from "./settings/SPage.vue";
@@ -49,23 +50,10 @@ async function load(refresh = false) {
   if (refresh) checking.value = true;
   error.value = "";
   try {
-    let image: { models: RoleModel[]; checked?: ImageModelsChecked };
-    if (refresh) {
-      // Probe all configured providers first so the engine updates its persistent caches.
-      image = await engineCall<{ models: RoleModel[]; checked?: ImageModelsChecked }>("list_models", {
-        purpose: "image",
-        refresh: true,
-      }).catch(() => engineCall<{ models: RoleModel[] }>("list_models", { purpose: "image" }).catch(() => ({ models: [] })));
-      if (image.checked) checkedSummary.value = image.checked;
-    } else {
-      image = await engineCall<{ models: RoleModel[] }>("list_models", { purpose: "image" }).catch(() => ({ models: [] }));
-    }
-    const [p, catalog] = await Promise.all([
-      engineCall<Page>("image_settings"),
-      engineCall<{ models: RoleModel[] }>("list_models").catch(() => ({ models: [] })),
-    ]);
-    page.value = p;
-    models.value = imageChoices(image.models ?? [], catalog.models ?? [], p);
+    const { route, rows, checked } = await discoverImageModels<Page>(props.snap.workspace.root, refresh);
+    if (checked) checkedSummary.value = checked;
+    page.value = route;
+    models.value = rows;
     if (!refresh && !autoChecked && models.value.length === 0) {
       autoChecked = true;
       await load(true);
@@ -117,14 +105,16 @@ const cacheHint = computed(() => {
     : base;
 });
 
-async function pickModel(value: string) {
+async function pickModel(select: HTMLSelectElement) {
+  const value = select.value;
+  select.value = chosen.value;
   busy.value = true;
   try {
-    if (!value) await unassignRole("image");
+    if (!value) await unassignRole("image", props.snap.workspace.root);
     else {
       const [provider, model] = value.split("\u0000");
       const row = models.value.find((m) => m.provider === provider && m.model_id === model);
-      await assignRole("image", provider, model, null, row?.base_url);
+      if (row) await assignListedRole("image", row, props.snap.workspace.root);
     }
     await load();
   } finally {
@@ -204,7 +194,7 @@ async function test() {
           </button>
         </div>
         <SRow label="Image model" :description="cacheHint">
-          <select class="s-select" :value="chosen" :disabled="busy || loading" aria-label="Image model" @change="pickModel(($event.target as HTMLSelectElement).value)">
+          <select class="s-select" :value="chosen" :disabled="busy || loading" aria-label="Image model" @change="pickModel($event.target as HTMLSelectElement)">
             <option value="">Unassigned</option>
             <option v-if="offList && page.role" disabled :value="chosen">{{ shortModel(page.role.model) }} · {{ page.role.provider }} (not listed)</option>
             <optgroup v-for="[p, list] in groups" :key="p" :label="p">

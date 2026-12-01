@@ -38,8 +38,8 @@ export function readable(error: unknown): string {
 export { engineTooOld } from "./integrations";
 
 /** Apply settings saved through `engineCall` to the running session (one rebuild). */
-export async function applySaved() {
-  await invoke("apply_saved_settings");
+export async function applySaved(workspaceRoot?: string, expectSession?: SessionScope) {
+  await invoke("apply_saved_settings", { workspaceRoot, ...(expectSession ? { expectSession } : {}) });
 }
 
 // ── Slash commands ────────────────────────────────────────────────────────────

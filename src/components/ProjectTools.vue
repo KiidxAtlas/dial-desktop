@@ -23,13 +23,14 @@ import type { OpenSnapshot } from "../types";
 import { openExternal, providerApi, showToast, type ProviderEvent } from "../bridge";
 import { mcpLoginRequest, openTaskTerminal, words as commandWords } from "../commandRunner";
 import { dueLabel, nextRun, saveSchedule, schedulerHeadline, type SchedulerService, type SchedulerStatus } from "../schedules";
-import { applySaved, count, engineCall, loadEngineCommands, readable, tryEngine, usd } from "../engineTools";
+import { applySaved, count, engineCall, loadEngineCommands, readable, tryEngine, usd, type SessionScope } from "../engineTools";
 import { installedPackages, listedSkills, type SkillPackage } from "../skills";
 import SPage from "./settings/SPage.vue";
 import SGroup from "./settings/SGroup.vue";
 import SRow from "./settings/SRow.vue";
 import SSwitch from "./settings/SSwitch.vue";
 import SSegmented from "./settings/SSegmented.vue";
+import ProjectUnderstanding from "./ProjectUnderstanding.vue";
 
 /** `embedded`: drawn under another page (Extra folders under Permissions), so it has no page header. */
 const props = defineProps<{ which: ProjectTab; snap: OpenSnapshot; embedded?: boolean }>();
@@ -42,7 +43,7 @@ const range = ref("7d");
 
 const TITLES: Record<ProjectTab, [string, string]> = {
   usage: ["Usage & stats", "Plan limits for signed-in providers, this session's tokens, and your recorded usage."],
-  memory: ["Memory", "Facts Dial remembers for this project and for you everywhere. Dial recalls them in later sessions."],
+  memory: ["Memory", "Manage remembered facts and inspect what Dial has learned about this codebase."],
   skills: ["Skills", "Reusable procedures Dial can load for bigger tasks. Turn them on or off for the model."],
   extensions: ["Extensions", "MCP servers and other add-ons the engine knows about."],
   checks: ["Checks", "Commands Dial runs after it edits files, so mistakes surface right away."],
@@ -52,6 +53,7 @@ const TITLES: Record<ProjectTab, [string, string]> = {
 };
 
 async function load() {
+  if (props.which === "memory") return loadFactList();
   if (!live.value) return;
   loading.value = true;
   error.value = "";
@@ -66,10 +68,6 @@ async function load() {
         data.value = { limits, session, stats };
         break;
       }
-      case "memory":
-        data.value = await engineCall("memory", { command: "view" });
-        extra.value = await engineCall("memory", { command: "status" }).catch(() => null);
-        break;
       case "skills":
         [data.value, extra.value] = await Promise.all([engineCall("list_skills"), engineCall("list_skills", { action: "installed" })]);
         break;
@@ -95,10 +93,10 @@ async function load() {
     loading.value = false;
   }
 }
-onMounted(load);
+onMounted(() => { if (props.which !== "memory") void load(); });
 // The engine can connect after the page opened (or reconnect); load what it has then.
 watch(live, (now) => {
-  if (now) void load();
+  if (now && props.which !== "memory") void load();
 });
 /** A change was saved, but the running session did not pick it up. */
 function reloadFailed(e: unknown) {
@@ -155,23 +153,74 @@ function setRange(r: string) {
 }
 
 // ── Memory ──
-interface Fact { ref: string; id: number; content: string; revision: number; source: string; updated: number }
-const banks = computed<{ scope: string; facts: Fact[]; total: number }[]>(() => data.value?.view?.banks ?? []);
+interface Fact { ref: string; content: string; revision: number }
+interface Bank { scope: string; facts: Fact[]; total: number }
+const banks = computed<Bank[]>(() => data.value?.view?.banks ?? []);
+const memoryView = ref("facts");
+const MEMORY_VIEWS = [{ value: "facts", label: "Facts" }, { value: "understanding", label: "Project understanding" }];
 const newFact = ref("");
 const newGlobal = ref(false);
 const editing = ref("");
 const editText = ref("");
 const memoryQuery = ref("");
-const hits = ref<Fact[] | null>(null);
-async function memory(command: string, what: string) {
-  const done = await tryEngine("memory", { command }, what);
-  if (done !== null) await load();
-  return done !== null;
+const hits = ref<{ content: string }[] | null>(null);
+let memoryGeneration = 0, factRequest = 0, searchRequest = 0;
+
+function factContext() {
+  const generation = memoryGeneration;
+  const root = props.snap.workspace.root;
+  const scope: SessionScope = { sessionId: props.snap.sessionId, engineId: props.snap.engineId };
+  return { root, scope, current: () => generation === memoryGeneration };
+}
+
+async function loadFactList() {
+  if (!live.value) return;
+  const { root, scope, current } = factContext();
+  const request = ++factRequest;
+  const latest = () => current() && request === factRequest;
+  loading.value = true;
+  error.value = "";
+  try {
+    const listed = await engineCall<{ view?: { banks: Bank[] } }>("memory", { command: "view" }, root, scope);
+    if (!latest()) return;
+    if (!Array.isArray(listed?.view?.banks)) throw new Error("The selected memory backend did not return a fact list.");
+    data.value = listed;
+    const status = await engineCall("memory", { command: "status" }, root, scope).catch(() => null);
+    if (latest()) extra.value = status;
+  } catch (e) {
+    if (latest()) error.value = readable(e);
+  } finally {
+    if (latest()) loading.value = false;
+  }
+}
+
+watch(() => [props.snap.workspace.root, props.snap.engineId, props.snap.sessionId, live.value, props.which] as const, (now, before) => {
+  if (now[4] !== "memory" && before?.[4] !== "memory") return;
+  ++memoryGeneration;
+  data.value = extra.value = hits.value = null;
+  error.value = newFact.value = editing.value = editText.value = memoryQuery.value = "";
+  loading.value = newGlobal.value = false;
+  if (now[4] === "memory" && now[3]) void loadFactList();
+}, { immediate: true, flush: "sync" });
+onBeforeUnmount(() => { ++memoryGeneration; });
+watch(memoryQuery, () => { ++searchRequest; hits.value = null; }, { flush: "sync" });
+
+async function memory(command: string, what: string, { root, scope, current } = factContext()) {
+  if (!current() || !live.value) return false;
+  try {
+    await engineCall("memory", { command }, root, scope);
+    if (current()) await loadFactList();
+    return current();
+  } catch (e) {
+    if (current()) showToast(`${what}: ${readable(e)}`);
+    return false;
+  }
 }
 async function saveFact() {
-  const text = newFact.value.trim().replace(/\s+/g, " ");
+  const draft = newFact.value;
+  const text = draft.trim().replace(/\s+/g, " ");
   if (!text) return;
-  if (await memory(`save ${newGlobal.value ? "--global " : ""}${text}`, "Could not save")) newFact.value = "";
+  if (await memory(`save ${newGlobal.value ? "--global " : ""}${text}`, "Could not save") && newFact.value === draft) newFact.value = "";
 }
 async function updateFact(f: Fact) {
   const text = editText.value.trim().replace(/\s+/g, " ");
@@ -179,14 +228,22 @@ async function updateFact(f: Fact) {
   if (text && text !== f.content) await memory(`update ${f.ref} ${f.revision} ${text}`, "Could not update");
 }
 async function forgetFact(f: Fact) {
+  const context = factContext();
   if (await ask(`Forget “${f.content.slice(0, 80)}”?`, { title: "Forget fact", kind: "warning", okLabel: "Forget" }))
-    await memory(`forget ${f.ref} ${f.revision}`, "Could not forget");
+    await memory(`forget ${f.ref} ${f.revision}`, "Could not forget", context);
 }
 async function searchMemory() {
   const q = memoryQuery.value.trim();
-  if (!q) return (hits.value = null);
-  const r = await tryEngine<{ items: Fact[] }>("memory", { command: `search ${q}` }, "Search failed");
-  hits.value = r?.items ?? [];
+  if (!q) return;
+  const request = ++searchRequest;
+  const { root, scope, current } = factContext();
+  const latest = () => current() && request === searchRequest;
+  try {
+    const r = await engineCall<{ items?: { content: string }[]; entries?: { content: string }[] }>("memory", { command: `search ${q}` }, root, scope);
+    if (latest()) hits.value = r.entries ?? r.items ?? [];
+  } catch (e) {
+    if (latest()) showToast(`Search failed: ${readable(e)}`);
+  }
 }
 
 // ── Skills ──
@@ -622,11 +679,56 @@ onBeforeUnmount(() => {
 
 <template>
   <SPage :title="embedded ? '' : TITLES[which][0]" :description="embedded ? undefined : TITLES[which][1]">
-    <template v-if="live && !embedded" #actions>
+    <template v-if="live && !embedded && (which !== 'memory' || memoryView === 'facts')" #actions>
       <button class="btn btn-secondary" :disabled="loading || (which === 'skills' && !!busy)" @click="load">Refresh</button>
     </template>
 
     <SGroup v-if="!live"><div class="s-empty">{{ snap.connection.state === "preview" ? "The design preview has no engine." : "This page loads once the Dial engine is connected." }}</div></SGroup>
+    <template v-else-if="which === 'memory'">
+      <SSegmented v-model="memoryView" :options="MEMORY_VIEWS" class="memory-switcher" label="Saved memory view" />
+      <div v-show="memoryView === 'understanding'">
+        <ProjectUnderstanding :root="snap.workspace.root" :engine-id="snap.engineId" />
+      </div>
+      <template v-if="memoryView === 'facts'">
+        <SGroup v-if="error" title="Remembered facts"><div class="s-empty"><span class="bad">{{ error }}</span> <button class="btn btn-secondary" :disabled="loading" @click="load">Try again</button></div></SGroup>
+        <SGroup v-else-if="!data" title="Remembered facts"><div class="s-empty">Loading facts…</div></SGroup>
+        <template v-else>
+          <SGroup title="Remember something">
+            <form class="s-row" @submit.prevent="saveFact">
+              <input v-model="newFact" class="s-input grow" aria-label="Fact to remember" placeholder="e.g. Use pnpm, not npm, in this repo" />
+              <label class="opt"><SSwitch v-model="newGlobal" label="Remember everywhere" /> Everywhere</label>
+              <button class="btn btn-primary" :disabled="!newFact.trim()">Save</button>
+            </form>
+            <form class="s-row" @submit.prevent="searchMemory">
+              <input v-model="memoryQuery" class="s-input grow" aria-label="Search memory" placeholder="Search what Dial remembers" />
+              <button class="btn btn-secondary">Search</button>
+            </form>
+            <template v-if="extra?.facts != null" #after>
+              <p class="s-note">{{ extra.facts }} project facts · {{ extra.userFacts ?? 0 }} everywhere · auto-remember {{ extra.autoRetain }}</p>
+            </template>
+          </SGroup>
+          <SGroup v-if="hits" title="Matches">
+            <div v-if="!hits.length" class="s-empty">Nothing matches.</div>
+            <div v-for="(f, i) in hits" :key="i" class="s-row"><span class="grow text">{{ f.content }}</span></div>
+          </SGroup>
+          <SGroup v-for="b in banks" :key="b.scope" :title="b.scope === 'global' ? 'Everywhere' : 'This project'">
+            <template #aside><span class="s-muted small">{{ b.total }}</span></template>
+            <div v-if="!b.facts.length" class="s-empty">Nothing yet.</div>
+            <div v-for="f in b.facts" :key="f.ref" class="s-row">
+              <template v-if="editing === f.ref">
+                <input v-model="editText" class="s-input grow" aria-label="Edit fact" @keydown.enter="updateFact(f)" @keydown.esc.stop="editing = ''" />
+                <button class="btn btn-primary" @click="updateFact(f)">Save</button>
+              </template>
+              <template v-else>
+                <span class="grow text" @dblclick="editing = f.ref; editText = f.content">{{ f.content }}</span>
+                <button class="s-link" @click="editing = f.ref; editText = f.content">Edit</button>
+                <button class="s-link danger" @click="forgetFact(f)">Forget</button>
+              </template>
+            </div>
+          </SGroup>
+        </template>
+      </template>
+    </template>
     <SGroup v-else-if="error"><div class="s-empty"><span class="bad">{{ error }}</span> <button class="btn btn-secondary" :disabled="loading" @click="load">Try again</button></div></SGroup>
     <SGroup v-else-if="loading && !data"><div class="s-empty">Loading…</div></SGroup>
     <SGroup v-else-if="!data"><div class="s-empty">Not loaded yet. <button class="btn btn-secondary" @click="load">Load</button></div></SGroup>
@@ -669,43 +771,6 @@ onBeforeUnmount(() => {
               <tr v-for="t in tools" :key="t.tool"><td class="mono">{{ t.tool }}</td><td>{{ count(t.calls) }}</td><td>{{ count(t.error_breakdown?.command_or_check) }}</td><td>{{ count(t.error_breakdown?.execution_failure) }}</td><td>{{ count(t.error_breakdown?.unclassified) }}</td><td>{{ ((t.avg_ms ?? 0) / 1000).toFixed(1) }}s</td></tr>
             </tbody>
           </table>
-        </SGroup>
-      </template>
-
-      <!-- Memory -->
-      <template v-else-if="which === 'memory'">
-        <SGroup title="Remember something">
-          <form class="s-row" @submit.prevent="saveFact">
-            <input v-model="newFact" class="s-input grow" aria-label="Fact to remember" placeholder="e.g. Use pnpm, not npm, in this repo" />
-            <label class="opt"><SSwitch v-model="newGlobal" label="Remember everywhere" /> Everywhere</label>
-            <button class="btn btn-primary" :disabled="!newFact.trim()">Save</button>
-          </form>
-          <form class="s-row" @submit.prevent="searchMemory">
-            <input v-model="memoryQuery" class="s-input grow" aria-label="Search memory" placeholder="Search what Dial remembers" @input="!memoryQuery && (hits = null)" />
-            <button class="btn btn-secondary">Search</button>
-          </form>
-          <template v-if="extra" #after>
-            <p class="s-note">{{ extra.facts ?? 0 }} project facts · {{ extra.userFacts ?? 0 }} everywhere · auto-remember {{ extra.autoRetain }}</p>
-          </template>
-        </SGroup>
-        <SGroup v-if="hits" title="Matches">
-          <div v-if="!hits.length" class="s-empty">Nothing matches.</div>
-          <div v-for="f in hits" :key="`h${f.ref}`" class="s-row"><span class="grow text">{{ f.content }}</span></div>
-        </SGroup>
-        <SGroup v-for="b in banks" :key="b.scope" :title="b.scope === 'global' ? 'Everywhere' : 'This project'">
-          <template #aside><span class="s-muted small">{{ b.total }}</span></template>
-          <div v-if="!b.facts.length" class="s-empty">Nothing yet.</div>
-          <div v-for="f in b.facts" :key="f.ref" class="s-row">
-            <template v-if="editing === f.ref">
-              <input v-model="editText" class="s-input grow" aria-label="Edit fact" @keydown.enter="updateFact(f)" @keydown.esc.stop="editing = ''" />
-              <button class="btn btn-primary" @click="updateFact(f)">Save</button>
-            </template>
-            <template v-else>
-              <span class="grow text" @dblclick="editing = f.ref; editText = f.content">{{ f.content }}</span>
-              <button class="s-link" @click="editing = f.ref; editText = f.content">Edit</button>
-              <button class="s-link danger" @click="forgetFact(f)">Forget</button>
-            </template>
-          </div>
         </SGroup>
       </template>
 
@@ -943,6 +1008,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 /* Layout inside the shared s-* cards and rows (settings.css); controls come from there too. */
+.memory-switcher { margin-bottom: 16px; }
 .cap :deep(.s-group-head h3) { text-transform: capitalize; }
 .small { font-size: var(--text-sm); }
 .bad { color: var(--danger); }

@@ -52,7 +52,7 @@ The engine offers them as `mcp__dial_desktop__<name>`.
 | `browser_open(url)` | Load a page in the panel's active tab (address, `localhost:3000`, bare host or search), wait until that exact address has finished loading there, and return a snapshot. Fails instead of reading an older page when the panel does not navigate. |
 | `browser_snapshot()` | Headings and visible interactive elements with refs like `[3]` |
 | `browser_read()` | Address, title, selected text, visible text, console errors |
-| `browser_click(ref \| selector \| name)` | Click (pointer and mouse events, then `click`); waits for a load it starts |
+| `browser_click(ref \| selector \| name)` | Dispatch synthetic pointer and click events at the visible center of an enabled target. Refuses disabled, hidden, or covered targets; waits for a load it starts. A dispatched click is not proof of an application state change. |
 | `browser_type(target, text, clear?, submit?)` | Fill a field (works with React/Vue inputs) or editable element |
 | `browser_select(target, option)` | Choose a `<select>` option by value or text |
 | `browser_press(key)` | Page keyboard events, with in-page Tab/Shift+Tab, typing/deletion and left/right caret movement in plain text controls, up/down in single selects, and Enter/Space activation on applicable controls. Escape and keys without an implemented default send events only; native browser/OS shortcuts are not supported. |

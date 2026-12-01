@@ -70,6 +70,29 @@ fn busy_board_merges_streamed_workers_and_the_last_idle_roster() {
 }
 
 #[test]
+fn draft_status_is_bounded_and_queued_workers_cannot_be_messaged() {
+    let mut board = Board::new(SESSION.into());
+    let mut data = worker("one", "task-1", 12);
+    data["collaboration"] = json!({"queued":true,"waiting":["task-2/draft", null],"payload":"not status"});
+    let queued = board.status_view(&data).unwrap();
+    assert_eq!(queued["collaboration"], json!({"queued":true,"waiting":["task-2/draft"]}));
+    assert!(board.action(&ready(), SESSION, &[], send(&queued)).is_err());
+
+    data["status"] = json!("done");
+    data["collaboration"] = json!({"queued":false,"stale":["task-2/draft"]});
+    board.observe(&event("state_node", json!({"session_id":SESSION,"node":{
+        "kind":"worker","id":"one","result":{"data":data}
+    }})), 0);
+    let Action::Cached(rows) = board.action(&ready(), SESSION, &[], list(true)).unwrap() else {
+        panic!("busy board should read the streamed row");
+    };
+    assert_eq!(rows[0]["collaboration"], data["collaboration"]);
+    let mut capable = ready();
+    capable.raw = json!({"features":{"worker_draft_collaboration":true}});
+    assert_eq!(rpc(board.action(&capable, SESSION, &[pending("send")], list(true))), ("task_status", json!({})));
+}
+
+#[test]
 fn old_selection_cannot_message_a_resumed_worker_or_replacement_engine() {
     let ready = ready();
     let mut board = Board::new(SESSION.into());

@@ -195,8 +195,8 @@ pub fn tools() -> Value {
             "browser_click",
             "Click",
             false,
-            "Click an element: a ref from the snapshot, or a CSS selector, or a visible name. \
-             Waits for a page load the click starts.",
+            "Click an enabled element at its visible center: a snapshot ref, CSS selector, or visible name. \
+             Fails if the center is blocked or cannot be hit. Waits for a page load the click starts.",
             with_target(json!({}), &[]),
         ),
         tool(
@@ -507,21 +507,32 @@ const SNAPSHOT: &str = r#"() => {
 const CLICK: &str = r#"() => {
   const A = window.__dialAgent;
   const el = A.find(QUERY);
-  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const label = A.describe(el);
+  const disabled = (node) => node.matches(':disabled') || node.closest('button:disabled');
+  if (disabled(el)) throw new Error(`Cannot click ${label}: it is disabled`);
+  if (!A.visible(el)) throw new Error(`Cannot click ${label}: it is not visible`);
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
   const hit = document.elementFromPoint(x, y);
-  const t = hit && el.contains(hit) ? hit : el;
+  if (!hit || hit !== el && hit.contains(el)) throw new Error(`Cannot click ${label}: its center cannot be hit`);
+  if (!el.contains(hit)) throw new Error(`Cannot click ${label}: ${A.describe(hit)} covers its center`);
+  if (disabled(hit)) throw new Error(`Cannot click ${label}: the control at its center is disabled`);
   const o = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
   const p = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, o);
-  t.dispatchEvent(new PointerEvent('pointerdown', p));
-  t.dispatchEvent(new MouseEvent('mousedown', o));
+  hit.dispatchEvent(new PointerEvent('pointerdown', p));
+  hit.dispatchEvent(new MouseEvent('mousedown', o));
   if (el.focus) el.focus({ preventScroll: true });
-  t.dispatchEvent(new PointerEvent('pointerup', p));
-  t.dispatchEvent(new MouseEvent('mouseup', o));
-  t.click();
-  const covered = hit && !el.contains(hit) && !hit.contains(el) ? A.describe(hit) : null;
-  return { clicked: A.describe(el), covered };
+  hit.dispatchEvent(new PointerEvent('pointerup', p));
+  hit.dispatchEvent(new MouseEvent('mouseup', o));
+  if (!el.isConnected || !el.contains(hit) || disabled(el) || disabled(hit)) {
+    throw new Error(`Cannot complete click on ${label}: its target changed during pointer events`);
+  }
+  // SVG hit nodes do not have HTMLElement.click(). Keep their event target instead of
+  // retargeting the click to an enclosing HTML element.
+  if (typeof hit.click === 'function') hit.click();
+  else hit.dispatchEvent(new MouseEvent('click', o));
+  return label;
 }"#;
 
 const TYPE: &str = r#"() => {
@@ -1113,17 +1124,13 @@ pub fn call(app: &AppHandle, tool: &str, args: &Value) -> Result<Reply, String> 
             ensure_open(app)?;
             let script = fill(CLICK, &[("QUERY", required_target(args)?)]);
             let value = run_script(app, &script)?;
-            let mut text = format!(
-                "Clicked {}.",
-                value
-                    .get("clicked")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the element")
-            );
-            if let Some(cover) = value.get("covered").and_then(Value::as_str) {
-                text.push_str(&format!(" Note: {cover} lies on top of it."));
-            }
-            Ok(Reply::text(format!("{text} {}", settle(app, before))))
+            let clicked = value
+                .as_str()
+                .ok_or("The page did not return a click result")?;
+            Ok(Reply::text(format!(
+                "Dispatched click on {clicked}. {}",
+                settle(app, before)
+            )))
         }
         "browser_type" => {
             ensure_open(app)?;

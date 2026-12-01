@@ -715,7 +715,7 @@ export interface CliLink { engine: string; link: string; linked: boolean; manage
 export const setupApi = {
   doctor: () => invoke<DoctorReport>("doctor_report"),
   /** What setting `id` up would run; with `apply`, run it. Returns the command's output. */
-  fix: (id: string, apply: boolean) => invoke<string>("doctor_fix", { id, apply }),
+  fix: (id: string, apply: boolean, workspaceRoot?: string) => invoke<string>("doctor_fix", { id, apply, workspaceRoot }),
   accounts: (provider: string, action?: "select" | "remove", key?: string) =>
     invoke<StoredAccount[]>("auth_accounts", { provider, action: action ?? null, key: key ?? null }),
   cliLink: () => invoke<CliLink>("cli_link_status"),

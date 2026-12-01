@@ -20,7 +20,7 @@ test("a paired engine tab is a second tab on its desktop page", () => {
   assert.equal(menuEntry("engine:Memory", TABS), "memory");
   assert.equal(menuEntry("engine:Model", TABS), "engine:Model");
   assert.equal(menuEntry("memory", TABS), "memory");
-  const tabs = [{ id: "memory", label: "Remembered facts" }, { id: "engine:Memory", label: "Memory settings" }];
+  const tabs = [{ id: "memory", label: "Saved memory" }, { id: "engine:Memory", label: "Memory settings" }];
   assert.deepEqual(pairTabs("memory", TABS), tabs);
   assert.deepEqual(pairTabs("engine:Memory", TABS), tabs);
   assert.deepEqual(pairTabs("engine:Connections", TABS)?.map((t) => t.id), ["integrations", "engine:Connections"]);

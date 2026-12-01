@@ -7,6 +7,7 @@ import { engine, models, settings, settingsPage, showToast } from "../bridge";
 import { engineCall, loadModes, modes } from "../engineTools";
 import { focusComposer, ui } from "../ui";
 import { buildPickerGroups, pickerProviders, usableModels } from "../modelPicker";
+import { engineName, engineOptionLabel, isCurrentConversationModel, useConversationModelChoice } from "../conversationModelChoice";
 import { lastRequestLabel, selectedRoute, type RequestObservation } from '../setupState';
 import { normalizeArrowKey } from "../macKeys";
 import Icon from "./Icon.vue";
@@ -102,8 +103,7 @@ watch([() => ui.modelPickerOpen, () => props.snap.workspace.root, () => props.sn
   } catch { /* Older engines have no request evidence. */ }
 }, { immediate: true });
 const usable = computed(() => props.snap.connection.state === "live" || props.snap.connection.state === "preview");
-const isCurrent = (m: ModelOption) =>
-  !!current.value && m.modelId === current.value.modelId && (!current.value.provider || m.provider === current.value.provider);
+const isCurrent = (m: ModelOption) => isCurrentConversationModel(m, current.value);
 
 const cleanedModels = computed(() => usableModels(models.value, isCurrent));
 const providers = computed(() => pickerProviders(cleanedModels.value));
@@ -196,59 +196,8 @@ function close(refocus = true) {
   if (refocus) focusComposer();
 }
 
-const changingEngine = ref(false);
-const settingUpEngineLabel = ref('');
-const engineNames: Record<string, string> = {
-  auto: 'Automatic',
-  mlx: 'MLX',
-  'mlx-serve': 'MLX-Serve',
-  'vllm-mlx': 'vLLM-MLX',
-  'llama-cpp': 'llama.cpp',
-  atomic: 'Atomic Engine',
-  'ik-llama': 'ik_llama.cpp',
-  'mistral-rs': 'mistral.rs',
-  vllm: 'vLLM',
-  sglang: 'SGLang',
-  exl3: 'ExLlamaV3',
-};
-const sourceBuildEngines = new Set(['atomic', 'ik-llama']);
-
-function engineOptionLabel(
-  pin: NonNullable<ModelOption['localEngine']>,
-  id: string,
-): string {
-  const name = engineNames[id] ?? id;
-  const installed = pin.installed;
-  if (!installed) return name;
-  if (id === 'auto') {
-    const def = pin.default;
-    if (def && installed[def] === false) {
-      const verb = sourceBuildEngines.has(def) ? 'Build' : 'Download';
-      return `${name} (${verb} ${engineNames[def] ?? def})`;
-    }
-    return name;
-  }
-  if (installed[id] === false) {
-    return `${name} · ${sourceBuildEngines.has(id) ? 'Build' : 'Download'}`;
-  }
-  return name;
-}
-
-async function ensureRuntimeInstalled(
-  pin: NonNullable<ModelOption['localEngine']>,
-  choice: string,
-): Promise<boolean> {
-  const target = choice === 'auto' ? (pin.default ?? '') : choice;
-  if (!target) return true;
-  const already = pin.installed ? pin.installed[target] !== false : target !== 'atomic';
-  if (already) return true;
-  settingUpEngineLabel.value = engineNames[target] ?? target;
-  try {
-    return await engine.setupRuntime(target);
-  } finally {
-    settingUpEngineLabel.value = '';
-  }
-}
+const { choose: chooseConversationModel, changingEngine, settingUpEngineLabel, ensureRuntimeInstalled } =
+  useConversationModelChoice(() => props.snap);
 
 async function changeEngine(m: ModelOption, event: Event) {
   const select = event.target as HTMLSelectElement;
@@ -265,40 +214,14 @@ async function changeEngine(m: ModelOption, event: Event) {
     await engineCall('set_setting', { key: pin.setting, value: choice, scope: 'global' }, root);
     if (props.snap.workspace.root === root) {
       await engine.refreshModels();
-      showToast(`${m.label} will use ${engineNames[choice] ?? choice} on load.`);
+      showToast(`${m.label} will use ${engineName(choice)} on load.`);
     }
   } catch (error) { showToast(String(error)); }
   finally { changingEngine.value = false; }
 }
 
-async function choose(m: ModelOption) {
-  if (changingEngine.value) return;
-  const pin = m.local ? m.localEngine : null;
-  if (pin && props.snap.connection.state === 'live') {
-    const selected = pin.choices.includes(pin.selected) ? pin.selected : (pin.default ?? '');
-    const target = selected === 'auto' ? (pin.default ?? '') : selected;
-    if (target && pin.installed?.[target] === false) {
-      const root = props.snap.workspace.root;
-      changingEngine.value = true;
-      try {
-        if (!await ensureRuntimeInstalled(pin, selected)) return;
-        if (props.snap.workspace.root !== root) return;
-        await engine.refreshModels();
-      } catch (error) {
-        showToast(String(error));
-        return;
-      } finally {
-        changingEngine.value = false;
-      }
-    }
-  }
-  if (props.snap.turnRunning || !isCurrent(m) || m.local || m.provider === 'mlx') {
-    const snap = props.snap;
-    void engine.setModel(snap, m.provider, m.modelId).then(ok => {
-      if (ok && snap.turnRunning) showToast(`Next turn in this session: ${m.label}`);
-    });
-  }
-  close();
+function choose(m: ModelOption) {
+  void chooseConversationModel(m, close);
 }
 function think(level: string) {
   const snap = props.snap;
@@ -519,7 +442,7 @@ watch([query, filter], () => (active.value = 0));
         </div>
         <div class="more-links">
           <button class="link" @click="close(false); ui.settingsTab = 'providers'; ui.settingsOpen = true"><Icon name="globe" :size="13" /> Providers…</button>
-          <button class="link" @click="close(false); ui.settingsTab = 'library'; ui.settingsOpen = true"><Icon name="download" :size="13" /> Get models…</button>
+          <button class="link" @click="close(false); ui.modelLibrarySection = 'Language models'; ui.settingsTab = 'library'; ui.settingsOpen = true"><Icon name="download" :size="13" /> Get models…</button>
           <button class="link" title="Helper models for background work, and saved model sets" @click="close(false); ui.settingsTab = 'roles'; ui.settingsOpen = true"><Icon name="list" :size="13" /> Roles &amp; presets…</button>
         </div>
         <div class="foot">

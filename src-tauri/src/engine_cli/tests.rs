@@ -55,6 +55,27 @@ fn ids_cannot_smuggle_flags_or_shell_text() {
 }
 
 #[test]
+fn doctor_accepts_only_valid_embedding_model_ids_in_its_setup_namespace() {
+    for id in [
+        "embeddings",
+        "embeddings:embeddinggemma",
+        "embeddings:org/model:0.6b",
+    ] {
+        assert!(valid_doctor_id(id), "{id}");
+    }
+    for id in [
+        "other:org/model",
+        "embeddings:",
+        "embeddings:-bad",
+        "embeddings:bad;cmd",
+        "embeddings:a b",
+    ] {
+        assert!(!valid_doctor_id(id), "{id}");
+    }
+    assert!(!valid_doctor_id(&format!("embeddings:{}", "a".repeat(129))));
+}
+
+#[test]
 fn accounts_mark_the_active_one_and_skip_sentences() {
     let list = parse_accounts("* work  Work Person\n  home\n");
     assert_eq!(list.len(), 2);

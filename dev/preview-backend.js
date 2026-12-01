@@ -255,6 +255,21 @@ export async function startPreview() {
           throw new Error('Review the demo update first.');
         }
         const fixtures = {
+          project_understanding: {
+            coverage_partial: true, indexed_files: 8, saved_findings: 1,
+            synthesis: { status: 'model observations; source and dependency freshness checked, semantics unverified', partial: true, indexed_files: 8, supplied_files: 3,
+              sections: [
+                { id: 'limiter', kind: 'component', title: 'Request rate limiter', summary: 'The router checks a per-client token bucket before running authenticated handlers.', status: 'fresh', source_status: 'unchanged', sources: [{ path: 'src/server/limiter.rs', digest: 'demo-limiter' }] },
+                { id: 'router', kind: 'entry_point', title: 'HTTP routing', summary: 'The shared router wires the limiter into the API routes.', status: 'stale', source_status: 'changed', sources: [{ path: 'src/server/router.rs', digest: 'demo-router' }] },
+              ], unknowns: ['Do background requests share the same quota?'],
+            },
+            findings: [{ topic: 'Rate limiter tests', summary: 'Tests can inject a clock to avoid timing-dependent failures.', status: 'unchecked', source_status: 'fresh', behavior_status: 'unverified', sources: [{ path: 'tests/limiter.rs', digest: 'demo-tests' }] }],
+            files: ['src/server/limiter.rs', 'src/server/router.rs', 'src/server/auth.rs', 'src/main.rs', 'src/lib.rs', 'tests/limiter.rs', 'tests/router.rs', 'Cargo.toml'].map((path, i) => ({ path, outline: i === 0 ? 'struct TokenBucket\nfn take' : '', status: i === 1 ? 'stale' : 'fresh' })),
+          },
+          memory: args.params?.command === 'view' ? { view: { banks: [
+            { scope: 'project', total: 1, facts: [{ ref: '1', revision: 1, content: 'Use the fake clock in rate-limiter tests.' }] },
+            { scope: 'global', total: 0, facts: [] },
+          ] } } : args.params?.command?.startsWith('search ') ? { entries: [{ content: 'Use the fake clock in rate-limiter tests.' }].filter(f => f.content.toLowerCase().includes(args.params.command.slice(7).toLowerCase())) } : { backend: 'provenance', active: true },
           training_status: { format: args.params?.model === 'demo/gguf' ? 'gguf' : 'mlx', gguf_file: args.params?.model === 'demo/gguf' ? '/models/example.gguf' : null, unavailable: args.params?.model === 'demo/gguf' ? 'GGUF weights cannot be trained in place. Prepare a separate checkpoint or choose the matching MLX source weights.' : null, enabled: true, compute_paused: false, paused: false, minimum: 24, validation_minimum: 1, verified_turns: 4, approved_snapshots: 12, job: null, version: null },
           stats: { report: { by_tool: [
             { tool: 'bash', calls: 20, avg_ms: 300, error_breakdown: { command_or_check: 3, execution_failure: 1, unclassified: 0 } },

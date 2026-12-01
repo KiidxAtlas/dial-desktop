@@ -84,8 +84,8 @@ const DESKTOP: { title: string; pages: PageInfo[] }[] = [
     // One "Models" entry: providers, the library, roles and image generation are tabs on it.
     pages: [
       { id: "providers", label: "Providers", icon: "globe", about: "Sign in to a model provider or configure an API key.", words: "models login sign in out account authentication credentials api key token subscription hosted setup anthropic openai" },
-      { id: "library", label: "Model library", icon: "brain", about: "Download language and image models for local use.", words: "models download image generation diffusion hugging face local delete mlx gguf cache" },
-      { id: "roles", label: "Roles & presets", icon: "list", about: "Which model handles which job, and saved setups to switch between.", words: "models role preset profile embedding thinking helper model" },
+      { id: "library", label: "Model library", icon: "brain", about: "Discover and select chat, image, embedding, and decision models.", words: "models download language chat image generation diffusion embedding embeddings semantic memory decision judge laya typesafe roles ollama hugging face local delete mlx gguf cache" },
+      { id: "roles", label: "Roles & presets", icon: "list", about: "Which model handles which job, and saved setups to switch between.", words: "models role preset profile chat image embedding decision judge laya thinking helper model" },
       { id: "images", label: "Image generation", icon: "image", about: "Which model makes images, and how it renders them.", words: "models image picture flux diffusion steps seed lora strength size quality moderation edit background mlx serve stable" },
       { id: "training", label: "LoRA training", icon: "activity", about: "Train a local adapter from approved examples, then test it against the base model.", words: "models fine tune finetune dataset learn lora mlx gguf adapter training" },
     ],

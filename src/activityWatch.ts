@@ -3,6 +3,8 @@ export interface WatchWorker {
   id: string; watchToken: string; name?: string; status: string; agent?: string; role?: string; model?: string;
   phase?: string; health?: string; steps?: number; tools?: number; started_ms?: number;
   task?: string; result?: string;
+  collaboration?: { queued?: boolean; waiting?: string[]; blocked?: string[]; stale?: string[] };
+  waiting_for_outputs?: boolean;
 }
 export interface WatchPeer {
   id: string; summary: string; phase: string; scopes: string[]; model: string; overlapping: string[];
@@ -25,8 +27,26 @@ export function resolveRecipient(selected: WatchTarget, workers: WatchWorker[], 
   return null;
 }
 
+export function workerQueued(row: Pick<WatchWorker, 'collaboration' | 'waiting_for_outputs'>): boolean {
+  return row.collaboration?.queued === true || row.waiting_for_outputs === true;
+}
+
+export function workerStatus(row: Pick<WatchWorker, 'status' | 'collaboration' | 'waiting_for_outputs'>): string {
+  if (row.collaboration?.blocked?.length && row.status === 'incomplete') return 'blocked';
+  if (row.collaboration?.stale?.length) return 'stale';
+  return workerQueued(row) ? 'queued' : row.status;
+}
+
+export function workerDraftDetail(row: Pick<WatchWorker, 'collaboration'>): string {
+  const draft = row.collaboration;
+  if (draft?.blocked?.length) return `Blocked inputs: ${draft.blocked.join(', ')}`;
+  if (draft?.stale?.length) return `Stale inputs: ${draft.stale.join(', ')}`;
+  if (draft?.waiting?.length) return `Waiting for drafts: ${draft.waiting.join(', ')}`;
+  return '';
+}
+
 export function canAddress(target: WatchTarget): boolean {
-  return target.kind === 'worker' ? !!target.row.watchToken && /^task-[1-9][0-9]*$/.test(target.row.id) && target.row.status === 'running'
+  return target.kind === 'worker' ? !!target.row.watchToken && /^task-[1-9][0-9]*$/.test(target.row.id) && target.row.status === 'running' && !workerQueued(target.row)
     : /^[0-9a-f]{32}$/i.test(target.row.id);
 }
 

@@ -12,8 +12,13 @@ engine are released separately; the engine's notes are in its own
 - **Investigate this recording** prepares an editable prompt after you attach a screen recording.
   It asks for a timestamped timeline, clickable sampled frames when available, and a focused check
   that separates what the sources show from a possible explanation.
+- Worker Activity and `/workers` show queued draft dependencies and stale worker results. Queued
+  workers stay visible without offering a message action before they launch.
 
 ### Settings
+- **Memory** now includes a searchable view of saved project understanding alongside remembered facts.
+  The view shows architecture sections, findings, source paths, and freshness without running a model.
+  `/understanding` also displays synthesized sections and their source status.
 - **Runtime updates:** **Update all** no longer fails the runtimes that follow an earlier install;
   each one is reviewed again just before its turn, and a plan that changed is shown for a new
   confirmation. Progress, results and the restart prompt survive leaving the page and are cleared
@@ -27,6 +32,8 @@ engine are released separately; the engine's notes are in its own
   repository's size. Switching from Images to Language with a query runs one search.
   The GGUF picker labels the largest file estimated to fit and shows a smaller eligible option
   with its download size and estimated memory.
+- **Embedding models** in the Model library shows available embedders and suggested Ollama
+  models that you can download and assign without changing your chat model.
 
 ### Fixed
 - An engine that lacks a method is recognised again, so image settings, integrations, computer

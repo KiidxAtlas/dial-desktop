@@ -815,8 +815,23 @@ fn reset_setting(
 /// Re-read the saved settings and apply them to the session, after several `set_setting` writes
 /// made through `engine_call` (roles, presets) so the session rebuilds once.
 #[tauri::command]
-fn apply_saved_settings(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
+fn apply_saved_settings(
+    app: AppHandle,
+    shared: State<'_, Shared>,
+    workspace_root: Option<String>,
+    expect_session: Option<SessionScope>,
+) -> Result<(), String> {
     let mut inner = shared.lock();
+    if let Some(scope) = &expect_session {
+        let root = workspace_root.as_deref()
+            .ok_or("A scoped settings apply must name its workspace")?;
+        check_scope(&inner, root, scope).map_err(|e| e.to_string())?;
+    }
+    if let Some(root) = workspace_root
+        && inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root.as_str())
+    {
+        return Err("The open workspace changed before settings could be applied".into());
+    }
     let tab = inner.tabs.active_mut();
     let commands = tab.saved_settings();
     dispatch(&app, tab.engine.as_ref(), commands);
@@ -1079,9 +1094,24 @@ async fn doctor_report(shared: State<'_, Shared>) -> Result<crate::engine_cli::D
 
 /// `dial doctor --fix <id>`: what the setup would run, or with `apply` the setup itself.
 #[tauri::command]
-async fn doctor_fix(webview: tauri::Webview, shared: State<'_, Shared>, id: String, apply: bool) -> Result<String, String> {
+async fn doctor_fix(
+    webview: tauri::Webview,
+    shared: State<'_, Shared>,
+    id: String,
+    apply: bool,
+    workspace_root: Option<String>,
+) -> Result<String, String> {
     main_only(&webview, "set up capabilities")?;
-    let (program, cwd) = (engine_program(&shared)?, cli_cwd(&shared));
+    let cwd = if let Some(root) = workspace_root {
+        let current = shared.root()?;
+        if current != Path::new(&root) {
+            return Err("The open workspace changed; review setup again".into());
+        }
+        Some(current)
+    } else {
+        cli_cwd(&shared)
+    };
+    let program = engine_program(&shared)?;
     tauri::async_runtime::spawn_blocking(move || crate::engine_cli::doctor_fix(&program, cwd.as_deref(), &id, apply))
         .await
         .map_err(|error| error.to_string())?
@@ -1451,6 +1481,7 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("reset_setting", 20),
     ("extension_action", 180),
     ("list_models", 60),
+    ("set_role_model", 20),
     ("image_settings", 20),
     // Slash commands typed with their arguments (see `src/commandRunner.ts`).
     ("state", 20),
@@ -1513,8 +1544,29 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("research_action", 3600),
 ];
 
+fn engine_call_policy(method: &str, scoped: bool) -> Result<(&'static str, u64), String> {
+    let &(method, secs) = ENGINE_CALLS.iter().find(|(name, _)| *name == method)
+        .ok_or_else(|| format!("Dial Desktop does not call `{method}`"))?;
+    if matches!(method, "side_thread" | "runtime_update" | "set_role_model") && !scoped {
+        return Err(format!("`{method}` must name the session it was requested in"));
+    }
+    Ok((method, secs))
+}
+
+#[cfg(test)]
+mod engine_call_tests {
+    use super::engine_call_policy;
+
+    #[test]
+    fn role_assignment_is_allowed_only_from_a_scoped_desktop_call() {
+        assert!(engine_call_policy("set_role_model", true).is_ok());
+        assert!(engine_call_policy("set_role_model", false).is_err());
+        assert!(engine_call_policy("auth_code", true).is_err());
+    }
+}
+
 /// Call one allowed engine method in the open project and return its result. `expect_session` names
-/// the session the call belongs to; `side_thread` must name one, so it can never reach another session.
+/// the originating session; session-scoped methods require one before dispatch.
 #[tauri::command]
 async fn engine_call(
     shared: State<'_, Shared>,
@@ -1523,18 +1575,12 @@ async fn engine_call(
     params: Option<serde_json::Value>,
     expect_session: Option<SessionScope>,
 ) -> Result<serde_json::Value, engine::RpcFailure> {
-    let &(method, secs) = ENGINE_CALLS
-        .iter()
-        .find(|(name, _)| *name == method)
-        .ok_or_else(|| format!("Dial Desktop does not call `{method}`"))?;
-    if matches!(method, "side_thread" | "runtime_update") && expect_session.is_none() {
-        return Err(format!("`{method}` must name the session it was requested in").into());
-    }
+    let (method, secs) = engine_call_policy(&method, expect_session.is_some())?;
     let params = params.unwrap_or_else(|| serde_json::json!({}));
     let reply = workspace_rpc_scoped(&shared, &workspace_root, expect_session.as_ref(), method, params)?;
-    let result = if method == "runtime_update" {
-        // The settings store records the reply in its originating scope. Once dispatched, changing
-        // the viewed conversation cannot redirect an install, and must not hide its outcome.
+    let result = if matches!(method, "runtime_update" | "set_role_model") {
+        // These writes stay in the scope chosen at dispatch. Switching tabs cannot redirect
+        // them or obscure their outcome; a later settings apply has its own scope check.
         rpc_reply_coded(reply, Some(Duration::from_secs(secs))).await?
     } else {
         let result = rpc_reply(reply, Some(Duration::from_secs(secs))).await?;

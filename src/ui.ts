@@ -63,6 +63,8 @@ export type SettingsTab =
   | "permissions"
   | "integrations";
 
+export const MODEL_LIBRARY_SECTIONS = ["Language models", "Image models", "Embedding models", "Decision models"] as const;
+
 export const ui = reactive({
   /** Bumped to move keyboard focus to the composer. */
   focusComposer: 0,
@@ -88,6 +90,7 @@ export const ui = reactive({
   settingsOpen: false,
   /** The Desktop tab to open settings on (`updates`), or `""` for the usual first tab. */
   settingsTab: "" as SettingsTab,
+  modelLibrarySection: "Language models" as (typeof MODEL_LIBRARY_SECTIONS)[number],
   /** The saved type (`savedTypes`) shown in place of the transcript while open, by id. */
   typeOpen: null as string | null,
   /** With a type open: the type itself, or its own conversation. */

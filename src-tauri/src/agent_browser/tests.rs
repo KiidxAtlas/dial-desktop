@@ -131,6 +131,97 @@ fn outcomes_are_unwrapped() {
     assert!(parse_outcome("").unwrap_err().contains("syntax"));
 }
 
+// Run with: cargo test --lib click_respects_webkit_actionability -- --ignored
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Swift and a local macOS WebKit session; uses an isolated, windowless page"]
+fn click_respects_webkit_actionability() {
+    use std::process::Stdio;
+
+    let button = r#"<button id="target">Run action</button>"#;
+    let cover = r#"<div aria-label="Overlay" style="position:fixed;inset:0"></div>"#;
+    let cases = [
+        ("disabled and covered", format!(r#"<button id="target" disabled>Run action</button>{cover}"#), json!({"selector":"#target"}), Some("disabled"), json!([])),
+        ("disabled with a hit-testable child", r#"<button id="target" disabled><span>Run action</span></button>"#.into(), json!({"ref":1}), Some("disabled"), json!([])),
+        ("selector targets a child of a disabled button", r#"<button id="target" disabled><span>Run action</span></button>"#.into(), json!({"selector":"#target span"}), Some("disabled"), json!([])),
+        ("disabled by fieldset", format!("<fieldset disabled>{button}</fieldset>"), json!({"name":"Run action"}), Some("disabled"), json!([])),
+        ("covered but enabled", format!("{button}{cover}"), json!({"selector":"#target"}), Some("Overlay"), json!([])),
+        ("hidden", format!("<div hidden>{button}</div>"), json!({"selector":"#target"}), Some("visible"), json!([])),
+        ("ignores pointer input", format!(r#"<div style="pointer-events:none">{button}</div>"#), json!({"selector":"#target"}), Some("hit"), json!([])),
+        ("disabled by a pointerdown handler", r#"<button id="target" onpointerdown="this.disabled = true">Run action</button>"#.into(), json!({"selector":"#target"}), Some("changed during pointer events"), json!(["pointerdown:BUTTON"])),
+        ("enabled button with a hit-testable child", r#"<button id="target"><span>Run action</span></button>"#.into(), json!({"ref":1}), None, json!(["pointerdown:SPAN", "click:SPAN"])),
+        ("SVG hit inside a button", r#"<button id="target" aria-label="Graphic button"><svg width="30" height="30"><rect width="30" height="30"/></svg></button>"#.into(), json!({"name":"Graphic button"}), None, json!(["pointerdown:rect", "click:rect"])),
+        ("selector targets an SVG shape directly", r#"<svg width="30" height="30"><rect id="target" tabindex="0" width="30" height="30"/></svg>"#.into(), json!({"selector":"#target"}), None, json!(["pointerdown:rect", "click:rect"])),
+        ("scroll to an off-screen checkbox", r#"<style>html { scroll-behavior: smooth }</style><div style="height:2000px"></div><input id="target" aria-label="Check item" type="checkbox">"#.into(), json!({"name":"Check item"}), None, json!(["pointerdown:INPUT", "click:INPUT"])),
+    ];
+    let snapshot = action(&SNAPSHOT.replace("LIMIT", &SNAPSHOT_LIMIT.to_string()));
+    let mut script = String::from("(() => { const results = [];");
+    for (_, html, args, _, _) in &cases {
+        let script_click = action(&fill(CLICK, &[("QUERY", required_target(args).unwrap())]));
+        script.push_str(&format!(
+            r#"document.body.innerHTML = {};
+            window.scrollTo(0, 0);
+            eval({});
+            {{
+                const target = document.querySelector('#target');
+                const events = [];
+                for (const type of ['pointerdown', 'click']) {{
+                    document.body.addEventListener(type, e => events.push(type + ':' + e.target.tagName), {{once: true}});
+                }}
+                const outcome = eval({});
+                results.push({{ outcome, events, focused: document.activeElement === target, checked: !!target.checked }});
+                // Discard observers too, so a rejected click cannot leak into another case.
+                document.body.replaceWith(document.createElement('body'));
+            }}"#,
+            json!(html), json!(snapshot), json!(script_click),
+        ));
+    }
+    script.push_str("return JSON.stringify(results); })()");
+
+    let mut child = Command::new("swift")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/agent_browser/click_fixture.swift"
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the disposable WebKit fixture");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(results.len(), cases.len());
+    for ((name, _, _, reason, events), result) in cases.into_iter().zip(results) {
+        let outcome = parse_outcome(result["outcome"].as_str().unwrap());
+        if let Some(reason) = reason {
+            assert!(
+                matches!(&outcome, Err(error) if error.contains(reason)),
+                "{name}: {outcome:?}"
+            );
+        } else {
+            assert!(outcome.is_ok(), "{name}: {outcome:?}");
+        }
+        assert_eq!(result["events"], events, "{name}");
+        assert_eq!(result["focused"], json!(reason.is_none()), "{name}");
+        assert_eq!(
+            result["checked"],
+            json!(name == "scroll to an off-screen checkbox"),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn snapshots_read_as_text() {
     let text = format_snapshot(&json!({

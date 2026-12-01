@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import { activityWatchApi, showToast } from '../bridge';
-import { canAddress, checkPeerReceipt, checkWorkerReceipt, MESSAGE_LIMIT, messageTooLong, resolveRecipient, type WatchPeer, type WatchTarget, type WatchWorker } from '../activityWatch';
+import { canAddress, checkPeerReceipt, checkWorkerReceipt, MESSAGE_LIMIT, messageTooLong, resolveRecipient, workerDraftDetail, workerQueued, workerStatus, type WatchPeer, type WatchTarget, type WatchWorker } from '../activityWatch';
 import { paneError } from '../paneErrors';
 import { openTaskTerminal } from '../commandRunner';
 import Icon from './Icon.vue';
@@ -104,8 +104,8 @@ async function send() {
       <template v-if="kind === 'worker'">
         <p v-if="!rosterError && !workers.length">{{ firstLoad ? 'Loading workers…' : 'No workers in this session.' }}</p>
         <button v-for="w in workers" :key="w.id" class="row" :disabled="!!rosterError" @click="inspect({ kind: 'worker', row: w }, $event)">
-          <span class="row-label"><b>{{ w.name || w.id }}</b><small>{{ w.id }}<template v-if="w.phase && w.phase !== w.status"> · {{ w.phase }}</template></small></span>
-          <span class="pill">{{ w.status }}</span><Icon name="chevronRight" :size="12" />
+          <span class="row-label"><b>{{ w.name || w.id }}</b><small>{{ w.id }}<template v-if="workerDraftDetail(w) || (w.phase && w.phase !== workerStatus(w))"> · {{ workerDraftDetail(w) || w.phase }}</template></small></span>
+          <span class="pill">{{ workerStatus(w) }}</span><Icon name="chevronRight" :size="12" />
         </button>
       </template>
       <template v-else>
@@ -124,7 +124,8 @@ async function send() {
       <button ref="backButton" class="back" :disabled="sending" @click="back"><Icon name="chevronLeft" :size="12" /> All {{ group }}</button>
       <b>{{ label(detail) }}</b><small class="mono">{{ detail.row.id }}</small>
       <template v-if="detail.kind === 'worker'">
-        <p>{{ [detail.row.status, detail.row.phase !== detail.row.status && detail.row.phase, detail.row.role || detail.row.agent, detail.row.model].filter(Boolean).join(' · ') }}<template v-if="detail.row.steps != null"> · {{ detail.row.steps }} steps</template></p>
+        <p>{{ [workerStatus(detail.row), detail.row.phase !== workerStatus(detail.row) && detail.row.phase, detail.row.role || detail.row.agent, detail.row.model].filter(Boolean).join(' · ') }}<template v-if="detail.row.steps != null"> · {{ detail.row.steps }} steps</template></p>
+        <p v-if="workerDraftDetail(detail.row)" role="status">{{ workerDraftDetail(detail.row) }}</p>
         <div v-if="detail.row.task"><h3>Assignment</h3><p class="block">{{ detail.row.task }}</p></div>
         <details v-if="detail.row.result"><summary>Worker result</summary><p class="block">{{ detail.row.result }}</p></details>
       </template>
@@ -134,6 +135,7 @@ async function send() {
       </template>
       <p v-if="rosterError" role="status">{{ rosterError }} Refresh before sending.</p>
       <p v-else-if="!current" role="status">This recipient is no longer available. Go back to select a recipient.</p>
+      <p v-else-if="current.kind === 'worker' && workerQueued(current.row)">This worker cannot receive messages until it starts.</p>
       <p v-else-if="!canAddress(current)">This {{ detail.kind }} is read only.</p>
       <form v-if="(current && canAddress(current)) || draft" @submit.prevent="send">
         <label for="watch-draft">Message {{ detail.kind === 'worker' ? 'worker' : 'peer session' }}</label>

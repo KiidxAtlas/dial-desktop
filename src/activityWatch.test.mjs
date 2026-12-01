@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canAddress, checkPeerReceipt, checkWorkerReceipt, messageTooLong, resolveRecipient } from './activityWatch.ts';
+import { canAddress, checkPeerReceipt, checkWorkerReceipt, messageTooLong, resolveRecipient, workerStatus } from './activityWatch.ts';
 
 const worker = { id: 'task-2', watchToken: 'original-engine', name: 'Review', status: 'running', started_ms: 10 };
 const session = 'a'.repeat(32), peer = { id: 'b'.repeat(32), summary: 'Review' };
@@ -27,6 +27,15 @@ test('only a single worker, or an exact peer id, can be addressed; cap UTF-8 not
   assert.equal(canAddress({ kind: 'peer', row: peer }), true);
   assert.equal(messageTooLong('🖋'.repeat(1024)), false);
   assert.equal(messageTooLong('🖋'.repeat(1024) + 'a'), true);
+});
+
+test('draft queues are not message recipients and stale results take precedence over completion', () => {
+  assert.equal(workerStatus(worker), 'running');
+  const waiting = { ...worker, collaboration: { queued: true, waiting: ['task-1/draft'] } };
+  assert.equal(workerStatus(waiting), 'queued');
+  assert.equal(canAddress({ kind: 'worker', row: waiting }), false);
+  assert.equal(workerStatus({ ...worker, status: 'incomplete', collaboration: { blocked: ['task-1/draft'], stale: ['task-1/draft'] } }), 'blocked');
+  assert.equal(workerStatus({ ...worker, status: 'done', collaboration: { stale: ['task-1/draft'] } }), 'stale');
 });
 
 test('success requires this recipient’s explicit queued receipt; refusal and ambiguous results are not success', () => {

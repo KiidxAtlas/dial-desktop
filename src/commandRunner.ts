@@ -17,7 +17,9 @@ import { ui, type SettingsTab } from "./ui";
 import { saveSchedule, typedSchedule } from "./schedules";
 import { collabView, contextView, costView, statusView } from "./commandViews";
 import type { OpenSnapshot } from "./types";
+import type { ProjectUnderstandingReport } from "./projectUnderstanding";
 import { undoText } from "./undoReport";
+import { workerDraftDetail, workerStatus } from "./activityWatch";
 
 // ── The command panel ─────────────────────────────────────────────────────────
 
@@ -504,16 +506,22 @@ export function shareView() {
 export function understandingView(query = "", root?: string) {
   ui.settingsOpen = false;
   const work = root
-    ? () => engineCall<any>("project_understanding", query ? { query } : {}, root)
-    : () => setupApi.report<any>("understanding", { target: query || undefined });
+    ? () => engineCall<ProjectUnderstandingReport>("project_understanding", query ? { query } : {}, root)
+    : () => setupApi.report<ProjectUnderstandingReport | string>("understanding", { target: query || undefined });
   return sheet(query ? `Understanding · ${query}` : "How this project fits together", work, (r) => {
     if (typeof r === "string") return { text: r };
-    const a = r.architecture ?? {};
-    const lines = [a.summary, r.indexed_files != null ? `${r.indexed_files} files indexed · ${r.saved_findings ?? 0} saved findings${r.coverage_partial ? " · partial" : ""}` : ""].filter(Boolean);
+    const a = r.architecture;
+    const lines = [a?.summary, `${r.indexed_files} files indexed · ${r.saved_findings} saved findings${r.coverage_partial ? " · partial" : ""}`].filter(Boolean);
+    const term = query.trim().toLowerCase();
+    const sourcePaths = (entry: { sources?: { path: string }[] }) => (entry.sources ?? []).map(s => s.path).join(", ");
+    const detail = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join(" · ");
+    const sections = r.synthesis?.sections ?? [];
     const rows: ResultRow[] = [
-      ...(a.components ?? []).slice(0, 40).map((c: any) => ({ title: c.name ?? c.path ?? String(c), detail: [c.path, c.responsibility ?? c.summary].filter((x: unknown) => typeof x === "string" && x).join(" · ") || undefined })),
-      ...(r.findings ?? []).slice(0, 40).map((f: any) => ({ title: f.title ?? f.summary ?? f.text ?? "Finding", detail: [f.path, f.detail ?? f.body].filter((x: unknown) => typeof x === "string" && x).join(" · ") || undefined })),
-      ...(a.gaps ?? []).map((g: string) => ({ title: "Not known yet", detail: g })),
+      ...sections.filter(s => !term || term === "architecture" || `${s.title} ${s.summary} ${sourcePaths(s)}`.toLowerCase().includes(term))
+        .slice(0, 40).map(s => ({ title: s.title, detail: detail(s.status, sourcePaths(s), s.summary, s.invalidation_reason) })),
+      ...(r.findings ?? []).slice(0, 40).map(f => ({ title: f.topic, detail: detail(f.status, sourcePaths(f), f.summary) })),
+      ...(a?.components ?? []).slice(0, 40).map(c => ({ title: c.area, detail: detail(c.status, c.representative_files.join(", ")) })),
+      ...(a?.gaps ?? []).map(g => ({ title: "Not known yet", detail: g })),
     ];
     if (r.synthesis?.status === "missing") rows.push({ title: "Build the understanding", detail: "Dial reads the project and records how it fits together. This runs the model.", actions: [{ label: "Build", run: () => { commandResult.value = null; runInTerminal("/understanding build"); } }] });
     return { text: lines.join("\n"), rows };
@@ -593,8 +601,8 @@ function workerRows() {
     if (!list.length) return { text: "No workers in this session. Start one with /worker <task>; it works alongside the main conversation." };
     return {
       rows: list.map((w) => ({
-        title: `${w.name || w.id} · ${w.status ?? "unknown"}`,
-        detail: [w.id, w.agent, w.model, typeof w.task === "string" ? w.task.slice(0, 140) : ""].filter(Boolean).join(" · "),
+        title: `${w.name || w.id} · ${workerStatus({ ...w, status: w.status ?? "unknown" })}`,
+        detail: [w.id, w.agent, w.model, workerDraftDetail(w), typeof w.task === "string" ? w.task.slice(0, 140) : ""].filter(Boolean).join(" · "),
         actions: w.id && (w.status === "running" || w.status === "queued")
           ? [{
               label: "Cancel",
