@@ -507,9 +507,9 @@ fn linked_nested_worktrees_show_deletions_and_untracked_files() {
 
 #[test]
 fn revert_discards_changes_inside_the_workspace_only() {
-    let root = Scratch::new("revert");
+    let root = Scratch::new("revert project 日本語");
     git_ok(&root.0, &["init", "-q"]);
-    fs::write(root.0.join("a.txt"), "one\n").unwrap();
+    fs::write(root.0.join("a.txt"), b"one\r\n").unwrap();
     fs::write(root.0.join("gone.txt"), "kept\n").unwrap();
     git_ok(&root.0, &["add", "."]);
     git_ok(&root.0, &["commit", "-qm", "init"]);
@@ -518,7 +518,7 @@ fn revert_discards_changes_inside_the_workspace_only() {
     fs::write(root.0.join("a.txt"), "two\n").unwrap();
     git_ok(&root.0, &["add", "a.txt"]);
     revert(&root.0, "a.txt").unwrap();
-    assert_eq!(fs::read_to_string(root.0.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read(root.0.join("a.txt")).unwrap(), b"one\r\n");
     // Deletion can be in the index or only the worktree. Hunk undo touches just the latter.
     for staged in [false, true] {
         fs::remove_file(root.0.join("gone.txt")).unwrap();

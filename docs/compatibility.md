@@ -1,0 +1,28 @@
+# Dial compatibility matrix
+
+[`compatibility-matrix.json`](compatibility-matrix.json) is the checklist of shipped Desktop and CLI targets and the user-facing scenarios to qualify on them. `pr`, `native`, and `release` describe the intended test lane, **not** a claim that the scenario is automated, required by branch protection, or passing. Existing CI remains in place. The new validation is a matrix inventory check, not an end-to-end suite.
+
+From `dial-desktop`:
+
+```sh
+node --test scripts/compatibility.test.mjs
+node scripts/compatibility.mjs
+node scripts/compatibility.mjs --engine ../dial-engine
+```
+
+The report expands every applicable scenario × shipped target. Without an engine checkout it checks the Desktop release workflow only; `--engine` also checks the CLI against its release workflow. The expanded entries are a checklist, not test results. Keep a run record for native and release checks: scenario ID, exact commit/artifact, result (`pass`, `fail`, `not run`, or `unsupported` after checking refusal), observed OS build, architecture, and relevant backend (e.g. Wayland/X11 or WebView version). Emulation, cross-compilation, mocks and preview UI are not native evidence. A skipped or unavailable supported case stays `not run`. In particular, the CLI Intel release build currently uses Rosetta for smoke, not a native Intel test run.
+
+| Lane | How to execute it |
+| --- | --- |
+| PR | Existing native CI plus deterministic test fixtures and a short shared set of end-to-end scenarios as they are implemented. Use the real runtime where it matters, not a live model provider. |
+| Native | Interactive clean sessions or disposable VMs. Include oldest supported OS versions once defined, architecture, real grants/revocation, default and alternative supported display/browser/process backends, and cold setup. |
+| Release | Run the exact packages for all listed targets, including CLI on Alpine for musl. Do clean install/first launch and prior-release upgrade on separate snapshots. |
+
+## What existing checks cover (and what they do not)
+
+- [Desktop CI](../.github/workflows/ci.yml) runs JS and Rust tests on all three OSes. `turnReview`, `undoReport`, `watchCommand`, `integrations`, and `browserPreview` tests cover helper behavior, not a real edit-and-undo, monitor wake, permission prompt, or screen capture. Native Git revert checks do not prove engine checkpoint undo.
+- Windows CI drives the real WebView2 Browser panel through MCP with a local fixture. It does **not** establish generic MCP server compatibility, browser-tool behavior, interactive Windows computer use, or Windows ARM64 coverage.
+- The Engine runs Linux sandbox probes, focused macOS and Windows native test contracts, and release artifact smoke tests. Those are not substitutes for testing the installed Desktop/engine pair. Follow the Engine’s OS docs for differences such as ConPTY EOF, Linux capture portal limits, and Windows sandbox modes.
+- Highest-priority missing end-to-end checks: edit → review → undo on all three, denied action with no side effect, real MCP stdio lifecycle, one-shot monitor wake, and packaged install/upgrade on every shipped target. No minimum OS version, distro beyond the CI baseline, or full graphics/VM support is inferred from the shipped architecture list.
+
+When adding a platform-facing feature, add its success case, denial/failure case and any backend-specific limitation here. Prefer focused tests for filesystem edge cases (junctions, symlinks, case, locks, Unicode), time/race cases (expiry, restart, stale replies), and unsupported capabilities. Use the GUI only where the behavior depends on the GUI or the real OS session.

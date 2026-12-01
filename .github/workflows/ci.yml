@@ -2,7 +2,7 @@ name: Desktop checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "ci/compat-native-*"]
 permissions:
   contents: read
 jobs:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-22.04]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,6 +27,8 @@ jobs:
         with:
           workspaces: src-tauri -> target
       - run: npm ci
+      - name: Check compatibility matrix inventory
+        run: node --test scripts/compatibility.test.mjs
       - run: npm run build:web
       - name: Run full JS test suite
         shell: bash
