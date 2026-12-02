@@ -80,7 +80,27 @@ test("editing keeps keys the form does not show and drops cleared optional ones"
   const edit = endpointForm("lab", saved);
   assert.deepEqual(edit, { id: "lab", label: "Lab", baseUrl: "http://gpu.example.com/v1", protocol: "bedrock", apiKeyEnv: "LAB_KEY", allowInsecure: true });
   assert.equal(endpointForm("lab", { label: "lab", base_url: "x" }).label, "", "a label equal to the id reads as unset");
-  assert.deepEqual(editedTable(saved, { ...edit, baseUrl: "https://gpu.example.com/v2/", apiKeyEnv: " ", allowInsecure: false }), {
+  assert.deepEqual(editedTable(saved, { ...edit, baseUrl: "https://gpu.example.com/v2/", apiKeyEnv: " ", allowInsecure: false }, "global"), {
     label: "Lab", base_url: "https://gpu.example.com/v2", protocol: "bedrock", headers: { "x-team": "ml" },
   });
+});
+
+test("editing a layered endpoint never copies inherited settings into the saved layer", () => {
+  const saved = {
+    base_url: "https://global.example/v1", label: "Project label", protocol: "responses",
+    allow_insecure: true, headers: { "X-Global": "inherited", "X-Project": "owned" },
+  };
+  const sources = { base_url: "global", label: "project", protocol: "global", allow_insecure: "global", "headers.X-Global": "global", "headers.X-Project": "project" };
+  const form = endpointForm("lab", saved);
+  assert.deepEqual(editedTable(saved, form, "project", sources), null, "unchanged edits must not write");
+  assert.deepEqual(editedTable(saved, { ...form, label: "New label", allowInsecure: false }, "project", sources), {
+    label: "New label", allow_insecure: false, headers: { "X-Project": "owned" },
+  });
+});
+
+test("an edit never writes a redacted placeholder or clears an inherited credential", () => {
+  const saved = { label: "Lab", base_url: "https://global.example/v1", api_key_env: "LAB_KEY", headers: { authorization: "<redacted>" } };
+  const edit = endpointForm("lab", saved);
+  assert.throws(() => editedTable(saved, { ...edit, label: "Changed" }, "global"), /hidden/);
+  assert.throws(() => editedTable(saved, { ...edit, apiKeyEnv: "" }, "project", { label: "project", api_key_env: "global", base_url: "global", "headers.authorization": "global" }), /inherited/);
 });

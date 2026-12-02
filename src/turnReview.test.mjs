@@ -85,3 +85,34 @@ test("the file count says how many files no longer differ, matching the Changes 
   const [receipts] = turnReviews(entries, false).get(3);
   assert.equal(turnFilesLabel(receipts, 1), "2 file changes recorded · 1 no longer differs · tool receipts only");
 });
+
+for (const [platform, root, sep] of [
+  ['macOS', '/Users/Test/日本語 project', '/'],
+  ['Linux', '/home/test/日本語 project', '/'],
+  ['Windows', 'C:\\Users\\Test\\日本語 project', '\\'],
+  ['Windows UNC', '\\\\host\\share\\日本語 project', '\\'],
+]) {
+  test(`${platform}: tracked review attaches only in-workspace tool receipts`, () => {
+    const suffix = `${sep}nested${sep}notes.txt`;
+    const inside = tool('inside', { changedPaths: [root + suffix], output: { caption: 'result', text: 'notes.txt (+2 -1)' } });
+    const outside = edit('outside', `${root}-old${suffix}`, 'notes.txt (+80)');
+    const tracking = { 0: { paths: ['nested/notes.txt', 'nested/notes.txt', 'new.txt'], incomplete: null } };
+    const [review] = turnReviews([user, inside, outside, answer], false, tracking, root + sep).get(3);
+    assert.deepEqual(review.files.map(({ path, calls }) => [path, calls.map(({ tool }) => tool.key)]), [
+      ['nested/notes.txt', ['inside']], ['new.txt', []],
+    ]);
+    assert.deepEqual(turnSummary(review).files, [
+      { path: 'nested/notes.txt', added: 2, removed: 1 }, { path: 'new.txt', added: null, removed: null },
+    ]);
+  });
+}
+
+test('identical file rows with a replaced checkpoint invalidate the prior review', () => {
+  const entries = [user, edit('edit', '/p/note.txt', 'note.txt (+1)'), answer];
+  const review = changeset => turnReviews(entries, false, { 0: { paths: ['note.txt'], incomplete: null, changeset } }, '/p');
+  const old = review('old-checkpoint');
+  assert.equal(keepReviews(old, review('old-checkpoint')).get(2), old.get(2));
+  const updated = keepReviews(old, review('replacement')).get(2);
+  assert.notEqual(updated, old.get(2));
+  assert.equal(updated[0].tracking.changeset, 'replacement');
+});

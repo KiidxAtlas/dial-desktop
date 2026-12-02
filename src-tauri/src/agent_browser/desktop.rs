@@ -214,22 +214,23 @@ pub fn call(app: &AppHandle, tool: &str, args: &Value) -> Result<Reply, String> 
             )))
         }
         "desktop_settings" => {
-            let view = crate::app::agent_settings(app, SETTINGS_WAIT)?;
+            let (view, _, _) = crate::app::agent_settings(app, SETTINGS_WAIT)?;
             Ok(Reply::text(list_settings(&view.settings, args)))
         }
         "desktop_set_setting" => {
             let key = string_arg(args, "key")?.trim();
-            let view = crate::app::agent_settings(app, SETTINGS_WAIT)?;
+            let (view, root, session) = crate::app::agent_settings(app, SETTINGS_WAIT)?;
             let reset = args.get("reset").and_then(Value::as_bool) == Some(true);
             let (scope, value) = plan_change(&view.settings, key, args, reset)?;
-            crate::app::agent_save_setting(app, key, value.clone(), scope)?;
+            let write_scope = if scope == "global" { crate::engine::SettingScope::Global } else { crate::engine::SettingScope::Project };
+            crate::app::agent_save_setting(app, key, value.clone(), write_scope, &root, &session)?;
             let what = match &value {
                 Some(value) => format!("Set {key} to {value} ({scope})"),
                 None => format!("Reset {key} to its default ({scope})"),
             };
             let _ = frontend(app, "notice", &json!({"text": format!("Dial: {what}")}));
             Ok(Reply::text(format!(
-                "{what}. Read it back with desktop_settings to confirm the engine applied it."
+                "{what} in saved settings. Runtime changes are applied between turns."
             )))
         }
         other => Err(format!("Unknown tool `{other}`")),

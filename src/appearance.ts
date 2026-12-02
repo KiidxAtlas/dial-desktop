@@ -2,59 +2,25 @@
 // whether answers draw interactive cards and diagrams. Kept in localStorage like the background,
 // not in engine settings.
 
-import { reactive, watch } from "vue";
+import { reactive, ref, watch } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-export type Theme = "system" | "light" | "dark";
+import { appearancePreference, resolveTheme, systemThemeQuery, ZOOM_STEPS } from "./appearancePrefs";
 
-export interface AppearancePrefs {
-  theme: Theme;
-  /** Webview zoom; 1 is 100%. */
-  zoom: number;
-  /** Draw `dial-app` blocks as interactive cards; off shows their JSON. */
-  cards: boolean;
-  /** Draw `mermaid` blocks as diagrams and charts; off shows their source. */
-  diagrams: boolean;
-}
+export { ZOOM_STEPS, type Theme } from "./appearancePrefs";
 
-const KEY = "dial.appearance";
-export const ZOOM_STEPS = [0.8, 0.9, 1, 1.1, 1.2, 1.35, 1.5];
-const DEFAULTS: AppearancePrefs = { theme: "system", zoom: 1, cards: true, diagrams: true };
+export const appearance = reactive(appearancePreference.read());
+const darkQuery = systemThemeQuery();
+const systemDark = ref(darkQuery?.matches ?? true);
 
-/** Read stored prefs, falling back field by field on anything unexpected. */
-export function parseAppearance(raw: string | null): AppearancePrefs {
-  try {
-    const value = raw ? JSON.parse(raw) : {};
-    const theme: Theme = ["system", "light", "dark"].includes(value?.theme) ? value.theme : DEFAULTS.theme;
-    const zoom = ZOOM_STEPS.includes(value?.zoom) ? value.zoom : DEFAULTS.zoom;
-    const flag = (key: "cards" | "diagrams") => (typeof value?.[key] === "boolean" ? value[key] : DEFAULTS[key]);
-    return { theme, zoom, cards: flag("cards"), diagrams: flag("diagrams") };
-  } catch {
-    return { ...DEFAULTS };
-  }
-}
-
-function stored(): string | null {
-  try {
-    return localStorage.getItem(KEY);
-  } catch {
-    return null;
-  }
-}
-
-export const appearance = reactive<AppearancePrefs>(parseAppearance(stored()));
-
-const darkQuery = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
-
-/** The theme in effect once "system" is resolved. */
+/** The theme in effect once "system" is resolved. Reactive for canvas-based controls. */
 export function resolvedTheme(): "light" | "dark" {
-  if (appearance.theme !== "system") return appearance.theme;
-  return darkQuery && !darkQuery.matches ? "light" : "dark";
+  return resolveTheme(appearance.theme, systemDark.value);
 }
 
-function applyTheme() {
-  document.documentElement.dataset.theme = resolvedTheme();
+function applyTheme(theme: "light" | "dark") {
+  document.documentElement.dataset.theme = theme;
 }
 
 function applyZoom() {
@@ -86,21 +52,16 @@ export function zoomBy(step: -1 | 0 | 1) {
 
 /** Apply the stored appearance and keep the window in step with later changes. */
 export function startAppearance() {
-  applyTheme();
+  watch(resolvedTheme, applyTheme, { immediate: true, flush: "sync" });
   if (appearance.zoom !== 1) applyZoom();
   reportAnswerStyle();
-  darkQuery?.addEventListener("change", applyTheme);
+  darkQuery?.addEventListener("change", () => { systemDark.value = darkQuery.matches; });
   watch(
     () => ({ ...appearance }),
     (now, before) => {
-      if (now.theme !== before.theme) applyTheme();
       if (now.zoom !== before.zoom) applyZoom();
       if (now.cards !== before.cards || now.diagrams !== before.diagrams) reportAnswerStyle();
-      try {
-        localStorage.setItem(KEY, JSON.stringify(now));
-      } catch {
-        // Private storage may be unavailable; the choice still holds for this run.
-      }
+      appearancePreference.write(now);
     },
   );
 }

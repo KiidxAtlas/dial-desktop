@@ -200,15 +200,19 @@
 }
 .s-note {
   margin: 8px 4px 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.5;
   color: var(--text-faint);
+}
+.s-note.s-note-error {
+  color: var(--danger);
+  white-space: pre-wrap;
 }
 
 /* Controls */
 .s-input,
 .s-select {
-  height: 30px;
+  height: var(--control-height);
   min-width: 0;
   padding: 0 10px;
   border: 1px solid var(--border-strong);

@@ -20,7 +20,7 @@ import { engineCall, engineCommands, loadEngineCommands } from "../engineTools";
 import { matchSlash, slashCommands, type SlashCommand } from "../slashCommands";
 import { runTyped, typedCommand } from "../commandRunner";
 import CommandPanel from "./CommandPanel.vue";
-import { editQueued, enqueuePrompt, markTurnAborted, queueFor, removeQueued, sendQueuedNext } from "../queue";
+import { editQueued, enqueuePrompt, queueFor, removeQueued, sendQueuedNext, stopTurn } from "../queue";
 import { addToPrompt, mention } from "../workspace";
 import { isLegacyFunctionKey, normalizeArrowKey, sanitizeEditable } from "../macKeys";
 import { inTerminal } from "../keysGuard";
@@ -267,11 +267,13 @@ async function send() {
   focus();
   let accepted = false;
   try {
-    const scope = { workspaceRoot: props.snap.workspace.root, sessionId: props.snap.sessionId, typeId: typeIdFor(props.snap.sessionId), identityId: activeIdentityId(props.snap.workspace.root, props.snap.sessionId) };
+    const snap = props.snap;
+    const scope = { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, engineId: snap.engineId, typeId: typeIdFor(snap.sessionId), identityId: activeIdentityId(snap.workspace.root, snap.sessionId) };
     if (starting.value) {
-      const sessionId = await startupDestination(props.snap, () => ui.typeOpen ? null : snapshot.value, lifetime.signal);
-      if (!sessionId) { showToast('Startup prompt was not sent. It is still in its draft.'); return; }
-      accepted = await engine.send(text, attached, { ...scope, sessionId, typeId: typeIdFor(sessionId), identityId: activeIdentityId(props.snap.workspace.root, sessionId) ?? scope.identityId });
+      const destination = await startupDestination(snap, () => ui.typeOpen ? null : snapshot.value, lifetime.signal);
+      if (!destination) { showToast('Startup prompt was not sent. It is still in its draft.'); return; }
+      const { sessionId, engineId } = destination;
+      accepted = await engine.send(text, attached, { ...scope, sessionId, engineId, typeId: typeIdFor(sessionId), identityId: activeIdentityId(scope.workspaceRoot, sessionId) ?? scope.identityId });
       return;
     }
     // In an open type, a prompt or steer goes to the type's own conversation.
@@ -428,9 +430,33 @@ watch(() => draft.value.text, (text) => {
 });
 watch(draft, () => (historyAt.value = -1));
 
-/** Requests the engine grants for this one request only: "always"/"project" would count as a denial. */
+/** Use structured scopes first. Older engines append the same details as text. */
+const scopes = computed(() => {
+  const request = approval.value;
+  if (!request) return null;
+  if (request.preview) return request.preview;
+  const tail = request.summary.trimEnd().split("\n");
+  const take = (prefix: string) => tail.at(-1)?.startsWith(prefix) ? tail.pop()!.slice(prefix.length) : null;
+  const unavailableReason = take("Reusable approval unavailable: ");
+  const project = take("Project: ");
+  const session = take("Session: ");
+  return { project, session, unavailableReason };
+});
 const ONE_TIME_TOOLS = new Set(["request_directory", "request_sensitive_directory", "batch"]);
-const oneTime = computed(() => !!approval.value && ONE_TIME_TOOLS.has(approval.value.tool));
+const oneTime = computed(() => {
+  const request = approval.value;
+  const scope = scopes.value;
+  return !request || !scope || ONE_TIME_TOOLS.has(request.tool) || (!scope.session && !scope.project);
+});
+const grantScope = computed(() => (scopes.value?.project ?? scopes.value?.session)?.split(" Lifetime:")[0]);
+const approvalSummary = computed(() => {
+  const request = approval.value;
+  if (!request?.preview) return request?.summary;
+  const { session, project, unavailableReason } = request.preview;
+  const suffix = [session && `Session: ${session}`, project && `Project: ${project}`,
+    unavailableReason && `Reusable approval unavailable: ${unavailableReason}`].filter(Boolean).join("\n");
+  return suffix && request.summary.endsWith(`\n${suffix}`) ? request.summary.slice(0, -suffix.length - 1) : request.summary;
+});
 /** The folder a directory request names, from its "Canonical directory:" line. */
 const requestedFolder = computed(() => {
   if (!approval.value?.tool.includes("directory")) return null;
@@ -440,14 +466,15 @@ function decide(decision: Decision) {
   if (!approval.value) return;
   const answeredByKey = !!allowButton.value?.closest(".approval")?.contains(document.activeElement);
   // Never send a reusable answer the engine would read as "no".
-  engine.approve(approval.value.approvalId, oneTime.value && decision !== "deny" ? "allow" : decision);
+  void engine.approve(props.snap, approval.value.approvalId, oneTime.value && decision !== "deny" ? "allow" : decision);
   // The card goes away with its buttons; keep the keyboard in the composer.
   if (answeredByKey && props.snap.approvals.length <= 1) focus();
 }
 /** Allow every waiting request once (none "always"): the list above names them. */
 function allowAll() {
   const answeredByKey = !!allowButton.value?.closest(".approval")?.contains(document.activeElement);
-  for (const each of props.snap.approvals) engine.approve(each.approvalId, "allow");
+  const snap = props.snap;
+  for (const each of snap.approvals) void engine.approve(snap, each.approvalId, "allow");
   if (answeredByKey) focus();
 }
 /** Plain words for what a request lets Dial do; tools not listed keep their own name. */
@@ -457,14 +484,22 @@ const TOOL_ACTIONS: Record<string, string> = {
   web: "use the web", fetch: "fetch a web page", web_search: "search the web", batch: "run several tools at once",
 };
 const approvalAction = computed(() => (approval.value ? TOOL_ACTIONS[approval.value.tool.toLowerCase()] ?? null : null));
-/** The lasting answers sit in a menu, so the card shows one clear yes and one clear no. Each one
- *  names what it keeps allowing, so the rule is visible before it is made. */
-function scopeMenu(event: MouseEvent) {
-  const what = approval.value?.tool ?? "this tool";
-  openMenu(event, [
-    { label: `Always allow ${what} in this project`, run: () => decide("project") },
-    { label: `Always allow ${what} everywhere`, run: () => decide("always") },
-  ], event.currentTarget as HTMLElement);
+const scopeTarget = ref<{ id: string; root: string; session: string | null } | null>(null);
+const scopeOpen = computed(() => scopeTarget.value !== null &&
+  scopeTarget.value.id === approval.value?.approvalId &&
+  scopeTarget.value.root === props.snap.workspace.root && scopeTarget.value.session === props.snap.sessionId && !oneTime.value);
+watch([approval, () => props.snap.workspace.root, () => props.snap.sessionId], ([current], [previous]) => {
+  if (current?.approvalId !== previous?.approvalId || !scopeOpen.value) scopeTarget.value = null;
+}, { flush: "sync" });
+function toggleScope() {
+  const request = approval.value;
+  if (!request || oneTime.value) return;
+  scopeTarget.value = scopeOpen.value ? null : { id: request.approvalId, root: props.snap.workspace.root, session: props.snap.sessionId };
+}
+function remember(decision: "project" | "always") {
+  if (!scopeOpen.value || !(decision === "project" ? scopes.value?.project : scopes.value?.session)) return;
+  scopeTarget.value = null;
+  decide(decision);
 }
 /** While a turn runs: the note goes now by default; queueing and independent workers wait in this menu. */
 function noteMenu(event: MouseEvent) {
@@ -534,7 +569,9 @@ onMounted(focus);
             <span v-else-if="approvalAction">Allow Dial to <strong>{{ approvalAction }}</strong>? <span class="tool-id mono">{{ approval.tool }}</span></span>
             <span v-else>Allow <strong>{{ approval.tool }}</strong>?</span>
           </div>
-          <pre v-if="approval.summary" class="summary">{{ approval.summary }}</pre>
+          <pre v-if="approvalSummary" class="summary">{{ approvalSummary }}</pre>
+          <p v-if="!oneTime && grantScope" class="once-note">Remembering applies to: {{ grantScope }}</p>
+          <p v-else-if="approval.preview?.unavailableReason" class="once-note">{{ approval.preview.unavailableReason }}</p>
           <!-- One counter for the rest of the queue; opening it lists them. -->
           <details v-if="snap.approvals.length > 1" class="waiting">
             <summary>{{ snap.approvals.length - 1 }} more waiting</summary>
@@ -545,27 +582,31 @@ onMounted(focus);
             </ol>
           </details>
           <div class="actions">
-            <button ref="allowButton" class="btn btn-primary" title="Allow this request (Enter while the button has focus)" @click="decide('allow')">{{ oneTime ? "Allow" : "Allow once" }}<kbd class="key" aria-hidden="true">↩</kbd></button>
+            <button ref="allowButton" class="btn btn-primary" title="Allow this request (Enter while the button has focus)" @click="decide('allow')">Allow once<kbd class="key" aria-hidden="true">↩</kbd></button>
             <button v-if="snap.approvals.length > 1" class="btn btn-secondary" :title="`Allow each of the ${snap.approvals.length} waiting requests once`" @click="allowAll">
               Allow all {{ snap.approvals.length }} once
             </button>
             <button
               v-if="!oneTime"
               class="btn btn-secondary"
-              title="Keep allowing this kind of call, in this project or everywhere"
-              aria-haspopup="menu"
-              @click="scopeMenu"
+              title="Choose how long to remember permission for matching requests"
+              :aria-expanded="scopeOpen"
+              @click="toggleScope"
             >
-              Always allow…
+              Remember permission…
             </button>
-            <span v-else class="once-note">Applies to this request only</span>
+            <span v-else-if="!approval.preview?.unavailableReason" class="once-note">Applies to this request only</span>
             <button class="btn btn-danger deny" :title="`Deny this request (${denyKey})`" :aria-keyshortcuts="mac ? 'Meta+Backspace' : 'Control+Backspace'" @click="decide('deny')">Deny<kbd class="key" aria-hidden="true">{{ denyKey }}</kbd></button>
+          </div>
+          <div v-if="scopeOpen" class="actions scope-options" aria-label="Remember permission">
+            <button v-if="scopes?.project" class="btn btn-secondary" @click="remember('project')">Remember for this project <small>Saved until revoked</small></button>
+            <button v-if="scopes?.session" class="btn btn-secondary" @click="remember('always')">Remember for this session <small>Not saved</small></button>
           </div>
         </section>
       </Transition>
 
       <Transition name="pop">
-        <QuestionCard v-if="snap.question" :key="snap.question.id" :question="snap.question" />
+        <QuestionCard v-if="snap.question" :key="`${snap.engineId}:${snap.question.id}`" :snap="snap" :question="snap.question" />
       </Transition>
       <section v-if="queue.items.length" class="queue card" aria-label="Follow-up queue">
         <strong>{{ queue.paused ? 'Queue paused' : 'Queued follow-ups' }}</strong>
@@ -682,10 +723,10 @@ onMounted(focus);
             :key="JSON.stringify([snap.workspace.root, snap.sessionId, snap.model?.modelId, snap.model?.provider])"
             :context="snap.context"
             :live="snap.connection.state === 'live'"
-            :turn-running="snap.turnRunning"
+            :snap="snap"
             :can-compact="canCompact(snap)"
             :local="snap.model?.local ?? false"
-            @compact="engine.compact()"
+            @compact="engine.compact(snap)"
           />
           <button
             v-if="snap.voice.phase === 'off' && snap.connection.state === 'live' && !(snap.turnRunning && steering)"
@@ -697,7 +738,7 @@ onMounted(focus);
           >
             <Icon name="mic" :size="16" />
           </button>
-          <button v-if="snap.turnRunning" class="send stop" title="Stop the running turn (Esc)" aria-label="Stop the running turn" @click.stop="markTurnAborted(snap); engine.abort()">
+          <button v-if="snap.turnRunning" class="send stop" title="Stop the running turn (Esc)" aria-label="Stop the running turn" @click.stop="stopTurn(snap)">
             <Icon name="stop" :size="14" />
           </button>
           <span v-if="snap.turnRunning && steering" class="split">
@@ -881,6 +922,8 @@ onMounted(focus);
   margin-top: 10px;
   flex-wrap: wrap;
 }
+.scope-options .btn { flex-wrap: wrap; text-align: left; }
+.scope-options small { color: var(--text-faint); }
 /* Right-aligned on whichever line it lands, so a wrapped Deny doesn't sit under Allow. */
 .actions .deny {
   margin-left: auto;

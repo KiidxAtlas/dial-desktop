@@ -37,9 +37,37 @@ export function readable(error: unknown): string {
 /** Whether an error means the running engine is too old to serve the method called. */
 export { engineTooOld } from "./integrations";
 
-/** Apply settings saved through `engineCall` to the running session (one rebuild). */
+/** Schedule an apply of saved settings to the running session; not an apply receipt. */
 export async function applySaved(workspaceRoot?: string, expectSession?: SessionScope) {
-  await invoke("apply_saved_settings", { workspaceRoot, ...(expectSession ? { expectSession } : {}) });
+  const accepted = await invoke<unknown>("apply_saved_settings", { workspaceRoot, ...(expectSession ? { expectSession } : {}) });
+  if (accepted !== true) throw new Error("Dial did not confirm scheduling a reload");
+}
+
+export type SettingsApply = "applied" | "queued" | "unconfirmed";
+
+/** Apply to the original session. A scheduled reload or a page refresh is not confirmation. */
+export async function applySettingsChange(destination: import("./types").OpenSnapshot): Promise<SettingsApply> {
+  const root = destination.workspace.root;
+  const scope = { engineId: destination.engineId, sessionId: destination.sessionId };
+  try {
+    if (!destination.turnRunning) {
+      const reply = await engineCall("apply_settings", {}, root, scope);
+      return reply?.applied === "live" || reply?.applied === "rebuild" ? "applied" : "unconfirmed";
+    }
+  } catch (error) {
+    // A turn can start after the UI captures the destination. Never retry a lost reply.
+    if (!error || typeof error !== "object" || !("code" in error) || error.code !== "busy") return "unconfirmed";
+  }
+  try {
+    await applySaved(root, scope);
+    return "queued";
+  } catch {
+    return "unconfirmed";
+  }
+}
+
+export function settingsApplyNote(outcome: SettingsApply) {
+  return outcome === "queued" ? " A reload was scheduled." : outcome === "unconfirmed" ? " Dial could not confirm a reload." : "";
 }
 
 // ── Slash commands ────────────────────────────────────────────────────────────

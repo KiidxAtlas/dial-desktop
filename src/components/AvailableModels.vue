@@ -5,10 +5,12 @@ import { isCurrentConversationModel, useConversationModelChoice } from "../conve
 import { readable } from "../engineTools";
 import { discoverImageModels } from "../imageModelDiscovery";
 import { imageModelLabel, type ImageRoute, type RoleModel } from "../imageModels";
+import { legacyInventoryNotice, readInventory, roleOptionLabel, roleSelectable, verifyModelRole, withReadiness } from "../roleInventory";
+import ModelReadiness from "./ModelReadiness.vue";
 import { buildPickerGroups, usableModels } from "../modelPicker";
 import { assignListedRole } from "../roles";
 import { typeSessionOnScreen } from "../savedTypes";
-import type { OpenSnapshot } from "../types";
+import type { ModelOption, OpenSnapshot } from "../types";
 import { ui } from "../ui";
 
 const props = defineProps<{ kind: 'chat' | 'image'; inventoryRevision?: number }>();
@@ -24,6 +26,10 @@ const chatSession = computed(() => {
   return snap;
 });
 const { choose, changingEngine, settingUpEngineLabel } = useConversationModelChoice(() => mounted ? chatSession.value : null);
+type ChatRow = RoleModel & { sources?: string[]; context_window?: number; reasoning?: boolean; vision?: boolean; local_engine?: ModelOption['localEngine'] };
+const chatInventory = ref<ChatRow[] | null>(null);
+const notice = ref('');
+const verifying = ref('');
 const imageRows = ref<RoleModel[]>([]);
 const imageRoute = ref<ImageRoute | null>(null);
 const query = ref('');
@@ -48,9 +54,16 @@ async function load(refresh = false) {
         imageRows.value = result.rows;
         imageRoute.value = result.route;
         error.value = result.warning;
+        notice.value = result.notice;
       }
-    } else if (!await (refresh ? engine.refreshModels() : engine.discoverModels()) && stillHere() && !image.value) {
-      error.value = 'Could not request chat model discovery.';
+    } else {
+      const rows = await readInventory<ChatRow>(snap.workspace.root, 'chat', refresh);
+      if (!stillHere()) return;
+      chatInventory.value = rows?.filter(row => !!row.role_readiness?.chat) ?? null;
+      notice.value = rows ? '' : legacyInventoryNotice;
+      if (!rows && !await (refresh ? engine.refreshModels() : engine.discoverModels()) && stillHere()) {
+        error.value = 'Could not request chat model discovery.';
+      }
     }
   } catch (e) {
     if (stillHere()) error.value = readable(e);
@@ -65,20 +78,21 @@ onMounted(() => {
     () => props.kind,
     () => live.value?.workspace.root,
     () => live.value?.engineId,
+    () => live.value?.sessionId,
     () => props.inventoryRevision,
-  ], ([kind, root, engineId], [oldKind, oldRoot, oldEngineId]) => {
-    if (kind !== oldKind || root !== oldRoot || engineId !== oldEngineId) {
+  ], ([kind, root, engineId, sessionId], [oldKind, oldRoot, oldEngineId, oldSessionId]) => {
+    if (kind !== oldKind || root !== oldRoot || engineId !== oldEngineId || sessionId !== oldSessionId) {
       ++loadVersion;
       loading.value = false;
       error.value = '';
+      notice.value = '';
+      chatInventory.value = null;
       query.value = '';
       selection.value = '';
       imageRows.value = [];
       imageRoute.value = null;
     }
-    // The parent refreshes the native chat list when a download or removal changes inventory.
-    // The image list is a separate RPC; reread its cache on the same notification.
-    if (root && (kind === 'image' || kind !== oldKind || root !== oldRoot || engineId !== oldEngineId)) void load();
+    if (root) void load();
   }, { immediate: true });
 });
 onBeforeUnmount(() => { mounted = false; ++loadVersion; });
@@ -86,7 +100,15 @@ watch(() => chatSession.value?.sessionId, () => { selection.value = ''; });
 
 const key = (provider: string, id: string) => `${provider}\u0000${id}`;
 const isCurrent = (row: (typeof models.value)[number]) => isCurrentConversationModel(row, chatSession.value?.model);
-const chatModels = computed(() => usableModels(models.value, isCurrent));
+const chatModels = computed(() => chatInventory.value === null ? usableModels(models.value, isCurrent) : chatInventory.value.map((row): ModelOption => ({
+  provider: row.provider, modelId: row.model_id, label: row.label || row.model_id,
+  contextWindow: row.context_window ?? null, reasoning: row.reasoning ?? false,
+  vision: row.role_readiness?.chat?.capabilities?.vision ?? row.vision ?? false,
+  configured: row.sources?.some(s => s === 'main' || s === 'favorite' || s.startsWith('role:') || s.startsWith('profile:')) ?? false,
+  listed: row.sources?.includes('listing'), local: row.sources?.includes('local') ?? false,
+  catalogOnly: row.sources?.length ? row.sources.every(s => s === 'catalog') : false,
+  localEngine: row.local_engine, roleReadiness: row.role_readiness,
+})));
 const chatGroups = computed(() => buildPickerGroups(chatModels.value, {
   query: query.value, filter: 'all', inlineLimit: Infinity, isCurrent,
 }));
@@ -102,9 +124,39 @@ const imageGroups = computed(() => {
   }
   return [...groups].sort(([a], [b]) => a.localeCompare(b));
 });
+const chatByKey = computed(() => new Map(chatInventory.value?.map(row => [key(row.provider, row.model_id), row])));
+const chatWire = (id: string) => chatByKey.value.get(id);
 const groups = computed(() => image.value
-  ? imageGroups.value.map(([title, rows]) => ({ title, choices: rows.map(row => ({ key: key(row.provider, row.model_id), label: imageModelLabel(row) })) }))
-  : chatGroups.value.map(({ title, rows }) => ({ title, choices: rows.map(row => ({ key: key(row.provider, row.modelId), label: `${row.label} · ${row.provider}` })) })));
+  ? imageGroups.value.map(([title, rows]) => ({ title, choices: rows.map(row => ({ key: key(row.provider, row.model_id), label: roleOptionLabel(row, 'image', imageModelLabel(row)), disabled: !roleSelectable(row, 'image') })) }))
+  : chatGroups.value.map(({ title, rows }) => ({ title, choices: rows.map(row => {
+    const id = key(row.provider, row.modelId);
+    const wire = chatWire(id);
+    const label = `${row.label} · ${row.provider}`;
+    return { key: id, label: wire ? roleOptionLabel(wire, 'chat', label) : label, disabled: wire ? !roleSelectable(wire, 'chat') : false };
+  }) })));
+const selectedReady = computed(() => groups.value.some(group => group.choices.some(row => row.key === selection.value && !row.disabled)));
+const statusRows = computed(() => (image.value ? imageGroups.value.flatMap(([, rows]) => rows)
+  : chatGroups.value.flatMap(group => group.rows.flatMap(row => chatWire(key(row.provider, row.modelId)) ?? [])))
+  .filter(row => row.role_readiness?.[name.value] || row.setup_hint));
+
+async function verify(row: RoleModel) {
+  const snap = live.value;
+  if (!snap || loading.value || busy.value || verifying.value || snap.turnRunning) return;
+  const role = name.value;
+  const id = loadVersion;
+  verifying.value = key(row.provider, row.model_id);
+  error.value = '';
+  try {
+    const result = await verifyModelRole(role, row, snap.workspace.root);
+    if (!result || !mounted || id !== loadVersion) return;
+    if (role === 'image') imageRows.value = withReadiness(imageRows.value, row, role, result);
+    else if (chatInventory.value) chatInventory.value = withReadiness(chatInventory.value, row, role, result);
+  } catch (e) {
+    if (mounted && id === loadVersion) error.value = readable(e);
+  } finally {
+    verifying.value = '';
+  }
+}
 watch(groups, list => {
   if (!list.some(group => group.choices.some(row => row.key === selection.value))) selection.value = '';
 });
@@ -117,7 +169,7 @@ const hasModels = computed(() => image.value ? imageRows.value.length > 0 : chat
 const canSelect = computed(() => image.value ? !!live.value : !!chatSession.value);
 
 async function useSelected() {
-  if (!selection.value || !canSelect.value || busy.value || loading.value) return;
+  if (!selectedReady.value || !canSelect.value || busy.value || loading.value || verifying.value) return;
   if (!image.value) {
     const row = chatGroups.value.flatMap(group => group.rows).find(row => key(row.provider, row.modelId) === selection.value);
     if (row) await choose(row);
@@ -140,7 +192,7 @@ async function useSelected() {
   <section class="available-models" :aria-label="`Available ${name} models`">
     <div class="heading">
       <h3>Available {{ name }} models</h3>
-      <button v-if="live" class="btn btn-secondary" type="button" :aria-label="`Refresh ${name} models`" :disabled="loading || busy" @click="load(true)">
+      <button v-if="live" class="btn btn-secondary" type="button" :aria-label="`Refresh ${name} models`" :disabled="loading || busy || !!verifying" @click="load(true)">
         {{ loading ? 'Checking…' : 'Refresh' }}
       </button>
     </div>
@@ -149,23 +201,34 @@ async function useSelected() {
       <p v-if="image">{{ currentImage ? `Image role: ${currentImage}` : 'No image role assigned. Choose a model to use it for image generation.' }}</p>
       <p v-else-if="!chatSession">Open a conversation to select its chat model.</p>
       <p v-else>{{ chatSession.model?.label ? `Current chat model: ${chatSession.model.label}. ` : '' }}{{ chatSession.turnRunning ? 'Your choice applies to the next turn.' : 'Your choice applies to this conversation only.' }}</p>
+      <p v-if="notice">{{ notice }}</p>
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-if="loading" role="status">{{ image ? 'Checking the image model catalog…' : 'Requesting chat model discovery…' }}</p>
       <p v-else-if="!hasModels && !error">No {{ name }} models listed yet. Start a configured provider or download a model below, then click Refresh.</p>
       <template v-if="hasModels">
         <div class="controls">
           <input v-model="query" :aria-label="`Filter available ${name} models`" :placeholder="`Filter ${name} models…`" />
-          <select v-model="selection" :aria-label="`Available ${name} model`" :disabled="!canSelect || loading || busy || !groups.length">
+          <select v-model="selection" :aria-label="`Available ${name} model`" :disabled="!canSelect || loading || busy || !!verifying || !groups.length">
             <option value="" disabled>Choose a model…</option>
             <optgroup v-for="group in groups" :key="group.title" :label="group.title">
-              <option v-for="row in group.choices" :key="row.key" :value="row.key">{{ row.label }}</option>
+              <option v-for="row in group.choices" :key="row.key" :value="row.key" :disabled="row.disabled">{{ row.label }}</option>
             </optgroup>
           </select>
-          <button class="btn btn-secondary" type="button" :disabled="!selection || !canSelect || loading || busy" @click="useSelected">
+          <button class="btn btn-secondary" type="button" :disabled="!selectedReady || !canSelect || loading || busy || !!verifying" @click="useSelected">
             {{ settingUpEngineLabel ? `Setting up ${settingUpEngineLabel}…` : busy ? 'Applying…' : image ? 'Use for images' : 'Use in this chat' }}
           </button>
         </div>
         <p v-if="!groups.length">No available {{ name }} models match.</p>
+        <details v-if="statusRows.length" class="status-list">
+          <summary>{{ image ? 'Image' : 'Chat' }} model status</summary>
+          <ul>
+            <li v-for="row in statusRows" :key="key(row.provider, row.model_id)">
+              <strong>{{ row.label || row.model_id }}</strong> · {{ row.provider_label ?? row.provider }}
+              <ModelReadiness :model="row" :role="name" :disabled="busy || loading || !!verifying || !!live?.turnRunning"
+                :verifying="verifying === key(row.provider, row.model_id)" @verify="verify(row)" />
+            </li>
+          </ul>
+        </details>
       </template>
     </template>
   </section>
@@ -188,4 +251,8 @@ input, select {
 }
 input { flex: 1 1 140px; }
 select { flex: 2 1 210px; }
+.status-list { min-width: 0; overflow-wrap: anywhere; }
+.status-list summary { color: var(--text-muted); cursor: pointer; }
+.status-list ul { list-style: none; padding: 0; margin: 6px 0 0; max-height: 16rem; overflow: auto; }
+.status-list li { padding: 6px 0; border-top: 1px solid var(--border); }
 </style>

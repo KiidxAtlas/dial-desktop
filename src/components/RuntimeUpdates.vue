@@ -4,7 +4,7 @@
 // The state belongs to the workspace and session it was made in and lives in runtimeUpdateStore.ts,
 // so an update that is running when this page closes is still shown, with its result, on return.
 import { computed, onMounted, ref, watch } from 'vue';
-import { engine, snapshot } from '../bridge';
+import { restartForSettings, snapshot } from '../bridge';
 import { cancelRuntimeUpdate, checkRuntimes, confirmRuntimes, planText, resumeRuntimes, reviewRuntimes, runtimeBusy, runtimeSummary, scopeKey, statusLabel, statusTone } from '../runtimeUpdates';
 import { runtimeHost, runtimeReady, runtimeState, shownScope } from '../runtimeUpdateStore';
 import SGroup from './settings/SGroup.vue';
@@ -43,11 +43,11 @@ function resume() {
 }
 
 async function restart() {
-  const at = scope.value;
-  if (!at || !ready.value) return;
+  const snap = snapshot.value;
+  if (!snap?.workspace || !ready.value) return;
   restarting.value = true;
   try {
-    await engine.reconnect({ workspaceRoot: at.root, expectSession: { sessionId: at.sessionId, engineId: snapshot.value?.engineId } });
+    await restartForSettings({ ...snap, workspace: snap.workspace });
   } finally { restarting.value = false; }
 }
 

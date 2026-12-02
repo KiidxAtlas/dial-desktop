@@ -111,7 +111,7 @@ const reading = computed(() => {
 .stepper {
   display: flex;
   align-items: center;
-  height: 30px;
+  height: var(--control-height);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--bg);

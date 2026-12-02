@@ -40,6 +40,7 @@ const sameReceipts = (a: Receipt[], b: Receipt[]) => a.length === b.length && a.
 const sameReview = (a: Review, b: Review) =>
   a.start === b.start && sameReceipts(a.checks, b.checks) && a.files.length === b.files.length
   && Boolean(a.tracking) === Boolean(b.tracking) && a.tracking?.incomplete === b.tracking?.incomplete
+  && a.tracking?.changeset === b.tracking?.changeset
   && a.files.every((file, i) => file.path === b.files[i].path && sameReceipts(file.calls, b.files[i].calls));
 
 /** `next`, keeping each turn's reviews from `previous` while they hold the same receipts, so a

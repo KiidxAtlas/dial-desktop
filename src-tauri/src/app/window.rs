@@ -152,7 +152,7 @@ impl Inventory {
         let shared = app.state::<Shared>();
         let sessions = {
             let inner = shared.lock();
-            inner.tabs.active_session_count() + inner.parked.values().map(|tabs| tabs.active_session_count()).sum::<usize>()
+            inner.sessions.active_session_count()
         };
         let shells = shared.terminals().open_ids().len();
         Self { sessions, shells, ..Self::services(app) }

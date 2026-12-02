@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { conversationFindOpen } from "../commands";
 import { entryKey, focusComposer, toggle, ui } from "../ui";
 import { engine, showToast, workspaceChange } from "../bridge";
@@ -27,6 +27,8 @@ import { viewAttachment } from '../imageViewer';
 import { identityTurnsFor, openIdentityEditor, identities } from "../identities";
 import { identityMarks, type TurnSource } from "../identityTurns";
 import { estimatedHeight, readingOffsetChange, renderLazily, rememberScroll, savedAnchor, savedScroll, scrollKey, type ScrollAnchor } from "../chatScroll";
+import { chatMoveProposal } from '../chatMoveProposal';
+import { moveChatToProject } from '../sessionActions';
 
 const props = defineProps<{ snap: OpenSnapshot }>();
 const recorded = ref<InstanceType<typeof RecordedTurns> | null>(null);
@@ -345,49 +347,20 @@ function keepPlace(changes: ResizeObserverEntry[]) {
     lastTop = el.scrollTop;
   }
 }
-/**
- * Old answers start as their plain source (`Markdown`'s `defer`) and are parsed, highlighted and
- * given their cards once within a few screens of the view, so opening a long conversation does
- * not draw every answer in it.
- */
-const near = reactive(new Set<number>());
-const canDefer = typeof IntersectionObserver !== "undefined";
-let nearObserver: IntersectionObserver | null = null;
-function watchNear(row: HTMLElement) {
-  if (!canDefer || !row.classList.contains("lazy") || !row.classList.contains("k-assistant")) return;
-  const root = row.closest(".scroller");
-  if (nearObserver?.root !== root) {
-    nearObserver?.disconnect();
-    nearObserver = new IntersectionObserver((changes) => {
-      for (const { target, isIntersecting } of changes) {
-        if (!isIntersecting) continue;
-        near.add(Number((target as HTMLElement).dataset.entry));
-        nearObserver?.unobserve(target);
-      }
-    }, { root, rootMargin: "1600px 0px" });
-  }
-  nearObserver.observe(row);
-}
-function deferred(index: number) {
-  return canDefer && lazy(index) && !near.has(index);
-}
 // Observe rows for exactly their DOM lifetime. In particular, a removed row's final zero-size
 // notification must not move the transcript, and appending a row need not rescan the column.
 const vAnchorRow = {
   mounted(row: HTMLElement) {
-    watchNear(row);
     if (nativeAnchoring) return;
     lazyObserver ??= new ResizeObserver(keepPlace);
     lazyObserver.observe(row);
   },
   beforeUnmount(row: HTMLElement) {
-    nearObserver?.unobserve(row);
     lazyObserver?.unobserve(row);
   },
 };
 onBeforeUnmount(() => {
   lazyObserver?.disconnect();
-  nearObserver?.disconnect();
 });
 
 /** The first entry at least partly in view, and where its top sits relative to the view's top. */
@@ -444,6 +417,16 @@ const lastError = computed(() => (canRetry(props.snap) ? lastIndex((e) => e.kind
 const lastAnswer = computed(() =>
   props.snap.turnRunning ? -1 : lastIndex((e) => e.kind === "assistant" && !!e.text.trim()),
 );
+const proposedMove = computed(() => {
+  const index = lastAnswer.value;
+  const entry = props.snap.entries[index];
+  if (index < lastUser.value || entry?.kind !== 'assistant' || entry.streaming || entry.abandoned || props.snap.connection.state !== 'live') return null;
+  const proposal = chatMoveProposal(entry.text);
+  if (!proposal) return null;
+  const sessions = props.snap.sessions;
+  const matches = proposal.chat ? sessions.filter(s => s.id === proposal.chat || s.title === proposal.chat) : sessions.filter(s => s.selected);
+  return { ...proposal, index, session: matches.length === 1 ? matches[0] : null };
+});
 /** The last answer with text in each finished turn. The notes Dial writes between tool calls are
     not answers: their actions wait for the pointer or the keyboard. A running turn has none yet. */
 const closingAnswers = computed(() => {
@@ -523,7 +506,6 @@ watch(
     restoreTop = transcriptHit.value ? null : savedScroll(key);
     restoreAnchor = restoreTop === null ? null : savedAnchor(key);
     revealing.value = -1;
-    near.clear();
     pinned.value = restoreTop === null;
     seen.value = props.snap.entries.length;
     selection.value = null;
@@ -699,6 +681,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
         </div>
         <div v-else-if="!inRun.has(index)" v-anchor-row class="row" :class="[`k-${entry.kind}`, { 'current-match': index === highlighted, lazy: lazy(index) }]" :style="lazy(index) ? { '--row-height': rowHeight(entry) } : undefined" :data-entry="index">
           <div v-if="entry.kind === 'user'" class="user">
+            <div class="speaker">You</div>
             <div class="bubble">
               <div class="user-text" :class="{ clamped: highlighted !== index && isLongPrompt(entry.text) && !ui.expanded.has(entryKey(snap.sessionId, 'prompt', index)) }"><FindText v-if="current?.entry === index" :text="entry.text" :match="current" /><template v-else>{{ entry.text }}</template></div>
               <button v-if="highlighted !== index && isLongPrompt(entry.text)" class="more" :aria-expanded="ui.expanded.has(entryKey(snap.sessionId, 'prompt', index))" @click="toggle(entryKey(snap.sessionId, 'prompt', index))">
@@ -719,7 +702,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
                 <button class="act" title="Edit: undo this turn and put the prompt back in the box" aria-label="Edit prompt" @click="editLastPrompt(snap)">
                   <Icon name="pencil" :size="14" />
                 </button>
-                <button class="act" title="Undo this turn: restore its files and remove it" aria-label="Undo this turn" @click="engine.undoTurn()">
+                <button class="act" title="Undo this turn: restore its files and remove it" aria-label="Undo this turn" @click="engine.undoTurn(snap)">
                   <Icon name="undo" :size="14" />
                 </button>
               </template>
@@ -743,22 +726,25 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
               :title="`Answered as ${idMarks.get(index)!.turn.name}. Edit this Identity`"
               @click="editMarked(idMarks.get(index)!.turn.id)"
             ><span class="glyph">{{ idMarks.get(index)!.turn.icon || "✦" }}</span>{{ idMarks.get(index)!.turn.name }}</button>
+            <div v-else-if="closingAnswers.has(index) && !entry.abandoned" class="speaker answer-mark"><span aria-hidden="true" />Dial</div>
             <div v-if="entry.reasoning" class="reasoning">
               <button class="thinking" :aria-expanded="reasoningOpen(index)" @click="toggleThought(index)">
                 <span>{{ entry.streaming && !entry.text ? "Thinking…" : `Thought · ${words(entry.reasoning)}` }}</span>
                 <span v-if="!reasoningOpen(index) && snap.model?.local && snap.showThinking !== false" class="thought-preview">{{ thoughtPreview(entry.reasoning) }}</span>
-                <Icon
-                  :name="reasoningOpen(index) ? 'chevronDown' : 'chevronRight'"
-                  :size="12"
-                />
+                <Icon class="thought-chevron" name="chevronRight" :size="12" />
               </button>
-              <div v-if="reasoningOpen(index)" class="thought">
+              <Transition name="thought-reveal"><div v-if="reasoningOpen(index)" class="thought-frame"><div class="thought">
                 <FindText v-if="current?.entry === index && current.field === 'reasoning'" :text="entry.reasoning" :match="current" /><template v-else>{{ entry.reasoning }}</template>
-              </div>
+              </div></div></Transition>
             </div>
             <div v-if="entry.abandoned" class="aside">Discarded attempt</div>
             <div v-if="current?.entry === index && current.field === 'text'" class="search-source"><small>Markdown source · Find match</small><FindText :text="entry.text" :match="current" /></div>
-            <Markdown v-show="current?.entry !== index || current.field !== 'text'" :class="{ abandoned: entry.abandoned }" :text="entry.text" :streaming="entry.streaming" :workspace-root="snap.workspace.root" :defer="deferred(index)" />
+            <Markdown v-show="current?.entry !== index || current.field !== 'text'" :class="{ abandoned: entry.abandoned }" :text="proposedMove?.index === index ? proposedMove.before : entry.text" :streaming="entry.streaming" :workspace-root="snap.workspace.root" :defer="lazy(index)" />
+            <div v-if="proposedMove?.index === index" class="chat-move-proposal">
+              <p>Proposed move: <strong>{{ proposedMove.session?.title ?? proposedMove.chat ?? 'Current chat' }}</strong> → <span class="mono">{{ proposedMove.path }}</span></p>
+              <button v-if="proposedMove.session" class="btn btn-secondary" @click="moveChatToProject(snap.workspace.root, proposedMove.session, proposedMove.path)">Review move…</button>
+              <p v-else>No unique chat matches. Use the chat’s sidebar menu or ask Dial again with the exact chat ID.</p>
+            </div>
             <div
               v-if="idMarks.get(index)?.drewOn"
               class="drew-on"
@@ -831,7 +817,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
             <div class="error-body">
               <span><strong>Error:</strong> <FindText v-if="current?.entry === index" :text="entry.message" :match="current" /><template v-else>{{ entry.message }}</template></span>
               <div v-if="index === lastError && localErrorKind(entry.message)" class="error-actions">
-                <button v-if="localErrorKind(entry.message) === 'context' && canCompact(snap)" class="btn btn-secondary" @click="engine.compact()">Compact</button>
+                <button v-if="localErrorKind(entry.message) === 'context' && canCompact(snap)" class="btn btn-secondary" @click="engine.compact(snap)">Compact</button>
                 <button v-if="localErrorKind(entry.message) === 'context'" class="btn btn-secondary" @click="openLocalContextSettings">Context settings</button>
                 <button v-if="localErrorKind(entry.message) === 'server' && snap.model?.managedLocal" class="btn btn-secondary" :disabled="restartingModel || snap.turnRunning" @click="restartLocalModel">{{ restartingModel ? 'Unloading…' : 'Unload / restart model' }}</button>
                 <button class="btn btn-secondary" @click="ui.modelPickerOpen = true">Switch model</button>
@@ -840,7 +826,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
             <button class="act copy-error" title="Copy error" aria-label="Copy error" @click="copyText(entry.message, 'Error copied')">
               <Icon name="copy" :size="14" />
             </button>
-            <button v-if="index === lastError" class="btn btn-secondary retry" @click="engine.retryTurn()">
+            <button v-if="index === lastError" class="btn btn-secondary retry" @click="engine.retryTurn(snap)">
               <Icon name="refresh" :size="13" /> Retry
             </button>
           </div>
@@ -855,10 +841,11 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
           :checkpoints="!!recorded"
           @evidence="evidence"
           @checkpoint="chooseCheckpoint"
+          @undo="engine.undoTurn(snap)"
         />
       </template>
 
-      <RecordedTurns ref="recorded" v-if="snap.connection.state === 'live' && snap.sessionId && !snap.turnRunning && !snap.historyLoading" :key="JSON.stringify([snap.workspace.root, snap.sessionId])" :root="snap.workspace.root" :session="snap.sessionId" />
+      <RecordedTurns ref="recorded" v-if="snap.connection.state === 'live' && snap.sessionId && !snap.turnRunning && !snap.historyLoading" :key="JSON.stringify([snap.workspace.root, snap.sessionId, snap.engineId])" :root="snap.workspace.root" :session="snap.sessionId" :engine-id="snap.engineId" />
       <!-- While Dial waits on you, the request card under the conversation says so; no second line here. -->
       <WorkingIndicator v-if="progress && !progress.waiting && !stalled" :key="JSON.stringify([snap.workspace.root, snap.sessionId])" :label="progressLabel" :detail="progress.detail" :meta="progress.meta" :fraction="progress.fraction" :waiting="progress.waiting" :can-wrap-up="progress.thinking && snap.connection.state === 'live'" :wrapping-up="wrappingUp" :cache-state="progress.cacheState" @wrap-up="wrapUpThinking" />
     </div>
@@ -984,7 +971,9 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   margin-top: 0;
 }
 .row.k-run {
-  margin-top: 14px;
+  margin-top: 10px;
+  padding: 4px 12px;
+  border-inline-start: 2px solid var(--border-strong);
 }
 .row.k-run:first-child {
   margin-top: 0;
@@ -992,7 +981,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 .row.k-user {
   display: flex;
   justify-content: flex-end;
-  margin-top: 28px;
+  margin-top: 32px;
 }
 .row.k-user:first-child {
   margin-top: 0;
@@ -1001,25 +990,37 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  max-width: 80%;
+  max-width: min(88%, 62ch);
 }
 .k-notice > .user { margin-inline-start: auto; }
 .bubble {
   max-width: 100%;
-  padding: 10px 16px;
-  border-radius: var(--radius-lg) var(--radius-lg) 6px var(--radius-lg);
-  background: var(--bubble);
-  box-shadow: inset 0 0 0 1px var(--border);
+  padding: 11px 16px;
+  border-radius: 16px 5px 16px 16px;
+  background: color-mix(in srgb, var(--bubble) 94%, var(--accent));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 80%, var(--accent));
   user-select: text;
   -webkit-user-select: text;
   cursor: text;
 }
-/* Dimmed, not hidden, so the actions can be found without hovering; the latest ones are full. */
+.speaker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 5px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 650;
+  letter-spacing: .04em;
+}
+.user > .speaker { padding-inline-end: 4px; }
+.answer-mark > span { width: 10px; height: 10px; border: 2px solid var(--accent); border-radius: 50%; }
+/* Old actions surface on hover or keyboard focus; keep the latest and touch controls visible. */
 .actions {
   display: flex;
   gap: 2px;
   margin-top: 4px;
-  opacity: 0.45;
+  opacity: 0;
   transition: opacity 120ms var(--ease);
 }
 /* A note between tool calls keeps its actions out of sight until it is pointed at or tabbed
@@ -1033,7 +1034,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   margin-top: 2px;
 }
 @media (hover: none) {
-  .actions.mid { opacity: 0.45; }
+  .actions, .actions.mid { opacity: .75; }
 }
 .row:hover .actions,
 .row:focus-within .actions,
@@ -1183,15 +1184,22 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 .thinking {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-height: 28px;
-  margin-left: -6px;
-  padding: 0 6px;
-  border-radius: var(--radius-sm);
-  font-size: var(--text-base);
-  color: var(--text-faint);
-  transition: color 120ms var(--ease), background 120ms var(--ease);
+  gap: 7px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 8px;
+  background: var(--glass-soft);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  transition: color 140ms var(--ease), background 140ms var(--ease);
 }
+.thinking > span:first-child { flex: none; }
+.thought-chevron { flex: none; transition: transform 180ms var(--ease); }
+.thinking[aria-expanded="true"] .thought-chevron { transform: rotate(90deg); }
+.thought-frame { display: grid; grid-template-rows: 1fr; }
+.thought-reveal-enter-active, .thought-reveal-leave-active { transition: grid-template-rows 200ms var(--ease), opacity 160ms var(--ease); }
+.thought-reveal-enter-from, .thought-reveal-leave-to { grid-template-rows: 0fr; opacity: 0; }
 .thinking:hover {
   background: var(--hover);
   color: var(--text-muted);
@@ -1215,12 +1223,14 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   color: var(--warning);
 }
 .thought {
-  margin: 6px 0 4px;
-  padding-left: 14px;
-  border-left: 1px solid var(--border-strong);
-  font-size: var(--text-ui);
-  line-height: 1.6;
-  color: var(--text-faint);
+  min-height: 0;
+  overflow: hidden;
+  margin: 4px 0 8px 8px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--border-strong);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--text-muted);
   white-space: pre-wrap;
   user-select: text;
   -webkit-user-select: text;
@@ -1327,7 +1337,14 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 }
 .drew-chip svg { flex: none; color: var(--id-accent); }
 .drew-chip.read { box-shadow: inset 0 0 0 1.5px var(--id-accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .row:not(.lazy):last-of-type { animation: transcript-arrive 180ms var(--ease); }
+  @keyframes transcript-arrive { from { opacity: .6; transform: translateY(3px); } }
+}
 @media (prefers-reduced-motion: reduce) {
   .drew-chip { animation: none; }
+  .actions, .thinking, .thought-chevron, .thought-reveal-enter-active, .thought-reveal-leave-active { transition: none; }
 }
+.chat-move-proposal { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); overflow-wrap: anywhere; }
+.chat-move-proposal p { margin: 0 0 6px; }
 </style>

@@ -10,7 +10,7 @@ import { workspaceGitApi, type ReviewTarget } from "./workspaceGitApi";
 import { copyText } from "./sessionActions";
 import { addToPrompt } from "./workspace";
 import { applySaved, engineCall, engineTooOld, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand, type SessionScope } from "./engineTools";
-import { openSession, startRename } from "./sessionActions";
+import { moveChatToProject, openSession, startRename } from "./sessionActions";
 import { editQueued, queueFor, removeQueued } from "./queue";
 import { showPanel, showSidebar } from "./workspace";
 import { ui, type SettingsTab } from "./ui";
@@ -42,27 +42,44 @@ function showResult(result: CommandResult) {
   commandResult.value = result;
 }
 
+function sessionScope(snap: OpenSnapshot): SessionScope {
+  return { sessionId: snap.sessionId, engineId: snap.engineId };
+}
+
+/** Only the operation that still owns the sheet may replace its contents. */
+async function sheet<T>(title: string, work: () => Promise<T>, render: (value: T) => Partial<CommandResult> | null) {
+  showResult({ title, busy: true });
+  const operation = commandResult.value;
+  try {
+    const value = await work();
+    if (commandResult.value === operation) {
+      const shown = render(value);
+      commandResult.value = shown === null ? null : { title, data: value, ...shown };
+    }
+    return value;
+  } catch (error) {
+    if (commandResult.value === operation) showResult({ title, error: readable(error) });
+    return null;
+  }
+}
+
 /** Call `method`, showing progress, then the reply (`render` picks what to show). */
-async function call(
+function call(
   title: string,
   method: string,
   params: Record<string, unknown> = {},
-  render?: (reply: any) => Partial<CommandResult> | null,
+  render: (reply: any) => Partial<CommandResult> | null = reply => ({ text: describe(reply) }),
   root?: string,
   scope?: SessionScope,
 ) {
-  showResult({ title, busy: true });
-  try {
-    const reply = await engineCall<any>(method, params, root, scope);
-    if (commandResult.value?.title !== title) return reply;
-    const shown = render ? render(reply) : { text: describe(reply) };
-    if (shown === null) commandResult.value = null;
-    else showResult({ title, data: reply, ...shown });
-    return reply;
-  } catch (error) {
-    if (commandResult.value?.title === title || !commandResult.value) showResult({ title, error: readable(error) });
-    return null;
-  }
+  return sheet(title, () => engineCall<any>(method, params, root, scope), render);
+}
+
+function compact(snap: OpenSnapshot, method?: string, instructions?: string) {
+  return sheet(method === "handoff" ? "Handoff" : "Compact",
+    () => engine.compactWithOptions(snap, method, instructions),
+    reply => ({ text: reply?.context_reset ? "Started a fresh context with a handoff summary."
+      : reply?.compacted ? "The conversation was compacted." : textOf(reply?.outcome ?? reply) }));
 }
 
 /** A reply as readable text: `key: value` lines, nested by indentation, long lists cut. */
@@ -386,19 +403,6 @@ export function worktreesView() {
 }
 
 // ── Git, session and learning sheets ─────────────────────────────────────────
-
-/** Run `work` with a busy sheet titled `title`; a newer sheet wins over a late reply. */
-async function sheet<T>(title: string, work: () => Promise<T>, render: (value: T) => Partial<CommandResult>) {
-  showResult({ title, busy: true });
-  try {
-    const value = await work();
-    if (commandResult.value?.title === title) showResult({ title, data: value, ...render(value) });
-    return value;
-  } catch (error) {
-    if (commandResult.value?.title === title) showResult({ title, error: readable(error) });
-    return null;
-  }
-}
 
 function reviewLabel(target: ReviewTarget) {
   if (target.kind === "uncommitted") return "uncommitted changes";
@@ -784,10 +788,10 @@ const HANDLERS: Record<string, Handler> = {
     if (args.length > 1) return settingsAt("roles");
     void engine.setThinking(snap, args[0] === "auto" ? "default" : args[0]);
   },
-  approval: ({ args }) => {
+  approval: ({ args, snap }) => {
     const mode = args[0] as "ask" | "write" | "auto" | "readonly";
     if (!["ask", "write", "auto", "readonly"].includes(mode)) return usage("approval", "ask|write|auto|readonly");
-    void engine.setApproval(mode);
+    void engine.setApproval(snap, mode);
   },
   plan: async ({ args }) => {
     const on = args.length ? onOff(args[0]) : !(await loadModes())?.plan;
@@ -827,26 +831,24 @@ const HANDLERS: Record<string, Handler> = {
     void engine.renameSession(session.id, rest.trim());
   },
   label: ({ rest }) => call("Label", "label_session", { label: rest.trim() }, (r) => (showToast(rest.trim() ? `Labeled “${rest.trim()}”` : "Label cleared"), r && null)),
-  export: ({ args }) => {
+  export: ({ snap, args }) => {
     const html = args.includes("--html");
     const path = args.find((a) => a !== "--html");
-    return call("Export", "export", { format: html ? "html" : "markdown", ...(path ? { path } : {}) }, (r) => ({ text: `Saved to ${r.path}` }));
+    return call("Export", "export", { format: html ? "html" : "markdown", ...(path ? { path } : {}) }, (r) => ({ text: `Saved to ${r.path}` }), snap.workspace.root, sessionScope(snap));
   },
-  compact: ({ args, rest }) => {
+  compact: ({ snap, args, rest }) => {
     const methods = ["soft", "remote", "snapcompact", "handoff", "shake"];
     const method = methods.includes(args[0]) ? args[0] : undefined;
     const focus = method ? after(rest, 1) : rest.trim();
-    return call("Compact", "compact", { ...(method ? { method, require_method: true } : {}), ...(focus ? { instructions: focus } : {}) }, (r) => ({
-      text: r.context_reset ? "Started a fresh context with a handoff summary." : r.compacted ? "The conversation was compacted." : textOf(r.outcome ?? r),
-    }));
+    return compact(snap, method, focus || undefined);
   },
-  handoff: ({ rest }) => call("Handoff", "compact", { method: "handoff", require_method: true, ...(rest.trim() ? { instructions: rest.trim() } : {}) }, () => ({ text: "Started a fresh context with a handoff summary." })),
-  undo: async ({ args }) => {
+  handoff: ({ snap, rest }) => compact(snap, "handoff", rest.trim() || undefined),
+  undo: async ({ snap, args }) => {
     if (args[0] === "files") { ui.diffPath = null; return showPanel("changes"); }
     const turns = Number(args[0] ?? 1);
     if (!(turns >= 1)) return usage("undo", "[n|files]");
     if (!(await confirm(`Restore the files the last ${turns === 1 ? "turn" : `${turns} turns`} changed and drop ${turns === 1 ? "it" : "them"} from the conversation?`, "Undo", "Undo"))) return;
-    return call("Undo", "undo", { turns }, (r) => ({ text: undoText(r) }));
+    return call("Undo", "undo", { turns }, (r) => ({ text: undoText(r) }), snap.workspace.root, sessionScope(snap));
   },
   rollback: () => { ui.diffPath = null; showPanel("changes"); },
   "review-file": ({ args }) => {
@@ -854,16 +856,16 @@ const HANDLERS: Record<string, Handler> = {
     if (!(turn >= 0) || !args[1]) { ui.diffPath = null; return showPanel("changes"); }
     return call(`Turn ${turn} · ${args[1]}`, "checkpoint_diff", { turn, path: args[1] }, (r) => ({ text: r.diff || "No difference." }));
   },
-  branch: async ({ args }) => {
+  branch: async ({ snap, args }) => {
     const turns = Number(args[0] ?? 1);
     if (!(turns >= 1)) return usage("branch", "[n]");
     if (!(await confirm(`Rewind the conversation by ${turns} turn${turns === 1 ? "" : "s"}? Files stay as they are.`, "Branch", "Rewind"))) return;
-    return call("Branch", "branch_session", { turns, confirm: true }, () => ({ text: "Conversation rewound; files unchanged." }));
+    return call("Branch", "branch_session", { turns, confirm: true }, () => ({ text: "Conversation rewound; files unchanged." }), snap.workspace.root, sessionScope(snap));
   },
-  move: async ({ rest }) => {
+  move: ({ snap, rest }) => {
     if (!rest.trim()) return usage("move", "<dir>");
-    if (!(await confirm(`Move this session to ${rest.trim()}?`, "Move session", "Move"))) return;
-    return call("Move session", "move_session", { path: rest.trim(), confirm: true });
+    const session = openSession(snap);
+    if (session) return moveChatToProject(snap.workspace.root, session, rest.trim());
   },
   pack: ({ rest }) => call("Pack session", "pack_session", rest.trim() ? { path: rest.trim() } : {}, (r) => ({ text: r.path ? `Packed to ${r.path}` : describe(r) })),
   archive: ({ args, rest }) => {
@@ -912,7 +914,7 @@ const HANDLERS: Record<string, Handler> = {
   worker: ({ snap, rest }) => {
     const task = rest.trim();
     if (!task) return usage("worker", "<message>");
-    if (!snap.turnRunning) return void engine.send(task, [], { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId });
+    if (!snap.turnRunning) return void engine.send(task, [], { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, engineId: snap.engineId });
     return call("Worker", "task_start", { task, agent: "worker", name: task.slice(0, 48), solution_space: "Free: any approach that completes the assignment." }, (r) => ({ text: textOf(r) }));
   },
   workers: ({ args }) => (args[0] ? call("Workers", "task_status", { id: args[0] }, (r) => ({ text: textOf(r) })) : workerRows()),
@@ -1022,7 +1024,7 @@ const HANDLERS: Record<string, Handler> = {
       if (await call(key, "set_setting", { key, value: settingValue(valueText), scope: project ? "project" : "global" }, () => ({ text: `Saved ${key}${project ? " for this project" : ""}.` }))) await applySaved();
     })();
   },
-  reload: () => applySaved().then(() => showToast("Settings reloaded")).catch((e) => showToast(readable(e))),
+  reload: () => applySaved().then(() => showToast("Settings reload scheduled")).catch((e) => showToast(readable(e))),
   login: () => settingsAt("providers"),
   logout: async ({ args }) => {
     if (!args[0]) return usage("logout", "<provider>");
@@ -1037,7 +1039,7 @@ const HANDLERS: Record<string, Handler> = {
     const { readSettings, presetsIn, applyPreset } = await import("./roles");
     const preset = presetsIn(await readSettings()).find((p) => p.name === args[1]);
     if (!preset) return showToast(`No preset named ${args[1]}`);
-    if (snap.sessionId) await applyPreset(preset, snap.workspace.root, snap.sessionId);
+    if (snap.sessionId && snap.engineId != null) await applyPreset(preset, snap.workspace.root, snap.sessionId, snap.engineId);
   },
 
   // The desktop's own views.

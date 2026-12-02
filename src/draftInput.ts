@@ -14,12 +14,26 @@ export function draftReady(draft: Draft): boolean {
   return !draft.loading && !draft.sending && !draft.reading;
 }
 
-/** Background summaries don't confirm the session can accept a prompt. Re-read
- * the active snapshot before any delayed resend or follow-up dispatch. */
-export function readyForFollowUp(current: Snapshot | null, target: Pick<OpenSnapshot, 'workspace' | 'sessionId'>): current is OpenSnapshot {
+type FollowUpTarget = Pick<OpenSnapshot, 'workspace' | 'sessionId' | 'engineId'>;
+
+export function sameSessionWorker(current: Snapshot | null, target: FollowUpTarget): current is OpenSnapshot {
   return !!current && current.workspace?.root === target.workspace.root && current.sessionId === target.sessionId &&
-    current.connection.state === 'live' && current.canSend && !current.turnRunning && !current.historyLoading &&
-    !current.question && !current.approvals.length;
+    current.engineId === target.engineId;
+}
+
+/** The last user entry, with its identity kept across unchanged transcript snapshots. */
+export function lastPrompt(snap: Pick<OpenSnapshot, 'entries'>) {
+  for (let i = snap.entries.length - 1; i >= 0; i--) {
+    const entry = snap.entries[i];
+    if (entry.kind === 'user') return entry;
+  }
+  return null;
+}
+
+/** Background summaries don't confirm the worker can accept a prompt. */
+export function readyForFollowUp(current: Snapshot | null, target: FollowUpTarget): current is OpenSnapshot {
+  return sameSessionWorker(current, target) && current.connection.state === 'live' && current.canSend &&
+    !current.turnRunning && !current.historyLoading && !current.question && !current.approvals.length;
 }
 
 export async function readingFiles(draft: Draft, read: () => Promise<void>): Promise<void> {

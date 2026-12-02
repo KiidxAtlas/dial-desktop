@@ -1,5 +1,6 @@
 // Custom model endpoints (`providers.<id>` in the engine config) and the "Test connection"
 // result: pure checks and wording, so the Providers page stays a thin view.
+import type { SettingScope } from "./types.ts";
 
 /** Wire protocols a self-hosted or proxy endpoint usually speaks (`ApiProtocol`, kebab-case). */
 export const ENDPOINT_PROTOCOLS = [
@@ -93,12 +94,36 @@ export function endpointForm(id: string, spec: Record<string, unknown>): Endpoin
   };
 }
 
-/** The table saved for an edited endpoint: the form's fields over the saved table, so keys the
- *  form does not show (headers, model lists) survive, and optional fields cleared in it go. */
-export function editedTable(saved: Record<string, unknown>, form: EndpointForm): Record<string, unknown> {
-  const table: Record<string, unknown> = { ...saved, ...endpointTable(form) };
-  if (!form.apiKeyEnv.trim()) delete table.api_key_env;
-  if (!form.allowInsecure) delete table.allow_insecure;
+/** Keep only the target layer's leaves, then apply fields the user actually changed. Older
+ *  engines can supply just the aggregate layer; in that case use the original table as before. */
+export function editedTable(saved: Record<string, unknown>, form: EndpointForm, scope: SettingScope, sources?: Record<string, SettingScope>): Record<string, unknown> | null {
+  const before = endpointTable(endpointForm(form.id, saved));
+  const after = endpointTable(form);
+  const fields = ["label", "base_url", "protocol", "api_key_env", "allow_insecure"];
+  const changes = fields.filter(key => before[key] !== after[key]);
+  if (!changes.length) return null;
+  const selectLayer = (table: Record<string, unknown>, prefix = ""): Record<string, unknown> => Object.fromEntries(
+    Object.entries(table).flatMap(([key, value]) => {
+      const path = prefix + key;
+      if (!sources || sources[path] === scope) return [[key, value]];
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const children = selectLayer(value as Record<string, unknown>, `${path}.`);
+      return Object.keys(children).length ? [[key, children]] : [];
+    }),
+  );
+  const table = selectLayer(saved);
+  for (const key of changes) {
+    if (key in after) table[key] = after[key];
+    else if (key === "allow_insecure" && scope === "project") table[key] = false;
+    else {
+      if (sources?.[key] === "global" && scope === "project") {
+        throw new Error("This API key variable is inherited. Clear it in the global configuration instead.");
+      }
+      delete table[key];
+    }
+  }
+  const containsHidden = (value: unknown): boolean => value === "<redacted>" || (!!value && typeof value === "object" && Object.values(value).some(containsHidden));
+  if (containsHidden(table)) throw new Error("This endpoint has hidden settings in the selected layer. Edit its configuration directly to preserve them.");
   return table;
 }
 

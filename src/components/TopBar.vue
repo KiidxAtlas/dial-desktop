@@ -9,6 +9,7 @@ import { activeIdentitySummary, openIdentityEditor } from "../identities";
 import { showPanel, showSidebar, sidebarShown } from "../workspace";
 import Icon from "./Icon.vue";
 import GoalPill from "./GoalPill.vue";
+import CollabSwitch from "./CollabSwitch.vue";
 
 const props = defineProps<{ snap: OpenSnapshot }>();
 
@@ -113,6 +114,7 @@ function more(event: MouseEvent) {
       <span class="glyph">{{ identity.icon || "✦" }}</span><span class="truncate">{{ identity.name }}</span>
     </button>
     <div class="spacer" data-tauri-drag-region />
+    <CollabSwitch :root="snap.workspace.root" />
     <button
       v-if="snap.entries.length && (!type || ui.typeMode === 'chat')"
       class="icon-btn"

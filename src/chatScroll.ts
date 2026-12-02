@@ -63,6 +63,28 @@ export function renderLazily(index: number, total: number, targets: readonly num
   return index < total - eager && !targets.includes(index);
 }
 
+// One observer per transcript, but notify only the answer that is coming into view. Observe
+// the row itself: its Markdown may be skipped by content-visibility and have no layout yet.
+const nearViewports = new WeakMap<Element, { observer: IntersectionObserver; draw: Map<Element, () => void> }>();
+export function whenNearChatViewport(viewport: Element, row: Element, ready: () => void): () => void {
+  let watcher = nearViewports.get(viewport);
+  if (!watcher) {
+    const draw = new Map<Element, () => void>();
+    const observer = new IntersectionObserver((changes) => {
+      for (const { target, isIntersecting } of changes) if (isIntersecting) draw.get(target)?.();
+    }, { root: viewport, rootMargin: '1600px 0px' });
+    watcher = { observer, draw };
+    nearViewports.set(viewport, watcher);
+  }
+  const { observer, draw } = watcher;
+  draw.set(row, ready);
+  observer.observe(row);
+  return () => {
+    draw.delete(row);
+    observer.unobserve(row);
+  };
+}
+
 /** Characters of prose on one line of the conversation column, and the height of such a line (px). */
 const LINE_CHARS = 90;
 const LINE_HEIGHT = 22;
@@ -86,14 +108,23 @@ export function estimatedHeight(text: string): number {
 /** Fallback for webviews without native scroll anchoring. Only live rows wholly above the
  * viewport contribute; detached elements also report a zero rect (including bottom = 0). */
 export function readingOffsetChange(view: HTMLElement, changes: ResizeObserverEntry[], heights: WeakMap<Element, number>, pinned: boolean): number {
-  const top = view.getBoundingClientRect().top;
-  let shift = 0;
+  const resized: { target: Element; delta: number }[] = [];
   for (const { target, borderBoxSize, contentRect } of changes) {
     if (!view.contains(target) || !view.clientHeight) { heights.delete(target); continue; }
     const height = borderBoxSize?.[0]?.blockSize ?? contentRect.height;
     const was = heights.get(target);
     heights.set(target, height);
-    if (!pinned && was !== undefined && height !== was && target.getBoundingClientRect().bottom <= top) shift += height - was;
+    if (!pinned && was !== undefined && height !== was) resized.push({ target, delta: height - was });
+  }
+  if (!resized.length) return 0;
+  const top = view.getBoundingClientRect().top;
+  // Observer batches need not be in DOM order. Undo earlier height changes when comparing
+  // each row's old bottom against the viewport; a row can grow past (or shrink under) it.
+  resized.sort((a, b) => a.target.compareDocumentPosition(b.target) & 4 /* FOLLOWING */ ? -1 : 1);
+  let shift = 0, preceding = 0;
+  for (const { target, delta } of resized) {
+    preceding += delta;
+    if (target.getBoundingClientRect().bottom - preceding <= top) shift += delta;
   }
   return shift;
 }

@@ -6,6 +6,10 @@ license = "MIT"
 description = "Native desktop interface for the Dial coding agent"
 publish = false
 
+[workspace]
+members = ["crates/dial-collab"]
+resolver = "3"
+
 [lib]
 name = "dial_desktop"
 path = "src/lib.rs"
@@ -22,6 +26,7 @@ tauri-build = { version = "2", features = [] }
 # a commit of Dial's main branch; bump `rev` deliberately. To develop against a local Dial checkout,
 # see "Developing against a local Dial" in README.md.
 dial-client = { git = "https://github.com/KiidxAtlas/dial.git", rev = "8a76395900a74fb592c0ccf5e071fc94713971d3" }
+dial-collab = { path = "crates/dial-collab" }
 tauri = { version = "2", features = ["unstable", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
@@ -40,6 +45,9 @@ nusb = "0.2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 notify = "8"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 
 # Signals to child processes (`scheduler::end`).
 [target.'cfg(unix)'.dependencies]
@@ -63,10 +71,13 @@ windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Cons
 notify-rust = { version = "4.19", default-features = false, features = ["z-with-tokio"] }
 tokio = { version = "1", features = ["time"] }
 
-[lints.clippy]
+[workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[lints]
+workspace = true
 
 [profile.release]
 strip = true

@@ -20,6 +20,17 @@ fn explore_cards_must_explain_every_node() {
 }
 
 #[test]
+fn rich_answer_guidance_distinguishes_static_from_interactive_and_limits_clutter() {
+    let diagrams = AnswerStyle { cards: false, diagrams: true }.guidance().unwrap();
+    assert!(diagrams.contains("A Mermaid diagram is static"));
+    assert!(diagrams.contains("parallel arrows in opposite directions"));
+    assert!(diagrams.contains("label edges only when their meaning is otherwise unclear"));
+    let cards = AnswerStyle { cards: true, diagrams: false }.guidance().unwrap();
+    assert!(cards.contains("instead of duplicating"));
+    assert!(cards.contains("put detail in the node explanations"));
+}
+
+#[test]
 fn saved_switches_round_trip_and_bad_files_fall_back() {
     let dir = std::env::temp_dir().join(format!("dial-answer-style-{}", std::process::id()));
     let path = dir.join("answer-style.json");

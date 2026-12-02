@@ -1,7 +1,8 @@
 // Everything the palette (⌘K) can do, and the shortcut list. Keys here are the ones App.vue handles.
 
 import { ref } from "vue";
-import { engine, files, folders, showToast } from "./bridge";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { collabApi, engine, files, folders, showToast } from "./bridge";
 import { aiReviewView, experienceView, gitLogView, importSessions, learningStatus, runInTerminal, runTyped, sessionTreeView, shareView, understandingView, worktreesView } from "./commandRunner";
 import { addToPrompt } from "./workspace";
 import { recentProjects } from "./projects";
@@ -11,7 +12,7 @@ import { appearance, zoomBy, type Theme } from "./appearance";
 import { showPanel, showSidebar, sidebarShown, toggleSidebar, workspace } from "./workspace";
 import { checkApp, checkEngine } from "./updates";
 import { canUseTaskRecipes, insertTaskRecipe, taskRecipes } from "./taskRecipes";
-import { markTurnAborted } from "./queue";
+import { stopTurn } from "./queue";
 import {
   canCompact,
   canRetry,
@@ -56,6 +57,25 @@ export function startNewSession(snap: OpenSnapshot) {
   focusComposer();
 }
 
+/** Show this project's one Collab chat in the main window. */
+export async function openCollabChat(root: string) {
+  try {
+    ui.settingsOpen = false;
+    ui.typeOpen = null;
+    await collabApi.openChat(root);
+  } catch (error) { showToast(`Could not open Collab chat: ${error}`); }
+}
+
+/** Archive the current Collab chat as an ordinary session; the next Collab message starts fresh. */
+export async function startFreshCollab(root: string) {
+  const ok = await ask("Keep the current Collab chat in Sessions as an ordinary chat and start a fresh Collab chat with the next message? Nothing is deleted.", { title: "Start fresh Collab chat", kind: "warning", okLabel: "Start fresh", cancelLabel: "Cancel" }).catch(() => false);
+  if (!ok) return;
+  try {
+    await collabApi.reset(root);
+    showToast("The next Collab message starts a fresh chat.");
+  } catch (error) { showToast(`Could not start a fresh Collab chat: ${error}`); }
+}
+
 const THEMES: { theme: Theme; label: string; icon: string }[] = [
   { theme: "system", label: "Match the system", icon: "monitor" },
   { theme: "light", label: "Light", icon: "sun" },
@@ -69,6 +89,8 @@ export function commands(snap: OpenSnapshot): Command[] {
   const add = (command: Command, when = true) => when && list.push(command);
 
   add({ id: "new", group: "Session", label: "New session", icon: "plus", hint: "⌘N", run: () => startNewSession(snap) }, live);
+  add({ id: "collab-open", group: "Session", label: "Open Collab chat", icon: "chat", keywords: "collab companion widget", run: () => void openCollabChat(snap.workspace.root) }, live);
+  add({ id: "collab-reset", group: "Session", label: "Start fresh Collab chat…", icon: "refresh", keywords: "collab companion reset archive new", run: () => void startFreshCollab(snap.workspace.root) }, live && !!snap.collabSessionId);
   add(
     snap.voice.phase === "off"
       ? { id: "voice", group: "Session", label: "Talk to Dial (voice mode)", icon: "mic", hint: "⇧⌘V", keywords: "voice speak talk microphone", run: () => void engine.voiceStart() }
@@ -94,12 +116,12 @@ export function commands(snap: OpenSnapshot): Command[] {
         group: "Session",
         label: "Export as Markdown…",
         icon: "download",
-        run: () => engine.exportSession(snap.workspace.root, session.title),
+        run: () => engine.exportSession(snap, session.title),
       },
       live && snap.entries.length > 0,
     );
     add(
-      { id: "export-html", group: "Session", label: "Export as HTML…", icon: "download", keywords: "export page web share standalone /export --html", run: () => engine.exportSession(snap.workspace.root, session.title, "html") },
+      { id: "export-html", group: "Session", label: "Export as HTML…", icon: "download", keywords: "export page web share standalone /export --html", run: () => engine.exportSession(snap, session.title, "html") },
       live && snap.entries.length > 0,
     );
   }
@@ -117,13 +139,13 @@ export function commands(snap: OpenSnapshot): Command[] {
     { id: "edit", group: "Session", label: "Edit last prompt", icon: "pencil", keywords: "undo resend change", run: () => editLastPrompt(snap) },
     live && canUndo(snap),
   );
-  add({ id: "undo", group: "Session", label: "Undo last turn", icon: "undo", run: () => engine.undoTurn() }, live && canUndo(snap));
-  add({ id: "retry", group: "Session", label: "Retry last prompt", icon: "refresh", keywords: "again failed", run: () => engine.retryTurn() }, canRetry(snap));
+  add({ id: "undo", group: "Session", label: "Undo last turn", icon: "undo", run: () => engine.undoTurn(snap) }, live && canUndo(snap));
+  add({ id: "retry", group: "Session", label: "Retry last prompt", icon: "refresh", keywords: "again failed", run: () => engine.retryTurn(snap) }, canRetry(snap));
   add(
-    { id: "compact", group: "Session", label: "Compact conversation", icon: "compress", keywords: "context summarize free tokens", run: () => engine.compact() },
+    { id: "compact", group: "Session", label: "Compact conversation", icon: "compress", keywords: "context summarize free tokens", run: () => engine.compact(snap) },
     canCompact(snap),
   );
-  add({ id: "stop", group: "Session", label: "Stop the turn", icon: "stop", hint: "Esc", run: () => { markTurnAborted(snap); return engine.abort(); } }, snap.turnRunning);
+  add({ id: "stop", group: "Session", label: "Stop the turn", icon: "stop", hint: "Esc", run: () => stopTurn(snap) }, snap.turnRunning);
   add({ id: "find", group: "Session", label: "Find in conversation", icon: "search", hint: "⌘F", run: openConversationFind }, snap.entries.length > 0);
   add({ id: "focus-composer", group: "Session", label: "Focus the message box", icon: "chat", hint: "⌘L", keywords: "type prompt input", run: () => { ui.settingsOpen = false; focusComposer(); } });
   add({ id: "next-session", group: "Session", label: "Next session", icon: "arrowDown", hint: "⇧⌘]", keywords: "switch down", run: () => stepSession(snap, 1) }, sessionOrder(snap).length > 1);

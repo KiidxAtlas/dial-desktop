@@ -1,3 +1,5 @@
+import { appearancePreference } from '../src/appearancePrefs.ts';
+
 // Browser UI preview (`npm run preview:ui`): the real app with a stand-in for the Tauri backend,
 // fed the Rust design-preview fixtures (`src-tauri/examples/ui_preview_fixtures.rs`). Not part of
 // the app build.
@@ -5,6 +7,7 @@
 //   ?state=session    a turn mid-run, waiting on an approval (the default)
 //   ?state=idle       the same conversation, finished
 //   ?state=approvals  three requests waiting at once
+//   ?state=reusable   an approval that can be remembered for the project or session
 //   ?state=long       long project, session and file names
 //   ?state=offline    the engine could not start
 //   ?state=empty      a new session
@@ -29,6 +32,12 @@ export async function startPreview() {
   }
   let snap = await response.json();
   snap.connection = { state: 'live', model: 'claude-sonnet-4-5', engineVersion: 'preview' };
+  snap.engineId ??= 1;
+  // Training fixtures supplement the real preview inventory on the same snapshot channel.
+  snap.models ??= [];
+  for (const format of ['mlx', 'gguf']) {
+    snap.models.push({ provider: 'mlx', modelId: `demo/${format}`, label: `Example chat · ${format.toUpperCase()}`, local: true });
+  }
   const LONG = 'a-really-long-project-name-that-keeps-going-for-overflow-testing';
   const variants = {
     idle(s) {
@@ -43,6 +52,10 @@ export async function startPreview() {
         { approvalId: 'preview-3', tool: 'bash', summary: 'cargo test -p server limiter -- --nocapture' },
       ];
     },
+    reusable(s) {
+      s.approvals = [{ approvalId: 'preview-reusable', tool: 'write', summary: 'src/server/limiter.rs\n+ 42 lines',
+        preview: { session: 'Every write call, with any arguments and paths.', project: 'Every write call, with any arguments and paths.', unavailableReason: null } }];
+    },
     long(s) {
       s.title = 'Investigate why the rate limiter rejects bursts from authenticated clients behind the corporate proxy';
       s.workspace = { root: `/Users/demo/code/${LONG}`, display: `~/code/${LONG}`, name: LONG };
@@ -55,6 +68,8 @@ export async function startPreview() {
     },
   };
   variants[state]?.(snap);
+  const canSend = () => snap.connection.state === 'live' && !snap.turnRunning;
+  snap.canSend = canSend();
   // Stress sizes: the fixture's first turn repeated, with distinct keys and a little varied text.
   const turns = Number(params.get('turns')) || 0;
   if (turns > 0 && snap.entries?.length) {
@@ -85,10 +100,7 @@ export async function startPreview() {
 
   const theme = params.get('theme');
   if (theme === 'light' || theme === 'dark') {
-    try {
-      const prefs = JSON.parse(localStorage.getItem('dial.appearance') || '{}');
-      localStorage.setItem('dial.appearance', JSON.stringify({ ...prefs, theme }));
-    } catch {}
+    appearancePreference.write({ ...appearancePreference.read(), theme });
   }
 
   let seq = 1;
@@ -96,12 +108,15 @@ export async function startPreview() {
   let nextCallback = 1;
   const listeners = {};
   const emit = (event, payload) => (listeners[event] || []).forEach((id) => callbacks.get(id)?.({ event, id: 0, payload }));
+  const terminals = new Map();
+  let nextTerminal = 1;
   const publish = () => emit('snapshot', { seq: ++seq, base: seq - 1, full: JSON.parse(JSON.stringify(snap)) });
   /** Send only what changed, as the app does while text streams. */
   const patch = (change) => {
     const { entriesFrom, entriesTail, ...fields } = change;
     Object.assign(snap, fields);
     if (entriesFrom !== undefined) snap.entries = snap.entries.slice(0, entriesFrom).concat(entriesTail ?? []);
+    if ('turnRunning' in change || 'connection' in change) change.canSend = snap.canSend = canSend();
     emit('snapshot', { seq: ++seq, base: seq - 1, patch: JSON.parse(JSON.stringify(change)) });
   };
   /** Stream a Markdown answer for `ms`, `chars` per frame; resolves to the frame times seen. */
@@ -133,6 +148,126 @@ export async function startPreview() {
     { root: `/Users/demo/code/${LONG}`, name: LONG, display: `~/code/${LONG}` },
   ];
   window.__preview = { get snap() { return snap; }, set snap(value) { snap = value; publish(); }, publish, patch, stream, calls: [] };
+  let collabRoot = null;
+  const collabId = root => `preview-collab:${root}`;
+  const collabKey = root => `dial.preview.collab:${root}`;
+  // Test harnesses stub `window` without storage or events; the preview then just forgets.
+  const store = typeof sessionStorage === 'undefined' ? null : sessionStorage;
+  const saveCollab = () => {
+    const root = snap.workspace?.root;
+    if (store && root && snap.sessionId === collabId(root)) {
+      store.setItem(collabKey(root), JSON.stringify(snap.entries));
+    }
+  };
+  window.addEventListener?.('pagehide', saveCollab);
+  if (snap.workspace && store?.getItem(collabKey(snap.workspace.root)) != null) {
+    snap.collabSessionId = collabId(snap.workspace.root);
+  }
+  const ready = (capabilities, evidence = 'probe') => ({ state: 'ready', evidence, capabilities });
+  const setup = detail => ({ state: 'needs_setup', evidence: 'runtime', detail });
+  const unknown = detail => ({ state: 'unverified', evidence: 'metadata', detail });
+  const row = (provider, provider_label, model_id, label, role_readiness, extra = {}) => ({
+    provider, provider_label, model_id, label, role_readiness, sources: ['listing'], thinking_levels: [], ...extra,
+  });
+  const inventory = [
+    row('anthropic', 'Anthropic', 'claude-sonnet-4-5', 'Claude Sonnet 4.5', {
+      chat: ready({ vision: true, tools: true }), decision: unknown('The chat route has not been tested with a typed choice.'),
+    }, { sources: ['main'], thinking_levels: ['high'], current: true }),
+    row('mlx', 'Downloaded', 'local-chat.gguf', 'Local chat GGUF', { chat: setup('Install a compatible chat runtime for this checkpoint.') }, { sources: ['local'] }),
+    row('ollama', 'Ollama', 'local-chat:latest', 'Local chat endpoint', { chat: unknown('The server listed the model but has not returned a chat completion to Dial.') }),
+    row('openai', 'OpenAI', 'gpt-image-1', 'GPT Image', { image: ready({ text_to_image: true, image_edit: true }, 'declared') }),
+    row('mflux', 'Downloaded', 'flux-local', 'Flux checkpoint', { image: setup('This pipeline is missing its text encoder and VAE.') }),
+    row('image-server', 'Image endpoint', 'illustrator', 'Illustrator', { image: unknown('This provider has not returned an image for this model.') }),
+    row('ollama', 'Ollama', 'embeddinggemma:latest', 'EmbeddingGemma', { embedding: ready({ dimension: 768 }) }, { current: true }),
+    row('mlx', 'Downloaded', 'bge-m3.gguf', 'BGE-M3 GGUF', { embedding: setup('An embedding-capable runner is required to open this downloaded GGUF checkpoint.') }, { sources: ['local'] }),
+    row('custom:vectors', 'Vectors endpoint', 'vector-model', 'Vector model', { embedding: unknown('Dial has not yet tested whether the endpoint returns finite, stable vectors.') }),
+    row('laya', 'Laya', 'laya-local', 'Laya', { decision: setup('Install the Laya adapter and configure its checkpoint.') }, { decision_service: true }),
+    row('typesafe', 'TypeSafe', 'shared-choices', 'TypeSafe', { decision: ready({ shared_judgment: true, active_message_steering: false }) }, { decision_service: true }),
+  ];
+  const globalSettings = new Map();
+  const projectSettings = new Map();
+  let settingsRevision = 0;
+  function projectLayer() {
+    const root = snap.workspace.root;
+    if (!projectSettings.has(root)) projectSettings.set(root, new Map());
+    return projectSettings.get(root);
+  }
+  // Model the Engine's recursive table merge and report ownership of each effective leaf.
+  function providerSettings(project) {
+    const providers = {}, memberSources = {}, leafSources = {};
+    function merge(target, table, prefix, scope) {
+      for (const [key, value] of Object.entries(table)) {
+        const path = `${prefix}.${key}`;
+        if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length) {
+          const child = Object.hasOwn(target, key) ? target[key] : undefined;
+          Object.defineProperty(target, key, { value: child && typeof child === 'object' && !Array.isArray(child) ? child : {}, enumerable: true, configurable: true, writable: true });
+          merge(target[key], value, path, scope);
+        } else {
+          Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
+          leafSources[path] = scope;
+        }
+      }
+    }
+    for (const [scope, layer] of [['global', globalSettings], ['project', project]]) {
+      for (const [key, value] of layer) {
+        if (!key.startsWith('providers.')) continue;
+        const id = key.slice('providers.'.length);
+        if (!Object.hasOwn(providers, id)) Object.defineProperty(providers, id, { value: {}, enumerable: true });
+        merge(providers[id], value, id, scope);
+        Object.defineProperty(memberSources, id, { value: scope, enumerable: true, configurable: true });
+      }
+    }
+    return { providers, memberSources, leafSources };
+  }
+  // A few editable rows across the engine's tabs. The preview keeps both layers in memory.
+  function buildSettingsPage() {
+    const project = projectLayer();
+    const { providers, memberSources, leafSources } = providerSettings(project);
+    const row = (key, label, tab, section, initial, def, control = { type: 'toggle' }, restart = false) => {
+      const source = project.has(key) ? 'project' : globalSettings.has(key) ? 'global' : undefined;
+      const value = source === 'project' ? project.get(key) : source === 'global' ? globalSettings.get(key)
+        : project.has(`reset:${key}`) || globalSettings.has(`reset:${key}`) ? def : initial;
+      return { key, label, description: `Preview of ${label.toLowerCase()}.`, tab, section, control, value,
+        default: def, modified: value !== def, redacted: false, restart, source };
+    };
+    const pick = (...values) => ({ type: 'select', options: values.map((value) => ({ value, label: value })) });
+    return {
+      savedRevision: ++settingsRevision,
+      tabs: ['Common', 'Appearance', 'Keys', 'Model', 'Connections', 'Safety', 'Tools', 'Memory', 'Learning', 'Experimental', 'Advanced'],
+      settings: [
+        row('ui.show_turn_stats', 'Show turn stats', 'Common', 'Common', true, true),
+        row('ui.show_thinking', 'Show reasoning', 'Appearance', 'Transcript', false, true),
+        row('input.enter_while_busy', 'Enter while Dial works', 'Keys', 'Input', 'queue', 'queue', pick('queue', 'steer')),
+        row('thinking_auto', 'Auto thinking', 'Model', 'Requests', true, false),
+        row('context_window', 'Context window', 'Model', 'Requests', 'auto', 'auto', { type: 'number', auto: true, min: 1024, max: 200000, step: 1024, integer: true }),
+        row('mcp_settings.autostart', 'Start MCP servers with a session', 'Connections', 'MCP', true, true, undefined, true),
+        { ...row('providers', 'Providers', 'Connections', 'Providers', providers, null, { type: 'table' }),
+          source: Object.values(memberSources).includes('project') ? 'project' : Object.keys(memberSources).length ? 'global' : undefined,
+          memberSources, leafSources },
+        row('approval', 'Ask before acting', 'Safety', 'Approvals', 'ask', 'ask', pick('readonly', 'ask', 'write', 'auto')),
+        row('sandbox.mode', 'Sandbox', 'Safety', 'Sandbox', 'dev', 'off', pick('off', 'dev', 'strict')),
+        row('web.search_provider', 'Web search', 'Tools', 'Web', 'auto', 'auto', pick('auto', 'brave', 'duckduckgo')),
+        row('memory.enabled', 'Remember facts across sessions', 'Memory', 'Memory', true, true),
+        row('memory.auto_recall', 'Recall facts automatically', 'Memory', 'Memory', false, true),
+        row('learning.enabled', 'Learn from sessions', 'Learning', 'Learning', false, false),
+        row('experimental.workers', 'Background workers', 'Experimental', 'Experimental', true, false),
+        row('runtime.threads', 'Runtime threads', 'Advanced', 'Runtime', 'auto', 'auto', pick('auto', '4', '8')),
+      ],
+    };
+  }
+  snap.settingsPage = null;
+  function refreshSettings() {
+    const page = buildSettingsPage();
+    patch({ settingsPage: page });
+    return page.savedRevision;
+  }
+  function checkDestination(args) {
+    if (!snap.workspace || args.workspaceRoot !== snap.workspace.root ||
+        (args.expectSession?.sessionId ?? null) !== (snap.sessionId ?? null) ||
+        args.expectSession?.engineId !== snap.engineId) {
+      throw { code: 'scope_changed', message: 'The active session changed' };
+    }
+  }
   window.__dialDevInternals = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
     transformCallback(callback) { const id = nextCallback++; callbacks.set(id, callback); return id; },
@@ -140,9 +275,52 @@ export async function startPreview() {
     convertFileSrc(path) { return path; },
     async invoke(cmd, args) {
       window.__preview.calls.push(cmd);
+      if (cmd === 'plugin:dialog|open') return window.__preview.settingsFile?.input ? '/preview/import-settings.json' : null;
+      if (cmd === 'plugin:dialog|save') {
+        if (args.options?.title?.startsWith('Export session as ')) return args.options.defaultPath;
+        return window.__preview.settingsFile ? '/preview/export-settings.json' : null;
+      }
+      if (cmd === 'settings_file_read' && args.path === '/preview/import-settings.json') return window.__preview.settingsFile.input;
+      if (cmd === 'settings_file_write' && args.path === '/preview/export-settings.json') {
+        window.__preview.settingsFile.output = args.text;
+        return;
+      }
       if (cmd === 'plugin:event|listen') { (listeners[args.event] ||= []).push(args.handler); return args.handler; }
+      if (cmd === 'plugin:dialog|message') {
+        const [ok, cancel] = args.buttons?.OkCancelCustom ?? (args.buttons === 'OkCancel' ? ['Ok', 'Cancel'] : ['Yes', 'No']);
+        return window.confirm(args.message) ? ok : cancel;
+      }
       if (cmd === 'plugin:event|unlisten') return null;
       if (cmd === 'snapshot') return { seq, snapshot: JSON.parse(JSON.stringify(snap)) };
+      if (cmd === 'collab_status' || cmd === 'collab_set') {
+        if (args.workspaceRoot !== snap.workspace?.root) throw new Error('The project changed');
+        if (cmd === 'collab_set') collabRoot = args.enabled ? args.workspaceRoot : null;
+        return collabRoot === args.workspaceRoot;
+      }
+      if (cmd === 'collab_open_chat') {
+        if (args.workspaceRoot !== snap.workspace?.root) throw new Error('The project changed');
+        const id = collabId(args.workspaceRoot);
+        if (snap.sessionId === id) return null;
+        const key = collabKey(args.workspaceRoot);
+        const stored = store?.getItem(key) ?? '[]';
+        store?.setItem(key, stored);
+        settingsRevision = 0;
+        patch({
+          title: 'Collab chat', sessionId: id, collabSessionId: id, entries: JSON.parse(stored),
+          settingsPage: null,
+          sessions: snap.sessions.map(s => ({ ...s, selected: s.id === id })),
+          approvals: [], turnRunning: false,
+        });
+        return null;
+      }
+      if (cmd === 'collab_reset') {
+        if (args.workspaceRoot !== snap.workspace?.root) throw new Error('The project changed');
+        // The mock keeps no archive; it only forgets the binding like the real reset.
+        store?.removeItem(collabKey(args.workspaceRoot));
+        if (snap.sessionId === collabId(args.workspaceRoot)) patch({ collabSessionId: null, entries: [] });
+        else patch({ collabSessionId: null });
+        return null;
+      }
       if (cmd === 'browser_state') return browserState();
       if (cmd === 'browser_tab' || cmd === 'browser_show') {
         if (args.action === 'new') tabs.push(blankTab(activeTab = ++lastTab));
@@ -157,6 +335,23 @@ export async function startPreview() {
         return browserState();
       }
       if (cmd === 'recent_workspaces') return recent;
+      if (cmd === 'terminal_open') {
+        const id = nextTerminal++;
+        const callback = Number(args.output.toJSON().split(':')[1]);
+        let index = 0;
+        const send = (event) => callbacks.get(callback)?.({ index: index++, ...event });
+        const write = (data) => send({ message: { kind: 'data', id, data } });
+        terminals.set(id, { write, end: () => send({ end: true }) });
+        write('Dial preview terminal\r\n$ ');
+        return id;
+      }
+      if (cmd === 'terminal_write') { terminals.get(args.id)?.write(args.data.replace(/\r/g, '\r\n$ ')); return null; }
+      if (cmd === 'terminal_resize') return null;
+      if (cmd === 'terminal_close') {
+        terminals.get(args.id)?.end();
+        terminals.delete(args.id);
+        return null;
+      }
       if (cmd === 'board_usb_devices') return [
         { product: 'Pixel', kind: 'Android device', usb_id: '18d1:4ee2', location: '1:2', functions: ['Android debugging (ADB)', 'Imaging / media transfer'], speed: '480 Mb/s', interfaces: ['#0: 06/01/01', '#1: ff/42/01'] },
         { product: 'Travel drive', kind: 'Mass storage', usb_id: '1234:5678', location: '1:3', functions: ['Mass storage'], speed: '5 Gb/s', interfaces: ['#0: 08/06/50'] },
@@ -225,7 +420,9 @@ export async function startPreview() {
           : 'Boot complete\nSensor retry\ntemp=21.4\ntemp=24.0\ntemp=25.7\ntemp=26.6';
         return { text, bytes: text.length, capped: false };
       }
-      if (cmd === 'models') return ['mlx', 'gguf'].map(format => ({ provider: 'mlx', modelId: `demo/${format}`, label: `Example chat · ${format.toUpperCase()}`, local: true }));
+      if (cmd === 'provider_setup_open') return 1;
+      if (cmd === 'provider_setup_call' && args.method === 'auth_providers') return { providers: [], key_providers: [], endpoint_keys: [] };
+      if (cmd === 'provider_setup_close') return;
       if (cmd.endsWith('_list')) return [];
       if (cmd === 'read_transcript_image') {
         const name = args.path.split('/').pop();
@@ -233,12 +430,55 @@ export async function startPreview() {
         return { path: args.path, name, url: `data:image/svg+xml,${encodeURIComponent(svg)}` };
       }
       if (cmd === 'resume') {
+        saveCollab();
         snap.sessions.forEach((s) => (s.selected = s.id === args.sessionId));
         snap.sessionId = args.sessionId;
+        snap.title = snap.sessions.find(s => s.id === args.sessionId)?.title ?? 'Untitled session';
         publish();
         return null;
       }
       if (cmd === 'engine_call') {
+        if (args.expectSession) checkDestination(args);
+        if (args.method === 'set_setting' || args.method === 'reset_setting') {
+          const { key, scope, value } = args.params;
+          const layer = scope === 'project' ? projectLayer() : globalSettings;
+          if (args.method === 'set_setting') { layer.set(key, value); return { saved: true }; }
+          const removed = layer.delete(key);
+          if (removed) layer.set(`reset:${key}`, true);
+          return { removed };
+        }
+        if (args.method === 'apply_settings') {
+          if (snap.turnRunning) throw { code: 'busy', message: 'Agent busy' };
+          return { applied: 'rebuild' };
+        }
+        if (args.method === 'get_settings') return { settings: [
+          { key: 'model_roles.embedding.provider', value: 'ollama', redacted: false },
+          { key: 'model_roles.embedding.model', value: 'embeddinggemma:latest', redacted: false },
+        ] };
+        if (args.method === 'image_settings') return { ok: false, error: 'No image model assigned.', role: null, options: {} };
+        if (args.method === 'list_models' && args.params?.inventory && !params.has('legacy-inventory')) {
+          const role = args.params.purpose;
+          return { inventory_version: 1, models: inventory.filter(row => !role || row.role_readiness[role]) };
+        }
+        if (args.method === 'verify_model_role') {
+          const { role, provider, model_id } = args.params;
+          const match = inventory.find(row => row.provider === provider && row.model_id === model_id);
+          if (!match?.role_readiness[role]) throw new Error('No matching role candidate in the preview inventory');
+          const capabilities = { chat: { tools: true }, image: { text_to_image: true }, embedding: { dimension: 1024 }, decision: { shared_judgment: true, active_message_steering: false } };
+          const readiness = { ...ready(capabilities[role]), checked_at: 1700000000 };
+          match.role_readiness[role] = readiness;
+          return { role, readiness };
+        }
+        if (args.method === 'list_models' && args.params?.provider && !args.params.inventory) {
+          const id = args.params.provider;
+          const key = `providers.${id}`;
+          if (projectLayer().has(key) || globalSettings.has(key)) {
+            return { models: [], checked: { provider_status: [{ id, state: 'reachable', models: 1 }] } };
+          }
+        }
+        if (args.method === 'list_models') return { models: args.params?.purpose ? [] : [
+          { provider: 'anthropic', model_id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', thinking_levels: ['high'], sources: ['main'] },
+        ] };
         if (args.method === 'runtime_update') {
           const id = 'llama-cpp';
           const receipt = 'preview-runtime-update-receipt';
@@ -308,6 +548,7 @@ export async function startPreview() {
         if (args.method in fixtures) return fixtures[args.method];
         if (args.method === 'get_settings' && args.params?.key in settings) return { key: args.params.key, value: settings[args.params.key], scope: 'global' };
       }
+      if (cmd === 'engine_choice_get') return { choice: null, overriddenBy: null };
       if (cmd === 'relay') return { bind: args.action === 'start' ? args.bind : null };
       if (cmd === 'file_git_log') return [
         { sha: '7af2f53ab7981c2d', subject: 'Keep the limiter clock monotonic', author: 'Ada', date: '2026-11-25T08:00:00Z', refs: 'HEAD -> main' },
@@ -319,31 +560,86 @@ export async function startPreview() {
         { path: 'src/server/router.rs', status: 'M', added: 4, removed: 1, unstaged: true },
       ] };
       if (cmd === 'file_git_stash') return [];
-      // A few engine settings across the engine's tabs, so the Settings menu can be laid out.
-      if (cmd === 'settings') {
-        const row = (key, label, tab, section, value, def, control = { type: 'toggle' }) => ({
-          key, label, description: `Preview of ${label.toLowerCase()}.`, tab, section, control, value, default: def,
-          modified: value !== def, redacted: false, restart: false, source: value !== def ? 'global' : undefined,
-        });
-        const pick = (...values) => ({ type: 'select', options: values.map((value) => ({ value, label: value })) });
-        return {
-          tabs: ['Common', 'Appearance', 'Keys', 'Model', 'Connections', 'Safety', 'Tools', 'Memory', 'Learning', 'Experimental', 'Advanced'],
-          settings: [
-            row('ui.show_turn_stats', 'Show turn stats', 'Common', 'Common', true, true),
-            row('ui.show_thinking', 'Show reasoning', 'Appearance', 'Transcript', false, true),
-            row('input.enter_while_busy', 'Enter while Dial works', 'Keys', 'Input', 'queue', 'queue', pick('queue', 'steer')),
-            row('thinking_auto', 'Auto thinking', 'Model', 'Requests', true, false),
-            row('mcp_settings.autostart', 'Start MCP servers with a session', 'Connections', 'MCP', true, true),
-            row('approval', 'Ask before acting', 'Safety', 'Approvals', 'ask', 'ask', pick('readonly', 'ask', 'write', 'auto')),
-            row('sandbox.mode', 'Sandbox', 'Safety', 'Sandbox', 'dev', 'off', pick('off', 'dev', 'strict')),
-            row('web.search_provider', 'Web search', 'Tools', 'Web', 'auto', 'auto', pick('auto', 'brave', 'duckduckgo')),
-            row('memory.enabled', 'Remember facts across sessions', 'Memory', 'Memory', true, true),
-            row('memory.auto_recall', 'Recall facts automatically', 'Memory', 'Memory', false, true),
-            row('learning.enabled', 'Learn from sessions', 'Learning', 'Learning', false, false),
-            row('experimental.workers', 'Background workers', 'Experimental', 'Experimental', true, false),
-            row('runtime.threads', 'Runtime threads', 'Advanced', 'Runtime', 'auto', 'auto', pick('auto', '4', '8')),
-          ],
-        };
+      if (cmd === 'reconnect' && snap.workspace) {
+        if (args?.expectSession) checkDestination(args);
+        settingsRevision = 0;
+        patch({ engineId: snap.engineId + 1, settingsPage: null });
+        return;
+      }
+      if (cmd === 'set_model' || cmd === 'set_thinking') {
+        checkDestination(args);
+        return true;
+      }
+      if (cmd === 'write_setting') {
+        checkDestination(args);
+        const { write, scope } = args;
+        const layer = scope === 'global' ? globalSettings : projectLayer();
+        const reply = write.action === 'reset' ? { removed: layer.delete(write.key) } : { saved: true };
+        if (reply.removed) layer.set(`reset:${write.key}`, true);
+        if (write.action === 'set') for (const [key, value] of Object.entries({ ...write.linked, [write.key]: write.value })) {
+          layer.set(key, value);
+        }
+        refreshSettings();
+        return reply;
+      }
+      if (['send_prompt', 'steer', 'undo_turn', 'export_session', 'retry_turn', 'compact_session'].includes(cmd)) {
+        checkDestination(args);
+        if (snap.connection.state !== 'live') throw new Error('Dial is not connected');
+        if (cmd === 'export_session') {
+          // The browser preview never writes files. Record the confirmed destination.
+          window.__preview.lastExport = { path: args.path, sessionId: snap.sessionId, engineId: snap.engineId };
+          patch({ toast: `Preview export: ${args.path}` });
+          return null;
+        }
+        if (cmd === 'steer') {
+          if (!snap.turnRunning) throw new Error('The turn is not running');
+          const text = args.text.trim();
+          if (!text) throw new Error('Type the guidance to add');
+          patch({ entriesFrom: snap.entries.length, entriesTail: [{ kind: 'notice', message: text, lane: 'user', noticeKind: 'steer' }] });
+          return null;
+        }
+        if (snap.turnRunning) throw new Error('A turn is already running');
+        if (cmd === 'retry_turn') {
+          if (!snap.entries.some(entry => entry.kind === 'user')) throw new Error('There is no prompt to retry');
+          patch({ turnRunning: true });
+          return null;
+        }
+        if (cmd === 'compact_session') {
+          if (!snap.entries.length) throw new Error('There is nothing to compact yet');
+          const handoff = args.method === 'handoff';
+          return { compacted: !handoff, context_reset: handoff };
+        }
+        if (cmd === 'undo_turn') {
+          const at = snap.entries.findLastIndex(entry => entry.kind === 'user');
+          if (at < 0) throw new Error('There is no turn to undo');
+          const dropped = snap.entries.length - at;
+          patch({ entriesFrom: at, entriesTail: [] });
+          return { outcome: 'complete', dropped };
+        }
+        const text = args.text.trim();
+        const images = (args.images?.length ?? 0) + (args.inlineImages?.length ?? 0);
+        if (!text && !images && !args.documents?.length) throw new Error('The prompt is empty');
+        patch({ turnRunning: true, entriesFrom: snap.entries.length, entriesTail: [{ kind: 'user', text, images }] });
+        return null;
+      }
+      if (['abort', 'approve', 'set_approval', 'question_presented', 'answer_question'].includes(cmd)) {
+        checkDestination(args);
+        if (cmd === 'abort') patch({ turnRunning: false });
+        if (cmd === 'approve') patch({ approvals: snap.approvals.filter(a => a.approvalId !== args.approvalId) });
+        if (cmd === 'set_approval') patch({ approval: args.mode });
+        if (cmd === 'answer_question') patch({ question: null });
+        return;
+      }
+      if (cmd === 'refresh_settings') {
+        // Browser scenarios can replace this response or pause it without changing the shipped bridge.
+        checkDestination(args);
+        return refreshSettings();
+      }
+      if (cmd === 'apply_saved_settings') {
+        if (args?.expectSession) checkDestination(args);
+        if (!snap.workspace || snap.connection.state !== 'live') throw new Error('Dial is not connected');
+        refreshSettings();
+        return true;
       }
       if (cmd === 'list_dir') return args.path ? [] : [
         { name: 'src', path: 'src', dir: true },

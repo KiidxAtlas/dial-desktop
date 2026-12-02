@@ -1,4 +1,5 @@
 // Mirrors `src-tauri/src/view.rs`: the snapshot the Rust side publishes as the `snapshot` event.
+import type { RoleReadiness } from "./roleInventory";
 
 export type Connection =
   | { state: "starting" }
@@ -86,6 +87,7 @@ export interface Approval {
   approvalId: string;
   tool: string;
   summary: string;
+  preview?: { session: string | null; project: string | null; unavailableReason: string | null } | null;
 }
 
 export interface QuestionOption {
@@ -170,7 +172,7 @@ export interface MemoryFit {
   contextTokens: number;
   maxContextTokens: number;
 }
-/** One model the user can switch to (the `models` event). */
+/** One model the selected worker can switch to. */
 export interface ModelOption {
   provider: string;
   modelId: string;
@@ -196,6 +198,7 @@ export interface ModelOption {
     installed?: Record<string, boolean>;
   } | null;
   memoryFit?: MemoryFit | null;
+  roleReadiness?: RoleReadiness;
 }
 export interface TranscriptHit {
   session_id: string;
@@ -241,6 +244,53 @@ export interface ModelProgress {
 }
 export type ApprovalMode = "readonly" | "ask" | "write" | "auto";
 
+export interface CollabTask {
+  id: number;
+  goal: string;
+  state: "queued" | "running" | "done" | "failed" | string;
+}
+
+export interface CollabDelegation {
+  id: number;
+  goal: string;
+  prompt: string;
+  sessionId: string | null;
+  state: "queued" | "running" | "needs_approval" | "needs_answer" | "done" | "failed" | "idle" | string;
+  summary: string | null;
+}
+
+export interface CollabNote {
+  id: number;
+  kind: string;
+  text: string;
+}
+
+export interface CollabLead {
+  id: number;
+  title: string;
+  why: string;
+  source: string | null;
+}
+
+export interface CollabProposal {
+  id: number;
+  kind: string;
+  title: string;
+  detail: string;
+}
+
+export interface CollabMind {
+  tasks: CollabTask[];
+  delegations: CollabDelegation[];
+  notes: CollabNote[];
+  leads: CollabLead[];
+  proposals: CollabProposal[];
+  unread: number;
+  checkInAt: number | null;
+  held: boolean;
+  stepsLeft: number;
+}
+
 export interface Snapshot {
   platform: string;
   appleSilicon: boolean;
@@ -250,10 +300,15 @@ export interface Snapshot {
   engineId?: number | null;
   title: string;
   model: ModelInfo | null;
+  models: ModelOption[];
+  settingsPage: SettingsPage | null;
   approval: ApprovalMode | null;
   loadingLocalModel?: string | null;
   localLoadFailure?: { sessionId: string; provider: string; modelId: string; error: string } | null;
   sessionId: string | null;
+  collabSessionId?: string | null;
+  /** Populated only when the active session on screen is the project's Collab chat. */
+  collabMind?: CollabMind | null;
   startupDraftKey?: string | null;
   historyLoading: boolean;
   showThinking: boolean;
@@ -274,7 +329,64 @@ export interface Snapshot {
   voice: VoiceView;
 }
 
-export interface TurnFiles { paths: string[]; incomplete: string | null }
+export type ProofState = "passed" | "regression" | "pre_existing_failure" | "new_failure" | "stale" | "not_run";
+
+export interface ChangesetFile {
+  path: string;
+  writers?: string[];
+  overlap?: string | null;
+  later_turns?: number[];
+  contract_rules?: string[];
+}
+
+export interface ChangesetGroup {
+  id: string;
+  label: string;
+  intent: string;
+  contract_rules?: string[];
+  files: ChangesetFile[];
+}
+
+export interface ChangesetCheck {
+  name: string;
+  command: string;
+  status: string;
+  proof_state: ProofState;
+  baseline_status?: string | null;
+  required_by_contract?: string[];
+  ran: boolean;
+  current: boolean;
+}
+
+export interface ChangesetSummary {
+  files_changed: number;
+  checks_passed: number;
+  checks_failed: number;
+  regressions: number;
+  pre_existing_failures: number;
+  checks_stale: number;
+  checks_not_run: number;
+}
+
+export interface ChangesetContract {
+  active: boolean;
+  block_regressions: boolean;
+  triggered_rules?: string[];
+  missing_required_checks?: string[];
+}
+
+export interface TurnChangeset {
+  checkpoint_turn?: number | null;
+  outcome: string;
+  groups: ChangesetGroup[];
+  checks: ChangesetCheck[];
+  summary: ChangesetSummary;
+  contract: ChangesetContract;
+  uncheckpointed_shell_commands: number;
+  uncheckpointed_extension_calls: number;
+}
+
+export interface TurnFiles { paths: string[]; incomplete: string | null; changeset?: TurnChangeset | null }
 
 export type VoicePhase = "off" | "starting" | "listening" | "thinking" | "speaking" | "paused";
 
@@ -348,9 +460,15 @@ export interface Setting {
   restart: boolean;
   /** The saved layer that sets it; absent for defaults and on engines that do not report it. */
   source?: SettingScope;
+  /** Layer per immediate table member; the table's own source is only an aggregate. */
+  memberSources?: Record<string, SettingScope>;
+  /** Saved layer per effective leaf, relative to the table key. */
+  leafSources?: Record<string, SettingScope>;
 }
 
 export interface SettingsPage {
+  /** Wire revision of the newest successful saved-value read on the enclosing worker. */
+  savedRevision: number;
   tabs: string[];
   settings: Setting[];
 }

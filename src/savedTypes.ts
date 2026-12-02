@@ -303,13 +303,20 @@ export async function sendInType(id: string, text: string, attachments: Paramete
   if (!root) return false;
   try {
     let session: string | null = (await typeApi.get(id)).def.sessions[root] ?? null;
+    if (ui.typeOpen !== id || snapshot.value?.workspace?.root !== root) return false;
     if (session && snapshot.value?.sessionId !== session) {
       await openType(id);
       if (snapshot.value?.sessionId !== session) return false;
     }
     const first = !session;
     if (!session) session = await startTypeSession(id, root);
-    if (!session || !(await until(ready, 10000))) throw new Error("Dial is not ready yet; try again in a moment");
+    const target = () => {
+      const s = snapshot.value;
+      return ui.typeOpen === id && s?.workspace?.root === root && s.sessionId === session && ready() ? s : null;
+    };
+    if (!session || !(await until(() => !!target(), 10000))) throw new Error("Dial is not ready yet; try again in a moment");
+    const destination = target();
+    if (!destination) return false;
     if (first) {
       // Named while the session is idle: the engine refuses a rename during a turn.
       const t = types.list.find((x) => x.id === id);
@@ -321,7 +328,8 @@ export async function sendInType(id: string, text: string, attachments: Paramete
         // An unnamed conversation still works.
       }
     }
-    return await engine.send(text, attachments, { workspaceRoot: root, sessionId: session, typeId: id });
+    if (ui.typeOpen !== id) return false;
+    return await engine.send(text, attachments, { workspaceRoot: root, sessionId: session, engineId: destination.engineId, typeId: id });
   } catch (error) {
     showToast(`Could not send: ${error instanceof Error ? error.message : error}`);
     return false;
@@ -426,7 +434,7 @@ export async function saveTo(id: string, save: PendingSave): Promise<boolean> {
     const prompt = savePrompt(def, hasApp, save);
     const session = def.sessions[root];
     if (session && session === snap.sessionId) {
-      return await engine.send(prompt, [], { workspaceRoot: root, sessionId: session, typeId: def.id });
+      return await engine.send(prompt, [], { workspaceRoot: root, sessionId: session, engineId: snap.engineId, typeId: def.id });
     }
     if (session) {
       await invoke("send_background", { workspaceRoot: root, sessionId: session, text: prompt, typeId: def.id });

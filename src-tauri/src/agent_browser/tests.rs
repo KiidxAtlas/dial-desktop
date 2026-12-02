@@ -394,6 +394,8 @@ fn setting(key: &str, source: Option<&str>, redacted: bool) -> crate::settings::
         redacted,
         restart: false,
         source: source.map(Into::into),
+        member_sources: Default::default(),
+        leaf_sources: Default::default(),
     }
 }
 

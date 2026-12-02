@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import type { OpenSnapshot, Session, TranscriptHit, Workspace } from "../types";
-import { engine, folders, hiddenSessions, snapshot } from "../bridge";
+import { collabApi, engine, folders, hiddenSessions, snapshot } from "../bridge";
+import { openCollabChat, startFreshCollab } from "../commands";
 import { commandKey, shortcutLabel } from "../keysGuard";
 import { useTranscriptSearch } from "../transcriptSearch";
 import { hasQueuedFollowUp } from "../queue";
@@ -9,7 +10,7 @@ import RecentlyDeleted from "./RecentlyDeleted.vue";
 import { engineUpdateAvailable, installEngine, needsEngineInstall, updateEngine, updates } from "../updates";
 import { focusComposer, openMenu, ui } from "../ui";
 import { clickKind, pickAfter } from "../picking";
-import { copyText, finishRename, goToSession, sessionGroups, sessionItems, sessionStatus, startRename } from "../sessionActions";
+import { changeChatFolders, copyText, fileChatsItem, finishRename, goToSession, nameChatFolderItem, sessionGroups, sessionItems, sessionStatus, startRename } from "../sessionActions";
 import { isTypeSession } from "../savedTypes";
 import { clearRecentProjects, forgetProject, loadRecentProjects, projectItems, recentProjects as recent } from "../projects";
 import Icon from "./Icon.vue";
@@ -17,11 +18,23 @@ import Logo from "./Logo.vue";
 import SidebarTypes from "./types/SidebarTypes.vue";
 import SidebarIdentities from "./identities/SidebarIdentities.vue";
 import type { SidebarView } from "../sidebarView";
+import { deleteChatFolder, fileChats, toggleChatFolder, type ChatFolder } from "../chatFolders";
 
 const props = defineProps<{ snap: SidebarView }>();
 
 const live = computed(() => props.snap.connection.state === "live");
 const openingId = computed(() => ui.opening?.root === props.snap.workspace.root ? ui.opening.id : null);
+const collabAvailable = ref(false);
+watch(() => props.snap.workspace.root, async (root, _, onCleanup) => {
+  let current = true;
+  onCleanup(() => { current = false; });
+  collabAvailable.value = false;
+  const status = await collabApi.status(root).catch(() => null);
+  if (current) collabAvailable.value = status !== null;
+}, { immediate: true });
+const collabSelected = computed(() => !!props.snap.collabSessionId && props.snap.sessionId === props.snap.collabSessionId && !ui.settingsOpen && !ui.typeOpen);
+function openCollabRow() { void openCollabChat(props.snap.workspace.root); }
+function collabMenu() { if (props.snap.collabSessionId && live.value) void startFreshCollab(props.snap.workspace.root); }
 const searchMessages = ref(false);
 const { results, searching, searchError, canExpand, loadMore, searchTranscripts } = useTranscriptSearch(
   () => props.snap.workspace.root, () => ui.sessionFilter, computed(() => searchMessages.value && live.value), engine.searchTranscripts,
@@ -54,7 +67,7 @@ async function openHit(hit: TranscriptHit) {
 // Streaming replaces the snapshot, but unchanged rows and workspace keep their identity.
 const rows = computed(() => props.snap.sessions);
 const project = computed(() => props.snap.workspace);
-const groups = computed(() => sessionGroups({ sessions: rows.value, workspace: project.value }, ui.sessionFilter));
+const groups = computed(() => sessionGroups({ sessions: rows.value, workspace: project.value, collabSessionId: props.snap.collabSessionId }, ui.sessionFilter));
 const sessions = computed(() => groups.value.flatMap((g) => g.sessions));
 /** ⌘1–9 numbers for the first nine rows, shown while ⌘ is held. */
 const jumpNumber = computed(() => new Map(sessions.value.slice(0, 9).map((s, i) => [s.id, i + 1])));
@@ -154,6 +167,22 @@ function newSession() {
   focusComposer();
 }
 
+function newChatFolder(event: MouseEvent) {
+  openMenu(event, [nameChatFolderItem(project.value.root)], event.type === 'click' ? event.currentTarget as HTMLElement : null, 'Chat folders');
+}
+
+function folderActions(event: MouseEvent, folder: ChatFolder) {
+  const root = project.value.root;
+  openMenu(event, [nameChatFolderItem(root), nameChatFolderItem(root, folder), {
+    label: 'Remove folder (keep chats)', icon: 'trash', danger: true,
+    run: () => changeChatFolders(() => deleteChatFolder(root, folder.id)),
+  }], event.type === 'click' ? event.currentTarget as HTMLElement : null, folder.name);
+}
+
+function toggleFolder(folder: ChatFolder) {
+  if (!ui.sessionFilter.trim()) changeChatFolders(() => toggleChatFolder(project.value.root, folder.id));
+}
+
 // Picking several sessions (see `picking.ts`); a plain click opens the session.
 const anchor = ref<string | null>(null);
 
@@ -168,6 +197,62 @@ function pick(session: Session, kind: ReturnType<typeof clickKind>) {
 }
 
 const pickedSessions = computed(() => sessions.value.filter((s) => ui.picked.has(s.id)));
+
+// Use pointer capture for in-app moves, leaving the native file-drop bridge alone.
+const draggingChats = ref(false);
+const dropFolder = ref<string | null>(null);
+let chatDrag: { pointer: number; x: number; y: number; root: string; ids: string[] } | null = null;
+let suppressDragClick = false;
+
+function startChatDrag(event: PointerEvent, session: Session) {
+  if (!event.isPrimary || event.button !== 0 || event.pointerType === 'touch' || renamingHere(session.id) ||
+      (event.target as Element).closest('button, input')) return;
+  chatDrag = {
+    pointer: event.pointerId, x: event.clientX, y: event.clientY, root: project.value.root,
+    ids: ui.picked.has(session.id) ? pickedSessions.value.map(s => s.id) : [session.id],
+  };
+}
+
+function folderAtPointer(event: PointerEvent) {
+  const header = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-chat-folder]');
+  return header && (event.currentTarget as HTMLElement).contains(header) ? header.dataset.chatFolder ?? null : null;
+}
+
+function trackChatDrag(event: PointerEvent) {
+  if (!chatDrag || chatDrag.pointer !== event.pointerId) return;
+  if (chatDrag.root !== project.value.root || !(event.buttons & 1)) return clearChatDrag();
+  if (!draggingChats.value) {
+    if (Math.hypot(event.clientX - chatDrag.x, event.clientY - chatDrag.y) < 5) return;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    draggingChats.value = true;
+  }
+  dropFolder.value = folderAtPointer(event);
+}
+
+function clearChatDrag(event?: PointerEvent) {
+  if (event && chatDrag?.pointer !== event.pointerId) return;
+  chatDrag = null;
+  draggingChats.value = false;
+  dropFolder.value = null;
+}
+
+function finishChatDrag(event: PointerEvent) {
+  const drag = chatDrag;
+  if (!drag || drag.pointer !== event.pointerId) return;
+  const folderId = draggingChats.value ? folderAtPointer(event) : null;
+  suppressDragClick = draggingChats.value;
+  clearChatDrag();
+  if (!folderId || drag.root !== project.value.root) return;
+  const ids = drag.ids.filter(id => sessions.value.some(s => s.id === id));
+  if (ids.length) changeChatFolders(() => fileChats(drag.root, ids, folderId));
+}
+
+function stopDragClick(event: MouseEvent) {
+  if (!suppressDragClick || event.detail === 0) return;
+  suppressDragClick = false;
+  event.preventDefault();
+  event.stopPropagation();
+}
 
 async function remove(list: { id: string; title: string }[]) {
   // Moving rows to Recently Deleted also removes them from the selection.
@@ -187,6 +272,7 @@ function menuFor(event: MouseEvent, s: Session, anchor?: HTMLElement | null) {
         icon: pinned ? "unpin" : "pin",
         run: () => list.forEach((p) => engine.pinSession(p.id, !pinned)),
       },
+      fileChatsItem(project.value.root, list),
       { divider: true },
       { label: `Move ${list.length} sessions to Recently Deleted`, icon: "trash", danger: true, hint: shortcutLabel("⌫", mac), run: () => remove(list) },
     ]);
@@ -243,7 +329,11 @@ function onKey(event: KeyboardEvent) {
 </script>
 
 <template>
-  <aside class="sidebar">
+  <aside class="sidebar" :class="{ 'dragging-chats': draggingChats }"
+    @pointerdown.capture="suppressDragClick = false" @pointermove="trackChatDrag" @pointerup="finishChatDrag"
+    @pointercancel="clearChatDrag" @lostpointercapture="clearChatDrag" @pointerleave="draggingChats || clearChatDrag($event)"
+    @click.capture="stopDragClick"
+  >
     <div class="brand" data-tauri-drag-region>
       <Logo :size="18" />
       <span class="word" data-tauri-drag-region>Dial</span>
@@ -256,6 +346,9 @@ function onKey(event: KeyboardEvent) {
       <button class="item new" :disabled="!live" :title="`Start a fresh session (${mod}N)`" @click="newSession">
         <span class="plus"><Icon name="plus" :size="13" /></span>
         New session
+      </button>
+      <button class="item" title="Organize this project’s chats into folders" @click="newChatFolder" @contextmenu="newChatFolder">
+        <Icon name="folder" :size="16" /> New chat folder
       </button>
       <form class="item search" @submit.prevent="searchAllMessages">
         <Icon name="search" :size="16" />
@@ -287,18 +380,32 @@ function onKey(event: KeyboardEvent) {
         <p v-else-if="results.has_more" class="empty">Search is limited to the first 1,000 matches. Refine your search for more specific results.</p>
       </template>
     </nav>
-    <nav v-else class="list" aria-label="Sessions" @keydown="onKey">
-      <p v-if="!sessions.length" class="empty">
+    <nav v-else class="list" aria-label="Sessions" @keydown="onKey" @contextmenu="newChatFolder">
+      <button v-if="collabAvailable" type="button" class="session collab-session" :class="{ selected: collabSelected }"
+        :aria-current="collabSelected ? 'true' : undefined" :disabled="!live" title="This project's Collab chat · right-click to start fresh"
+        @click="openCollabRow" @contextmenu.prevent.stop="collabMenu">
+        <Icon name="chat" :size="15" /> Collab chat
+      </button>
+      <p v-if="!groups.length" class="empty">
         {{ snap.sessions.length ? "No sessions match." : "Your sessions appear here." }}
       </p>
-      <template v-for="group in groups" :key="group.name">
-        <div class="label">{{ group.name }}</div>
+      <template v-for="group in groups" :key="group.folder ? `folder:${group.folder.id}` : group.name">
+        <div v-if="group.folder" class="label folder-header" :data-chat-folder="group.folder.id"
+          :class="{ 'drop-folder': dropFolder === group.folder.id }" @contextmenu="folderActions($event, group.folder)">
+          <button class="folder-toggle" :aria-expanded="!!ui.sessionFilter.trim() || !group.folder.collapsed" :disabled="!!ui.sessionFilter.trim()" @click="toggleFolder(group.folder)">
+            <Icon :name="!ui.sessionFilter.trim() && group.folder.collapsed ? 'chevronRight' : 'chevronDown'" :size="12" />
+            <Icon name="folder" :size="14" /> <span class="truncate">{{ group.name }}</span>
+          </button>
+          <button class="row-btn" :aria-label="`Actions for ${group.name}`" @click="folderActions($event, group.folder)"><Icon name="more" :size="14" /></button>
+        </div>
+        <div v-else class="label">{{ group.name }}</div>
         <div
           v-for="s in group.sessions"
           :key="s.id"
           class="session"
           :class="{
             selected: s.selected && !ui.settingsOpen && !ui.typeOpen,
+            filed: !!group.folder,
             opening: openingId === s.id,
             picked: ui.picked.has(s.id),
             editing: renamingHere(s.id),
@@ -310,6 +417,7 @@ function onKey(event: KeyboardEvent) {
           :aria-pressed="ui.picked.has(s.id)"
           :aria-busy="openingId === s.id || undefined"
           :title="`${s.title}\n${sessionStatus(s, snap) || s.meta}`"
+          @pointerdown="startChatDrag($event, s)"
           @click="renamingHere(s.id) || pick(s, clickKind($event))"
           @dblclick="startRename(s.id, 'sidebar')"
           @contextmenu="menuFor($event, s)"
@@ -619,6 +727,19 @@ function onKey(event: KeyboardEvent) {
 .list .label ~ .label {
   margin-top: 12px;
 }
+.folder-header { display: flex; align-items: center; gap: 4px; padding: 0 4px; }
+.folder-header.drop-folder {
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.dragging-chats, .dragging-chats :is(.session, .folder-header, .folder-header button) { cursor: grabbing; }
+.folder-toggle { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; text-align: left; padding: 4px 2px; border-radius: var(--radius-sm); }
+.folder-toggle:not(:disabled):hover, .folder-toggle:focus-visible { background: var(--hover); color: var(--text); }
+.folder-toggle svg { flex: none; }
+.folder-header .row-btn { opacity: 1; position: static; pointer-events: auto; transform: none; flex: none; }
+.session.filed { margin-left: 12px; }
 .rename {
   flex: 1;
   min-width: 0;
@@ -684,6 +805,8 @@ function onKey(event: KeyboardEvent) {
     background 120ms var(--ease),
     color 120ms var(--ease);
 }
+.session:not(.editing) { user-select: none; }
+.collab-session:disabled { opacity: .5; }
 /* A session at work or waiting gets a second line saying which, so the list reads as a board. */
 .session.busy {
   height: 46px;

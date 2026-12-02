@@ -4,18 +4,19 @@ How the sidebar lists sessions and what happens when you open one.
 
 ## The sidebar
 
-Sessions are grouped, top to bottom:
+Sessions are grouped, top to bottom. Filed chats appear in their folders instead of the status, pin or age groups.
 
 | Group | What is in it |
 | --- | --- |
 | **Needs you** | Sessions waiting for an approval or answer, in any engine. |
 | **Working** | Sessions running a turn, in any engine. |
 | **Pinned** | Pinned sessions that are idle. |
+| **Chat folders** | Chats you've filed, including working, waiting and pinned chats. |
 | **Recents** | Every other session with messages or a saved draft, newest activity first. When they span more than one age, Recents splits into **Today**, **Yesterday**, **This week** and **Older**. |
 | **New session** | The blank session on screen, until it has a message or a draft. |
 
-A row under **Needs you** or **Working** says so under its title; the session on screen names its
-question, the approval it asks for, or its current plan step. Within Recents, the order follows
+A working or waiting row says so under its title, even inside a folder; the session on screen names
+its question, the approval it asks for, or its current plan step. Within Recents, the order follows
 activity, not attention:
 
 - **Only conversation activity moves a session.** Recents uses the engine's last conversation timestamp, as does `dial -c`. With older engines Desktop preserves the previous position and age group until the message count changes.
@@ -26,6 +27,9 @@ activity, not attention:
 
 The sidebar filter searches titles; switch it to **Messages** to search saved conversations.
 
+Right-click in the Sessions list to create a chat folder. Drag a chat onto the folder header or use
+**Move to chat folder…** in the chat's menu. Filing a working chat does not interrupt its turn.
+
 ## Opening a session
 
 Each running session has its own `dial rpc` engine (see `src-tauri/src/tabs.rs`):
@@ -33,10 +37,27 @@ Each running session has its own `dial rpc` engine (see `src-tauri/src/tabs.rs`)
 - If the engine on screen is idle, the session opens in it (`resume`).
 - If that engine is working, it keeps running in the background and a second engine opens the
   session. Clicking a running session returns to the engine that owns it rather than opening a copy.
+  If the first engine unexpectedly reports that it is busy, Desktop tries once in a second
+  engine in the original project, even if you switched projects while waiting.
 - A background engine closes when its turn ends and nothing waits for you.
 - A runtime install started in **Settings → Updates** can also finish in the background. Its
   result stays with the session that started it. Switching away discards any review you have not
   confirmed, and reconnecting waits until the install is done.
+- Settings writes, engine restarts, and model/reasoning changes name the workspace, engine worker,
+  and conversation they started from. Reopening the same conversation does not make a stale
+  request valid. A Settings save confirms persistence separately from applying it or restarting.
+  Model and reasoning changes made during a turn wait on that worker. A superseded queued choice
+  is not reported as applied; confirmation comes from the matching engine reply.
+- Stop, approval decisions, approval mode, and question responses also name the worker that
+  showed them. Stop, approval decisions, approval mode, and answers wait for that engine's
+  reply. Opening the same session on a replacement engine does not make an old action valid.
+  A question must be acknowledged before it can be answered or skipped. Retrying an unacknowledged
+  question keeps what you typed. The companion can answer single questions by choice or text.
+- The window keeps draining replies for parked projects. A reserved Desktop app restart blocks
+  new work in both selected and parked projects, including background Collab research.
+  A queued Collab message waiting to reopen its saved chat stays queued until the reservation
+  clears. Completed replies stay in the original chat; the hidden companion does not replay them
+  when you return to the project.
 - Opening a session held by another Dial process (a terminal or another window) shows **Attached chat** in the Terminal panel. It lets you follow the conversation and send input to its owner without creating a copy. Detaching closes that view, not the original session.
   Older engines could interpret `attach <id>` as a new prompt instead. Desktop now checks for support first; old conversations named exactly like that command are searchable but not suggested in Recents.
 - `/dump` and `/trace` use the selected session's exact ID. Desktop will not launch a separate engine for a session-only command that the connected engine cannot serve.

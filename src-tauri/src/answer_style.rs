@@ -37,10 +37,16 @@ to follow), include one without waiting to be asked. Use at most one or two per 
 they add real value. Skip them for short factual replies, code changes and reviews, or when the \
 user wants plain text.";
 
-const DIAGRAMS: &str = "Diagrams and charts: a fenced mermaid block (flowchart, sequenceDiagram, \
-stateDiagram-v2, classDiagram, erDiagram, timeline, or xychart-beta for charts). Keep them small \
-with short plain labels. Lay out a chain of more than four steps top-down (flowchart TD) so it \
-fits the answer column.";
+const DIAGRAMS: &str = "Diagrams and charts: use a fenced mermaid block (flowchart, sequenceDiagram, \
+stateDiagram-v2, classDiagram, erDiagram, timeline, or xychart-beta for charts). A Mermaid diagram \
+is static. For a flowchart, start with one clear reading direction and aim for 4–7 nodes. Use short \
+node labels and label edges only when their meaning is otherwise unclear. Avoid parallel arrows \
+in opposite directions between the same two nodes: show the main flow and explain the return path \
+in text, or use a sequence diagram if the exchange itself matters. Use flowchart TD for longer \
+chains so they fit the answer column. Put detailed contracts, exceptions, and repeated labels in \
+prose or a table instead of crowding the diagram.";
+
+pub const CHAT_MOVE: &str = r#"If the user asks to move a chat to another project in Dial Desktop, propose the move by ending your answer with a fenced dial-move-chat block. Put one line of JSON inside: {"path":"/absolute/destination/project"} for this chat, or add "chat" with the exact title or ID of another chat in the current project. Separate the block from preceding text by a blank line. If the destination is unclear, ask which project. The user reviews and confirms the move in Desktop; do not claim it already happened or try to edit the journal yourself."#;
 
 const CARDS: &str = r#"Interactive cards: one fenced dial-app block of JSON (no scripts or HTML) with "title", "kind" and optional "followUps" like [{"label":"Go deeper","ask":"Explain … in more detail"}]. Kinds:
 - "guide": {"steps":[{"title":"Install","text":"Markdown","checklist":["Node 20 installed"]}]}
@@ -48,7 +54,7 @@ const CARDS: &str = r#"Interactive cards: one fenced dial-app block of JSON (no 
 - "compare": {"tabs":[{"label":"Option A","text":"Markdown"}]} with 2-8 tabs.
 - "explore": {"diagram":"flowchart LR\n  A[Client] --> B[Server]","intro":"Markdown","nodes":{"A":{"text":"Markdown"},"B":{"text":"Markdown"}}}, keyed by Mermaid node id. Use a flowchart or stateDiagram-v2 (other diagram types have no clickable nodes) and give every node and subgraph an entry, so none is left unexplained. Keep it to about 12 nodes so it reads at a glance; for a bigger system show the top level and offer the parts as followUps.
 - "screens": branching steps {"screens":[{"id":"start","text":"Markdown","choices":[{"label":"Next","to":"end"}]},{"id":"end","text":"Done"}]}.
-Text fields are Markdown. Keep labels short."#;
+Text fields are Markdown. Keep labels short. Use one card instead of duplicating the same information in a static diagram. Use an explore card when selecting a part should reveal a useful explanation; use a static diagram if there is nothing useful to click. For explore flowcharts, aim for 4–7 nodes in one reading direction, avoid opposing arrows between the same nodes, and put detail in the node explanations instead of on the edges."#;
 
 impl AnswerStyle {
     /// The text appended to the system prompt; `None` when both switches are off.

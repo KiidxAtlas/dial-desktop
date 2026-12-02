@@ -5,11 +5,13 @@
 //! [`dial_client::Conversation`], the shared view model every Dial frontend uses.
 
 use crate::engine::{Command, Purpose, QuestionRef, Update};
+use crate::settings::{self, SettingsView};
 use crate::voice::{self, Voice};
 use dial_client::{Conversation, Entry, Message, Ready, RequestId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Legacy unmarked compaction frame prepended by older engines' model-visible `messages()`.
@@ -34,14 +36,25 @@ pub(crate) fn has_compaction_truncation(messages: &[Value]) -> bool {
 pub(crate) struct TurnFiles {
     paths: Vec<String>,
     incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changeset: Option<Value>,
 }
 
-fn record_turn_files(files: &mut HashMap<usize, TurnFiles>, conversation: &Conversation, senders: &HashMap<usize, (String, bool)>, value: &Value) {
-    if let Ok(receipt) = serde_json::from_value(value.clone())
+fn record_turn_files(
+    files: &mut HashMap<usize, TurnFiles>,
+    conversation: &Conversation,
+    senders: &HashMap<usize, (String, bool)>,
+    value: &Value,
+    changeset: Option<&Value>,
+) {
+    if let Ok(mut receipt) = serde_json::from_value::<TurnFiles>(value.clone())
         && let Some(index) = conversation.entries().iter().enumerate().rposition(|(i, entry)| {
             matches!(entry, Entry::User(_)) && !senders.contains_key(&i)
         })
     {
+        if let Some(cs) = changeset.filter(|v| v.is_object()) {
+            receipt.changeset = Some(cs.clone());
+        }
         files.insert(index, receipt);
     }
 }
@@ -53,7 +66,13 @@ fn replay_metadata(messages: &[Value]) -> (HashMap<usize, (String, bool)>, HashM
     let mut senders = HashMap::new();
     for message in messages {
         if message["role"] == "dial_turn_files" {
-            record_turn_files(&mut files, &replay, &senders, &message["file_changes"]);
+            record_turn_files(
+                &mut files,
+                &replay,
+                &senders,
+                &message["file_changes"],
+                message.get("changeset"),
+            );
             continue;
         }
         let index = replay.entries().len();
@@ -258,16 +277,20 @@ impl CurrentModel {
 }
 
 /// One model `set_model` accepts (a `list_models` row).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelOption {
     pub provider: String,
     pub model_id: String,
     pub label: String,
     pub context_window: Option<u64>,
     pub reasoning: bool,
+    #[serde(serialize_with = "serialize_supported")]
     pub vision: Option<bool>,
     /// Native audio and video input, as the catalog or provider declares it.
+    #[serde(serialize_with = "serialize_supported")]
     pub audio: Option<bool>,
+    #[serde(serialize_with = "serialize_supported")]
     pub video: Option<bool>,
     /// Configured by the user: the main model, a favorite, a profile or a role.
     pub configured: bool,
@@ -279,6 +302,13 @@ pub struct ModelOption {
     pub catalog_only: bool,
     pub local_engine: Option<EngineChoice>,
     pub memory_fit: Option<MemoryFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_readiness: Option<Value>,
+}
+
+/// The picker only advertises confirmed capabilities; engine decisions retain the unknown state.
+fn serialize_supported<S: serde::Serializer>(supported: &Option<bool>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(*supported == Some(true))
 }
 
 /// Native audio and video input a route accepts.
@@ -358,6 +388,7 @@ impl ModelOption {
             catalog_only,
             local_engine: serde_json::from_value(value["local_engine"].clone()).ok(),
             memory_fit: serde_json::from_value(value["memory_fit"].clone()).ok(),
+            role_readiness: value.get("role_readiness").filter(|map| map.is_object()).cloned(),
         })
     }
 }
@@ -402,11 +433,26 @@ pub enum Reply {
     Cancel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPreview {
+    pub session: Option<String>,
+    pub project: Option<String>,
+    pub unavailable_reason: Option<String>,
+}
+
+fn approval_preview(frame: &Value) -> Option<(String, ApprovalPreview)> {
+    let id = frame["approval_id"].as_str()?.to_owned();
+    let preview = serde_json::from_value(frame.get("approval_preview")?.clone()).ok()?;
+    Some((id, preview))
+}
+
 /// Everything the UI shows that comes from the engine.
 #[derive(Debug, Default)]
 pub struct Model {
     pub connection: Option<Connection>,
     pub conversation: Conversation,
+    pub(crate) approval_previews: HashMap<String, ApprovalPreview>,
     /// Senders of delivery notices and controller-authored journal records, with whether the
     /// record came from the session journal (`true`) or a live arrival notice (`false`).
     /// The wire client retains the text but not its provenance. Index only rows it actually appended.
@@ -423,9 +469,7 @@ pub struct Model {
     /// The approval mode in force (`ask`, `write`, `auto`, `readonly`).
     pub approval: Option<String>,
     /// Models the user can switch to, once loaded.
-    pub models: Vec<ModelOption>,
-    /// Set when `models` changed; the app publishes the list and clears it.
-    pub models_changed: bool,
+    pub models: Arc<Vec<ModelOption>>,
     last_discovery: Option<Instant>,
     discovering: bool,
     /// Short-lived message for the toast area (a refused request, a failed approval).
@@ -447,8 +491,9 @@ pub struct Model {
     pub settings_schema: Option<Vec<Value>>,
     /// Saved settings' effective values by key, once loaded.
     pub settings: Option<HashMap<String, SavedSetting>>,
-    /// Set when the settings or their reference changed; the app publishes them and clears it.
-    pub settings_changed: bool,
+    /// Derived once per settings response, shared by snapshots and native settings readers.
+    pub settings_view: Option<Arc<SettingsView>>,
+    settings_saved_revision: u64,
     /// Models that generate images (`list_models` rows with `purpose: "image"`), once asked; empty
     /// when the engine predates that listing.
     pub image_models: Option<Vec<Value>>,
@@ -462,8 +507,6 @@ pub struct Model {
     history_page_session: Option<String>,
     history_page_from_truncation: bool,
     history_page_live: Option<Value>,
-    /// The open question already acknowledged as presented; the engine refuses a second ack.
-    presented: Option<String>,
     /// Sessions to delete once the engine has moved off them (it refuses the active one).
     delete_after_switch: Vec<String>,
     /// A rename waiting for the engine to open its session (it only renames the active one).
@@ -541,6 +584,17 @@ impl Model {
             connection: Some(Connection::Preview),
             ..Self::default()
         }
+    }
+
+    fn rebuild_settings_view(&mut self) {
+        self.settings_view = self.settings_schema.as_deref().zip(self.settings.as_ref()).map(|(schema, saved)| {
+            let mut view = settings::view(schema, saved);
+            view.saved_revision = self.settings_saved_revision;
+            if let Some(rows) = &self.image_models {
+                settings::offer_image_models(&mut view, rows);
+            }
+            Arc::new(view)
+        });
     }
 
     /// Current connection state.
@@ -624,26 +678,6 @@ impl Model {
         Ok(commands)
     }
 
-    /// Save `value` for setting `key` in `scope`; it is applied once saved.
-    pub fn save_setting(key: &str, value: Value, scope: &str) -> Result<Command, String> {
-        if value.is_null() {
-            return Err("A setting needs a value; use Reset to restore the default".into());
-        }
-        Ok(Command::SetSetting {
-            key: key.to_owned(),
-            value,
-            scope: valid_scope(scope)?,
-        })
-    }
-
-    /// Remove setting `key` from `scope`; applied once removed.
-    pub fn reset_setting(key: &str, scope: &str) -> Result<Command, String> {
-        Ok(Command::ResetSetting {
-            key: key.to_owned(),
-            scope: valid_scope(scope)?,
-        })
-    }
-
     /// The requests that rename session `id` to `title`. The engine renames only its active
     /// session, so another one is opened first and renamed once it is on screen.
     pub fn rename_session(&mut self, id: &str, title: &str) -> Result<Vec<Command>, String> {
@@ -716,14 +750,14 @@ impl Model {
     }
 
     /// The request that summarizes the conversation to free context; not while a turn runs.
-    pub fn compact(&self) -> Result<Command, String> {
+    pub fn compact(&self, method: Option<String>, instructions: Option<String>) -> Result<Command, String> {
         if self.conversation.turn_running() {
             return Err("Stop the running turn (Esc) before compacting".into());
         }
         if self.conversation.entries().is_empty() {
             return Err("There is nothing to compact yet".into());
         }
-        Ok(Command::Compact)
+        Ok(Command::Compact { method, instructions })
     }
 
     /// Prefer the engine's effective limit over the model's catalog capacity.
@@ -798,16 +832,6 @@ impl Model {
         stats
     }
 
-    /// The `question_presented` acknowledgement for the open question `question_id`, once.
-    pub fn present_question(&mut self, question_id: &str) -> Option<Command> {
-        let question = QuestionRef::of(self.conversation.question()?)?;
-        if question.question_id != question_id || self.presented.as_deref() == Some(question_id) {
-            return None;
-        }
-        self.presented = Some(question.question_id.clone());
-        Some(Command::QuestionPresented(question))
-    }
-
     /// The request that closes the open question `question_id` with `reply`.
     pub fn answer_question(
         &self,
@@ -822,9 +846,6 @@ impl Model {
         let question = QuestionRef::of(request)
             .filter(|q| q.question_id == question_id)
             .ok_or("That question is no longer open")?;
-        if self.presented.as_deref() != Some(question_id) {
-            return Err("The question is still being shown; try again".into());
-        }
         let results = match reply {
             Reply::Cancel => Vec::new(),
             Reply::Answers => {
@@ -879,7 +900,11 @@ impl Model {
                 follow.extend(self.discover_if_due(Instant::now(), Duration::ZERO));
             }
             Update::ConnectFailed(error) => self.connection = Some(Connection::Failed(error)),
+            Update::SettingsWritten { .. } | Update::PresetSettled(_) => {} // Tab owns mutation lifecycle.
             Update::Requested { command, id } => {
+                if matches!(command, Command::QuestionPresented(_)) {
+                    return follow; // The worker-owning Tab settles the presentation receipt.
+                }
                 let (purpose, _, _) = command.request();
                 if matches!(purpose, Purpose::Turn | Purpose::Recover) {
                     self.model_progress = None;
@@ -934,8 +959,14 @@ impl Model {
                 self.pending.insert(id, purpose);
             }
             Update::RequestFailed { command, error } => {
-                if command == Command::LiveStop {
-                    self.voice.stopped();
+                if matches!(command, Command::QuestionPresented(_)) {
+                    return follow;
+                }
+                match &command {
+                    Command::LiveStart { .. } => { self.voice.started(Err(error.clone())); }
+                    Command::LiveListen { .. } => self.voice.listen_not_sent(&error),
+                    Command::LiveStop => self.voice.stopped(),
+                    _ => {}
                 }
                 if command == Command::DiscoverModels {
                     self.discovering = false;
@@ -1017,6 +1048,7 @@ impl Model {
     fn connect(&mut self, ready: &Ready) {
         self.voice.reset();
         self.conversation.new_connection(ready);
+        self.approval_previews.clear();
         if self.conversation.entries().is_empty() {
             self.received_from.clear();
             self.turn_files.clear();
@@ -1052,6 +1084,22 @@ impl Model {
             self.received_from.clear();
             self.turn_files.clear();
             self.pending_notes.clear();
+        }
+        if let Message::Event(event) = message {
+            match event.kind.as_str() {
+                "approval" => {
+                    if let Some((id, preview)) = approval_preview(&event.body) {
+                        self.approval_previews.insert(id, preview);
+                    }
+                }
+                "approval_resolved" => {
+                    if let Some(id) = event.body["approval_id"].as_str() {
+                        self.approval_previews.remove(id);
+                    }
+                }
+                "active_session" => self.approval_previews.clear(),
+                _ => {}
+            }
         }
         match message {
             Message::Response { id, result, .. } => {
@@ -1109,6 +1157,12 @@ impl Model {
                         if !self.conversation.load_snapshot(snapshot) {
                             self.toast = Some("The engine's recovery snapshot was incomplete; the view may be out of date".into());
                         } else {
+                            self.approval_previews = snapshot["pending_approvals"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(approval_preview)
+                                .collect();
                             let messages = snapshot["messages"].as_array();
                             (self.received_from, self.turn_files) = messages
                                 .map(|rows| replay_metadata(rows))
@@ -1268,13 +1322,12 @@ impl Model {
                         }
                     }
                     (Purpose::Models, Ok(page)) => {
-                        self.models = page["models"]
+                        self.models = Arc::new(page["models"]
                             .as_array()
                             .into_iter()
                             .flatten()
                             .filter_map(ModelOption::from_wire)
-                            .collect();
-                        self.models_changed = true;
+                            .collect());
                     }
                     // An engine without image listings answers with its chat list, whose rows have
                     // no `image_api`; that counts as no listing, not as image models.
@@ -1285,15 +1338,20 @@ impl Model {
                                 .filter(|row| row.get("image_api").is_some())
                                 .collect(),
                         );
-                        self.settings_changed = true;
+                        self.rebuild_settings_view();
                     }
                     // Optional: the page keeps its built-in list, so a refusal is not an error.
                     (Purpose::ImageModels, Err(_)) => {
                         self.image_models = Some(Vec::new());
-                        self.settings_changed = true;
+                        self.rebuild_settings_view();
+                    }
+                    (Purpose::SetApproval, Ok(result)) => {
+                        if let Some(mode) = result["approval"].as_str() {
+                            self.approval = Some(mode.to_owned());
+                        }
                     }
                     // A switch can change the model, its reasoning levels and the approval mode.
-                    (Purpose::SetModel | Purpose::SetThinking | Purpose::SetApproval, Ok(result)) => {
+                    (Purpose::SetModel | Purpose::SetThinking, Ok(result)) => {
                         if let Some(model) = result["model"].as_str() {
                             self.media_input = MediaInput::reported(result, model);
                         }
@@ -1377,14 +1435,13 @@ impl Model {
                     }
                     (Purpose::SettingsSchema, Ok(reference)) => {
                         self.settings_schema = reference["settings"].as_array().cloned();
-                        self.settings_changed = true;
+                        self.rebuild_settings_view();
                     }
                     (Purpose::Settings, Ok(saved)) => {
+                        if id.get() <= self.settings_saved_revision { return; }
+                        let Some(rows) = crate::engine::saved_settings_rows(saved) else { return; };
                         self.settings = Some(
-                            saved["settings"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
+                            rows.iter()
                                 .filter_map(|entry| {
                                     let key = entry["key"].as_str()?;
                                     let setting = SavedSetting {
@@ -1399,12 +1456,10 @@ impl Model {
                                 })
                                 .collect(),
                         );
-                        self.settings_changed = true;
+                        self.settings_saved_revision = id.get();
+                        self.rebuild_settings_view();
                     }
-                    // Saved settings take effect once applied; the engine refuses that mid-turn.
-                    (Purpose::SetSetting | Purpose::ResetSetting, Ok(_)) => {
-                        follow.extend(self.saved_settings(false));
-                    }
+                    // Applying saved settings is independent of their persistence acknowledgement.
                     // Applying can change the model and the approval mode.
                     (Purpose::ApplySettings, Ok(_)) => {
                         self.applying_settings = self
@@ -1480,15 +1535,28 @@ impl Model {
                 self.recovering = false;
                 self.reset_history_pages();
                 self.applying_settings = false;
+                self.apply_pending = false;
                 self.voice.reset();
                 self.connection = Some(Connection::Ended);
             }
             Message::Event(event) => match event.kind.as_str() {
                 "turn_files" if event.body["session_id"].as_str().is_none_or(|s| Some(s) == self.conversation.session_id()) => {
-                    record_turn_files(&mut self.turn_files, &self.conversation, &self.received_from, &event.body["file_changes"]);
+                    record_turn_files(
+                        &mut self.turn_files,
+                        &self.conversation,
+                        &self.received_from,
+                        &event.body["file_changes"],
+                        event.body.get("changeset"),
+                    );
                 }
                 "replay_message" if event.body["message"]["role"] == "dial_turn_files" => {
-                    record_turn_files(&mut self.turn_files, &self.conversation, &self.received_from, &event.body["message"]["file_changes"]);
+                    record_turn_files(
+                        &mut self.turn_files,
+                        &self.conversation,
+                        &self.received_from,
+                        &event.body["message"]["file_changes"],
+                        event.body["message"].get("changeset"),
+                    );
                 }
                 "model_progress" if self.conversation.turn_running()
                     && event.body["session_id"].as_str().is_none_or(|s| Some(s) == self.conversation.session_id())
@@ -1605,12 +1673,16 @@ impl Model {
                 "live_speech" => {
                     let speaking = event.body["speaking"].as_bool().unwrap_or_default();
                     let running = self.conversation.turn_running();
-                    follow.extend(self.voice.speech(speaking, running));
+                    if !self.voice.active() || event.body["speech_request_id"].is_null() {
+                        follow.extend(self.voice.speech(speaking, running));
+                    }
                 }
                 // A read-out failed, in voice mode or one asked for with "Read aloud".
                 "live_error" => {
-                    let message = event.body["message"].as_str().unwrap_or("speech failed");
-                    self.toast = Some(format!("Voice: {message}"));
+                    if !self.voice.active() || event.body["speech_request_id"].is_null() {
+                        let message = event.body["message"].as_str().unwrap_or("speech failed");
+                        self.toast = Some(format!("Voice: {message}"));
+                    }
                 }
                 _ => {}
             },
@@ -1637,6 +1709,10 @@ impl Model {
         self.history_page_session = None;
         self.history_page_from_truncation = false;
         self.history_page_live = None;
+    }
+
+    pub fn applying_saved_settings(&self) -> bool {
+        self.apply_pending || self.applying_settings
     }
 
     fn apply_after_turn(&mut self, follow: &mut Vec<Command>) {
@@ -1728,13 +1804,6 @@ fn undo_summary(result: &Value) -> String {
     summary
 }
 
-fn valid_scope(scope: &str) -> Result<String, String> {
-    match scope {
-        "global" | "project" => Ok(scope.to_owned()),
-        _ => Err(format!("Unknown settings scope `{scope}`")),
-    }
-}
-
 fn describe(command: &Command) -> &'static str {
     match command {
         Command::Send { .. } => "send the prompt",
@@ -1747,8 +1816,6 @@ fn describe(command: &Command) -> &'static str {
         Command::DeleteSession(_) => "delete the session",
         Command::SettingsSchema => "load the settings reference",
         Command::GetSettings => "load settings",
-        Command::SetSetting { .. } => "save the setting",
-        Command::ResetSetting { .. } => "reset the setting",
         Command::ApplySettings => "apply settings",
         Command::Recover => "reload the session",
         Command::MessagesPage { .. } => "load conversation history",
@@ -1767,7 +1834,7 @@ fn describe(command: &Command) -> &'static str {
         Command::Undo => "undo the last turn",
         Command::Steer { .. } => "add to the running turn",
         Command::Retry { .. } => "retry the prompt",
-        Command::Compact => "compact the conversation",
+        Command::Compact { .. } => "compact the conversation",
         Command::LiveStart { .. } => "start voice mode",
         Command::LiveListen { .. } => "listen",
         Command::LiveMute(_) => "mute voice replies",
@@ -1788,8 +1855,6 @@ fn purpose_label(purpose: Purpose) -> &'static str {
         Purpose::DeleteSession => "Could not delete the session",
         Purpose::SettingsSchema => "Could not load the settings reference",
         Purpose::Settings => "Could not load settings",
-        Purpose::SetSetting => "Could not save the setting",
-        Purpose::ResetSetting => "Could not reset the setting",
         Purpose::ApplySettings => "Could not apply settings",
         Purpose::Recover => "Could not reload the session",
         Purpose::MessagesPage => "Could not load conversation history",

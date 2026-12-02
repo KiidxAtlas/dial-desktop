@@ -59,7 +59,7 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             guest_config: src-tauri/tauri.macos-guest.conf.json
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             guest_config: ''
           - os: windows-latest
@@ -81,6 +81,9 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
 
       - name: Linux build dependencies
         if: runner.os == 'Linux'
@@ -153,6 +156,21 @@ jobs:
         env:
           DIAL_RELEASE_PUBLIC_KEY: ${{ vars.DIAL_RELEASE_PUBLIC_KEY }}
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} packaging/engine/fetch.py ${{ matrix.target }}
+
+      - name: Verify the fetched engine against the Desktop client before bundling
+        shell: bash
+        run: |
+          set -euo pipefail
+          engine="$PWD/src-tauri/binaries/dial-${{ matrix.target }}"
+          if [[ $RUNNER_OS == Windows ]]; then
+            engine="$(cygpath -w "$engine.exe")"
+          fi
+          export DIAL_TEST_ENGINE="$engine"
+          export DIAL_TEST_LINKED=supported
+          DIAL_TEST_BUNDLED_VERSION="$(tr -d '\r\n' < packaging/engine/VERSION)"
+          export DIAL_TEST_BUNDLED_VERSION
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --test settings -- --include-ignored
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --test engine_lifecycle -- --ignored
 
       - uses: tauri-apps/tauri-action@v0
         env:

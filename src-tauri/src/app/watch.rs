@@ -16,9 +16,9 @@ async fn call(
     }
     let reply = {
         let inner = shared.lock();
-        inner.tabs.allow_work()?;
+        inner.sessions.allow_work()?;
         check_session(&inner, &root, Some(&session))?;
-        let tab = inner.tabs.active();
+        let tab = inner.sessions.tabs().active();
         if tab.opening_session() || tab.model.recovering {
             return Err("Wait for the conversation to open".into());
         }

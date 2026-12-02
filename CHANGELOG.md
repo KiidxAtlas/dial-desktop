@@ -9,6 +9,18 @@ engine are released separately; the engine's notes are in its own
 ## [Unreleased]
 
 ### Conversation
+- Command approvals distinguish session-only permission from saved project rules and show why a request can only be allowed once when the engine reports its approval scope.
+- Collab uses one companion window on macOS, Windows, and Linux. On macOS you can attach a screenshot of a region, a window, or the main display. Closing the companion or switching projects cancels pending capture.
+- Collab greets you when opened, speaks the greeting if **Speak replies** is enabled, and uses its saved project conversation to pick up where you left off. An updated engine gives it a consistent coworker personality for brainstorming and doing work together.
+- Session opens that need a second engine stay in the original project after a project switch. Collab messages waiting to reopen a chat are no longer dropped if a Desktop restart is canceled.
+- Stop, approvals, and question responses stay with the chat and engine that showed them. A replaced engine cannot receive a delayed click for the old one.
+- Question answers wait for Engine to confirm presentation. If presentation is refused, retry without losing your draft.
+- Collab and the main composer use the same native per-image limit for pasted images and screenshots.
+- Follow-ups stay queued for review when a worker is replaced. A delayed send or steer cannot be delivered to the replacement even if it opens the same conversation.
+- Retry, compaction, Undo and Export stay with their originating worker, including when a replacement opens the same conversation while a dialog is pending.
+- Collab shows the latest image evidence returned by tools, including browser screenshots, alongside its answer.
+- Organize chats into collapsible project-local folders, or move an idle chat to another project from its menu. Dial can propose a project move for you to confirm.
+  Project moves require a Dial engine that supports exact-session relocation.
 - **Investigate this recording** prepares an editable prompt after you attach a screen recording.
   It asks for a timestamped timeline, clickable sampled frames when available, and a focused check
   that separates what the sources show from a possible explanation.
@@ -16,6 +28,15 @@ engine are released separately; the engine's notes are in its own
   workers stay visible without offering a message action before they launch.
 
 ### Settings
+- Settings report the outcome of each individual write, and linked image settings save together on supported engines. A lost reply is shown as unconfirmed, not as a successful save.
+- Editing or removing one custom provider uses that endpoint’s saved layer, not the layer of a different endpoint.
+- **Restart engine** confirms the exact session reopened before clearing its restart reminder, even if you switch projects while it starts.
+- Presets change the conversation model and reasoning together on supporting engines. Role defaults are saved separately. Older engines can still apply role-only presets.
+- Appearance, layout, terminal and preview preferences migrate independently. Workspace panel sizes are kept, and automatic previews remain off unless explicitly enabled.
+- Open terminals and board consoles follow system light and dark changes when **Match system** is selected.
+- **Roles & presets** and the **Model library** show whether each model is Ready, Needs setup,
+  or Unverified for the selected role. Verifying a model asks before using compute or provider
+  credits and never changes the assignment.
 - **Memory** now includes a searchable view of saved project understanding alongside remembered facts.
   The view shows architecture sections, findings, source paths, and freshness without running a model.
   `/understanding` also displays synthesized sections and their source status.

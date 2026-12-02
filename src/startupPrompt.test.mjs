@@ -9,7 +9,7 @@ test('startup input stays with its launch; only a ready destination can receive 
   const { draftFor, beginSend } = await vite.ssrLoadModule('/src/drafts.ts');
   const { startupDestination } = await vite.ssrLoadModule('/src/startupPrompt.ts');
   const start = { workspace: { root: 'fixture' }, startupDraftKey: 'startup:1', sessionId: null, connection: { state: 'starting' }, canSend: false, approvals: [] };
-  const live = { ...start, sessionId: 'journal', connection: { state: 'live' }, canSend: true };
+  const live = { ...start, engineId: 4, sessionId: 'journal', connection: { state: 'live' }, canSend: true };
   const draft = draftFor(start);
   draft.text = 'first';
   const finish = beginSend(draft);
@@ -24,8 +24,13 @@ test('startup input stays with its launch; only a ready destination can receive 
     current.value = { ...live, historyLoading: true };
     if (interrupt) current.value = { ...live, ...interrupt };
     current.value = live;
-    assert.equal(await pending, interrupt ? null : 'journal');
+    assert.equal(await pending, interrupt ? null : live);
   }
+  const current = shallowRef(start);
+  const pendingReplacement = startupDestination(start, () => current.value, new AbortController().signal);
+  current.value = live;
+  current.value = { ...live, engineId: 5 };
+  assert.equal(await pendingReplacement, null, 'a later worker opening the same journal cannot inherit the submission');
   const abort = new AbortController();
   const pending = startupDestination(start, () => start, abort.signal);
   abort.abort();

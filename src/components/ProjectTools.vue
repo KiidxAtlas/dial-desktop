@@ -34,12 +34,15 @@ import ProjectUnderstanding from "./ProjectUnderstanding.vue";
 
 /** `embedded`: drawn under another page (Extra folders under Permissions), so it has no page header. */
 const props = defineProps<{ which: ProjectTab; snap: OpenSnapshot; embedded?: boolean }>();
+const emit = defineEmits<{ providers: [] }>();
 const live = computed(() => props.snap.connection.state === "live");
 const loading = ref(false);
 const error = ref("");
 const data = ref<any>(null);
 const extra = ref<any>(null);
 const range = ref("7d");
+const limitsError = ref("");
+const statsError = ref("");
 
 const TITLES: Record<ProjectTab, [string, string]> = {
   usage: ["Usage & stats", "Plan limits for signed-in providers, this session's tokens, and your recorded usage."],
@@ -60,12 +63,21 @@ async function load() {
   try {
     switch (props.which) {
       case "usage": {
-        const [limits, session, stats] = await Promise.all([
-          engineCall("usage").catch(() => null),
-          engineCall("get_session_stats").catch(() => null),
+        limitsError.value = statsError.value = "";
+        const [limits, session, stats] = await Promise.allSettled([
+          engineCall<{ providers: unknown[] }>("usage"),
+          engineCall("get_session_stats"),
           engineCall("stats", { range: range.value }),
         ]);
-        data.value = { limits, session, stats };
+        const providerLimits = limits.status === "fulfilled" && Array.isArray(limits.value?.providers) ? limits.value : null;
+        if (limits.status === "rejected") limitsError.value = readable(limits.reason);
+        else if (!providerLimits) limitsError.value = "The engine did not return provider limits.";
+        if (stats.status === "rejected") statsError.value = readable(stats.reason);
+        data.value = {
+          limits: providerLimits,
+          session: session.status === "fulfilled" ? session.value : null,
+          stats: stats.status === "fulfilled" ? stats.value : null,
+        };
         break;
       }
       case "skills":
@@ -736,7 +748,15 @@ onBeforeUnmount(() => {
     <template v-else-if="data">
       <!-- Usage -->
       <template v-if="which === 'usage'">
-        <SGroup v-for="p in providers" :key="p.provider" class="cap" :title="p.provider" :description="p.plan">
+        <SGroup v-if="limitsError" title="Provider plan limits">
+          <div class="s-card-pad bad small" role="alert">Couldn’t load provider limits: {{ limitsError }}</div>
+        </SGroup>
+        <SGroup v-else-if="!providers.length || (snap.model?.provider === 'antigravity-cli' && !providers.some(p => p.provider === 'google-antigravity'))" title="Provider plan limits">
+          <SRow :label="providers.length ? 'Google plan limits not connected' : 'No provider limits to show'" description="Antigravity CLI sign-in doesn’t share plan limits with Dial. For Google plan limits, connect Google Antigravity under Provider account.">
+            <button class="btn btn-secondary" @click="emit('providers')">Open Providers</button>
+          </SRow>
+        </SGroup>
+        <SGroup v-for="p in providers" :key="p.provider" class="cap" :title="p.provider === 'google-antigravity' ? 'Google Antigravity' : p.provider" :description="p.plan">
           <div v-if="p.error" class="s-card-pad bad small">{{ p.error }}</div>
           <div v-else-if="!p.limits.length" class="s-empty">No limits reported.</div>
           <SRow v-for="l in p.limits" :key="l.id" :label="l.label">
@@ -753,7 +773,8 @@ onBeforeUnmount(() => {
         </SGroup>
         <SGroup title="All projects" plain>
           <template #aside><SSegmented :model-value="range" :options="RANGES" label="Usage range" @update:model-value="setRange" /></template>
-          <div class="cards">
+          <p v-if="statsError" class="s-empty bad" role="alert">Couldn’t load usage history: {{ statsError }}</p>
+          <div v-else class="cards">
             <div v-for="[k, v] in overall" :key="k" class="card"><span class="s-muted">{{ k }}</span><b>{{ v }}</b></div>
           </div>
           <div v-if="daily.length > 1" class="chart" :title="'Requests per day'">
@@ -766,9 +787,9 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
           <table v-if="tools.length" class="table">
-            <thead><tr><th>Tool</th><th>Calls</th><th title="Commands that exited nonzero or checks that reported a failure">Command/check findings</th><th>Execution failures</th><th>Unclassified errors</th><th>Avg time</th></tr></thead>
+            <thead><tr><th>Tool</th><th>Calls</th><th title="Commands that exited nonzero or checks that reported a failure">Command/check findings</th><th>Execution failures</th><th>Unclassified errors</th><th title="Calls refused before running: arguments that did not fit, or an unknown tool">Bad arguments</th><th title="Calls Dial repaired (renamed fields, fixed types) before running them">Repaired</th><th>Avg time</th></tr></thead>
             <tbody>
-              <tr v-for="t in tools" :key="t.tool"><td class="mono">{{ t.tool }}</td><td>{{ count(t.calls) }}</td><td>{{ count(t.error_breakdown?.command_or_check) }}</td><td>{{ count(t.error_breakdown?.execution_failure) }}</td><td>{{ count(t.error_breakdown?.unclassified) }}</td><td>{{ ((t.avg_ms ?? 0) / 1000).toFixed(1) }}s</td></tr>
+              <tr v-for="t in tools" :key="t.tool"><td class="mono">{{ t.tool }}</td><td>{{ count(t.calls) }}</td><td>{{ count(t.error_breakdown?.command_or_check) }}</td><td>{{ count(t.error_breakdown?.execution_failure) }}</td><td>{{ count(t.error_breakdown?.unclassified) }}</td><td>{{ count(t.error_breakdown?.bad_args) }}</td><td>{{ count(t.repaired) }}</td><td>{{ ((t.avg_ms ?? 0) / 1000).toFixed(1) }}s</td></tr>
             </tbody>
           </table>
         </SGroup>

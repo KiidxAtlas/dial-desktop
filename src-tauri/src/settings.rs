@@ -17,6 +17,8 @@ mod tests;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsView {
+    /// Wire revision of the newest successful saved-value read on this worker.
+    pub saved_revision: u64,
     /// Tabs in display order ("Common" first).
     pub tabs: Vec<String>,
     pub settings: Vec<SettingView>,
@@ -45,6 +47,12 @@ pub struct SettingView {
     /// default or the engine does not report layers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Effective saved layer of each immediate table member, when available.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub member_sources: HashMap<String, String>,
+    /// Effective saved layer of each leaf, relative to the table key.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub leaf_sources: HashMap<String, String>,
 }
 
 /// How a setting is edited.
@@ -183,11 +191,11 @@ pub fn view(schema: &[Value], saved: &HashMap<String, SavedSetting>) -> Settings
         }
         let control = control(entry);
         let default = entry["default"].clone();
-        let (value, redacted, source) = match &control {
+        let (value, redacted, source, member_sources, leaf_sources) = match &control {
             Control::Table => table_value(key, saved),
             _ => match saved.get(key) {
-                Some(s) => (s.value.clone(), s.redacted, s.scope.clone()),
-                None => (Value::Null, false, None),
+                Some(s) => (s.value.clone(), s.redacted, s.scope.clone(), HashMap::new(), HashMap::new()),
+                None => (Value::Null, false, None, HashMap::new(), HashMap::new()),
             },
         };
         let value = if value.is_null() {
@@ -216,6 +224,8 @@ pub fn view(schema: &[Value], saved: &HashMap<String, SavedSetting>) -> Settings
             redacted,
             restart: entry["restart"].as_bool().unwrap_or_default(),
             source,
+            member_sources,
+            leaf_sources,
         });
     }
     // "Common" leads; the rest keep the reference's order.
@@ -223,7 +233,7 @@ pub fn view(schema: &[Value], saved: &HashMap<String, SavedSetting>) -> Settings
         let common = tabs.remove(i);
         tabs.insert(0, common);
     }
-    SettingsView { tabs, settings }
+    SettingsView { saved_revision: 0, tabs, settings }
 }
 
 /// The control for one reference entry, from its kind and constraints.
@@ -434,11 +444,13 @@ pub fn offer_image_models(view: &mut SettingsView, rows: &[Value]) {
     }
 }
 
-/// A table setting's value, folded from its saved leaf keys; redacted when any leaf is. Its
-/// source is `project` when any leaf is saved for the project, else `global` when any leaf is.
-fn table_value(key: &str, saved: &HashMap<String, SavedSetting>) -> (Value, bool, Option<String>) {
+type Sources = HashMap<String, String>;
+type TableValue = (Value, bool, Option<String>, Sources, Sources);
+
+/// Fold saved leaves, keeping layer information for the table and each immediate member.
+fn table_value(key: &str, saved: &HashMap<String, SavedSetting>) -> TableValue {
     if let Some(whole) = saved.get(key) {
-        return (whole.value.clone(), whole.redacted, whole.scope.clone());
+        return (whole.value.clone(), whole.redacted, whole.scope.clone(), Sources::new(), Sources::new());
     }
     let prefix = format!("{key}.");
     let mut leaves: Vec<(&String, &SavedSetting)> = saved
@@ -446,22 +458,31 @@ fn table_value(key: &str, saved: &HashMap<String, SavedSetting>) -> (Value, bool
         .filter(|(k, _)| k.starts_with(&prefix))
         .collect();
     if leaves.is_empty() {
-        return (Value::Null, false, None);
+        return (Value::Null, false, None, Sources::new(), Sources::new());
     }
     leaves.sort_by(|a, b| a.0.cmp(b.0));
     let mut table = Map::new();
     let mut redacted = false;
     let mut source: Option<String> = None;
+    let mut member_sources = HashMap::new();
+    let mut leaf_sources = HashMap::new();
     for (leaf, setting) in leaves {
         redacted |= setting.redacted;
-        match setting.scope.as_deref() {
-            Some("project") => source = Some("project".into()),
-            Some("global") if source.is_none() => source = Some("global".into()),
-            _ => {}
+        if let Some(scope @ ("project" | "global")) = setting.scope.as_deref() {
+            if scope == "project" || source.is_none() {
+                source = Some(scope.into());
+            }
+            let path = &leaf[prefix.len()..];
+            leaf_sources.insert(path.to_owned(), scope.into());
+            let member = path.split_once('.').map_or(path, |(member, _)| member);
+            let current = member_sources.entry(member.to_owned()).or_insert_with(|| scope.into());
+            if scope == "project" {
+                *current = scope.into();
+            }
         }
         insert(&mut table, &leaf[prefix.len()..], setting.value.clone());
     }
-    (Value::Object(table), redacted, source)
+    (Value::Object(table), redacted, source, member_sources, leaf_sources)
 }
 
 /// Put `value` at dotted `path` inside `table`, creating intermediate tables.

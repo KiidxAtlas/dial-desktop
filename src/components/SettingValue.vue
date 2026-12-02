@@ -169,7 +169,4 @@ function add() {
   flex: 1;
   min-width: 140px;
 }
-.add .btn {
-  height: 30px;
-}
 </style>

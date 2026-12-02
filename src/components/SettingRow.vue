@@ -2,12 +2,12 @@
 // One engine setting, drawn with the control that fits it: a switch, a choice, a stepper, a
 // model or file picker. Text boxes are left for values no list can offer (URLs, variable names).
 import { computed, onMounted, ref, watch } from "vue";
-import type { Choice, Setting, SettingScope } from "../types";
-import { resetTitle, sourceBadge } from "../settingScope";
-import { models } from "../bridge";
+import type { Choice, OpenSnapshot, Setting, SettingScope } from "../types";
+import { resetScope, resetTitle, sourceBadge } from "../settingScope";
+import { models, resetSettingRow, saveSettingRow } from "../bridge";
 import { APPROVAL_MODES } from "../approvalModes";
 import { usableModels } from "../modelPicker";
-import { ROW_TEXT, settingFeedback } from "../settingsFeedback";
+import { ROW_TEXT, settingFeedback, settingOwner, settingRowKey } from "../settingsFeedback";
 import { ui } from "../ui";
 import SettingValue from "./SettingValue.vue";
 import SRow from "./settings/SRow.vue";
@@ -20,24 +20,35 @@ import SChips from "./settings/SChips.vue";
 import SPath from "./settings/SPath.vue";
 
 /** `pageScope`: where the page saves edits, so a project override can say it shadows them. */
-const props = defineProps<{ setting: Setting; pageScope?: SettingScope }>();
-const emit = defineEmits<{ save: [value: unknown, linked?: Record<string, unknown>]; reset: [] }>();
+const props = defineProps<{ setting: Setting; pageScope: SettingScope; resetAt?: SettingScope; snap: OpenSnapshot }>();
 
 const badge = computed(() => sourceBadge(props.setting.source, props.pageScope));
 
 const s = computed(() => props.setting);
 const c = computed(() => props.setting.control);
 
-function save(value: unknown) {
-  if (JSON.stringify(value) !== JSON.stringify(props.setting.value)) emit("save", value);
+const rowOwner = computed(() => settingOwner(props.snap));
+const rowKey = (scope: SettingScope) => settingRowKey(rowOwner.value, scope, props.setting.key);
+const lastReset = ref<{ editor: string; target: string }>();
+function save(value: unknown, linked?: Record<string, unknown>) {
+  const key = rowKey(props.pageScope);
+  if (!linked && settingFeedback.rows[key] !== "saving" && JSON.stringify(value) === JSON.stringify(props.setting.value)) return;
+  lastReset.value = undefined;
+  void saveSettingRow(props.snap, props.setting, value, props.pageScope, linked);
+}
+function reset() {
+  const where = props.resetAt ?? resetScope(props.setting.source, props.pageScope);
+  lastReset.value = { editor: rowKey(props.pageScope), target: rowKey(where) };
+  void resetSettingRow(props.snap, props.setting, where);
 }
 
 /** What happened to the last change of this row (see `settingsFeedback`). */
 const status = computed(() => {
-  const state = settingFeedback.rows[props.setting.key];
-  if (!state) return null;
-  const kind = state === "failed" ? "bad" : state === "restart" || state === "turn" ? "warn" : state === "saved" ? "ok" : undefined;
-  return { text: ROW_TEXT[state], kind } as const;
+  const editor = rowKey(props.pageScope);
+  const shown = settingFeedback.rows[lastReset.value?.editor === editor ? lastReset.value.target : editor];
+  if (!shown) return null;
+  const kind = shown === "failed" ? "bad" : shown === "restart" || shown === "unconfirmed" ? "warn" : shown === "saved" ? "ok" : undefined;
+  return { text: ROW_TEXT[shown], kind } as const;
 });
 
 /** Credentials are set on the Providers page, not typed into a row. */
@@ -76,7 +87,7 @@ const imageChoices = computed(() => c.value.type === "text" ? c.value.suggestion
 const imageOptions = computed(() => imageChoices.value.map((o) => ({ value: o.id ?? o.value, label: o.label, detail: o.value })));
 function chooseImage(id: string) {
   const choice = imageChoices.value.find((o) => o.id === id);
-  if (choice) emit("save", choice.value, choice.with);
+  if (choice) save(choice.value, choice.with);
   else save(id);
 }
 /** Few short choices read best side by side. */
@@ -203,7 +214,7 @@ const folderList = computed(() => /(write|paths|dirs|folders|roots)$/.test(s.val
     :status="status"
     :badge="badge"
     :reset-title="resetTitle(s.source)"
-    @reset="emit('reset')"
+    @reset="reset"
   >
     <button v-if="s.redacted" class="btn btn-secondary" title="Credentials are added, replaced and removed on the Providers page" @click="manageProviders">
       Manage in Providers

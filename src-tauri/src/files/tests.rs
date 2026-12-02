@@ -507,9 +507,9 @@ fn linked_nested_worktrees_show_deletions_and_untracked_files() {
 
 #[test]
 fn revert_discards_changes_inside_the_workspace_only() {
-    let root = Scratch::new("revert");
+    let root = Scratch::new("revert project 日本語");
     git_ok(&root.0, &["init", "-q"]);
-    fs::write(root.0.join("a.txt"), "one\n").unwrap();
+    fs::write(root.0.join("a.txt"), b"one\r\n").unwrap();
     fs::write(root.0.join("gone.txt"), "kept\n").unwrap();
     git_ok(&root.0, &["add", "."]);
     git_ok(&root.0, &["commit", "-qm", "init"]);
@@ -518,7 +518,7 @@ fn revert_discards_changes_inside_the_workspace_only() {
     fs::write(root.0.join("a.txt"), "two\n").unwrap();
     git_ok(&root.0, &["add", "a.txt"]);
     revert(&root.0, "a.txt").unwrap();
-    assert_eq!(fs::read_to_string(root.0.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read(root.0.join("a.txt")).unwrap(), b"one\r\n");
     // Deletion can be in the index or only the worktree. Hunk undo touches just the latter.
     for staged in [false, true] {
         fs::remove_file(root.0.join("gone.txt")).unwrap();
@@ -890,6 +890,45 @@ fn create_rename_and_delete_file_enforce_workspace_guards() {
     delete_file(&root.0, "nested/world.txt").unwrap();
     assert!(!root.0.join("nested/world.txt").exists());
     assert!(delete_file(&root.0, "../outside").is_err());
+}
+
+#[test]
+fn unicode_file_round_trip_and_rename_collision_preserve_exact_bytes() {
+    let root = Scratch::new("unicode file");
+    let source = "資料 with spaces/ready 日本語.txt";
+    let occupied = "資料 with spaces/already here.txt";
+    let end = "資料 with spaces/moved 日本語.txt";
+    let original = "日本語\r\nsecond line\r\n";
+    create_file(&root.0, source, original).unwrap();
+    create_file(&root.0, occupied, "keep\r\n").unwrap();
+    assert!(rename_file(&root.0, source, occupied).is_err());
+    assert_eq!(fs::read(root.0.join(source)).unwrap(), original.as_bytes());
+    assert_eq!(fs::read(root.0.join(occupied)).unwrap(), b"keep\r\n");
+
+    let initial = read(&root.0, source).unwrap();
+    let changed = "other 日本語\r\n";
+    write(&root.0, source, changed, initial.sha256.as_deref()).unwrap();
+    assert_eq!(rename_file(&root.0, source, end).unwrap(), end);
+    assert!(!root.0.join(source).exists());
+    assert_eq!(fs::read(root.0.join(end)).unwrap(), changed.as_bytes());
+    assert_eq!(read(&root.0, end).unwrap().text.as_deref(), Some(changed));
+    delete_file(&root.0, end).unwrap();
+    assert!(!root.0.join(end).exists());
+    assert_eq!(fs::read(root.0.join(occupied)).unwrap(), b"keep\r\n");
+}
+
+#[test]
+fn inline_editor_refuses_stale_crlf_revision_after_line_ending_only_change() {
+    let root = Scratch::new("line-endings");
+    let file = root.0.join("notes.txt");
+    fs::write(&file, b"one\r\ntwo\r\n").unwrap();
+    let shown = read(&root.0, "notes.txt").unwrap();
+    assert_eq!(shown.text.as_deref(), Some("one\r\ntwo\r\n"));
+    fs::write(&file, b"one\ntwo\n").unwrap();
+    let conflict = write(&root.0, "notes.txt", "stale\r\n", shown.sha256.as_deref()).unwrap_err();
+    assert!(conflict.contains("changed on disk"), "{conflict}");
+    assert_eq!(fs::read(&file).unwrap(), b"one\ntwo\n");
+    assert_ne!(read(&root.0, "notes.txt").unwrap().sha256, shown.sha256);
 }
 
 #[test]

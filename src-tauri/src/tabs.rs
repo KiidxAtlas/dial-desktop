@@ -6,10 +6,11 @@
 //! session. Clicking a running session goes back to the engine that owns it; resuming it
 //! elsewhere would fork it. A background engine closes once its turn is over.
 
-use crate::engine::{Command, Engine, Update};
+use crate::engine::{Command, Engine, QuestionRef, Update};
 use crate::model::Model;
 use dial_client::{Message, RequestId};
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -28,6 +29,41 @@ mod tests;
 /// Refusal for a call made for a session that is no longer the one shown.
 pub const SCOPE_CHANGED: &str = "The active session changed while this side answer was in progress; open that session to see it.";
 
+type EditReply = tauri::async_runtime::Sender<Result<bool, String>>;
+pub type EditReceipt = tauri::async_runtime::Receiver<Result<bool, String>>;
+
+struct ModelEdit {
+    command: Command,
+    reply: EditReply,
+    request: Option<RequestId>,
+}
+
+impl ModelEdit {
+    fn finish(self, result: Result<bool, String>) {
+        let _ = self.reply.try_send(result);
+    }
+}
+
+type PresentationResult = Result<(), String>;
+pub type PresentationReceipt = tauri::async_runtime::Receiver<PresentationResult>;
+
+enum Presentation {
+    Pending {
+        question: QuestionRef,
+        request: Option<RequestId>,
+        waiters: Vec<tauri::async_runtime::Sender<PresentationResult>>,
+    },
+    Accepted(QuestionRef),
+}
+
+impl Presentation {
+    fn question(&self) -> &QuestionRef {
+        match self {
+            Self::Pending { question, .. } | Self::Accepted(question) => question,
+        }
+    }
+}
+
 /// One engine and what it showed.
 pub struct Tab {
     pub model: Model,
@@ -45,14 +81,23 @@ pub struct Tab {
     startup_key: String,
     startup_session: Option<String>,
     restore_target: Option<String>,
+    reconnect_reply: Option<Sender<Result<(), String>>>,
     turn_queued: bool,
+    compacting: bool,
+    settings_writes: usize,
+    preset_reply: Option<Sender<Result<serde_json::Value, crate::engine::RpcFailure>>>,
     /// Edits belong to this tab's journal, including while its turn runs in the background.
-    edits: Vec<Command>,
-    editing: Option<Command>,
+    edits: Vec<ModelEdit>,
+    editing: Option<ModelEdit>,
     local_load_failure: Option<LocalLoadFailure>,
+    presentation: Option<Presentation>,
     /// The engine refused to open this session because it was still busy (with work Desktop
     /// did not see as a turn); the app opens it in a second engine instead of failing.
     busy_refusal: Option<String>,
+    /// A fallback worker gets one attempt. A busy journal must not spawn workers forever.
+    resume_fallback: bool,
+    /// The engine confirmed the requested session id does not exist in this project (`not_found`).
+    missing_resume: Option<String>,
     // Stand-in lifetime for tabs without a worker (preview and routing tests).
     lifetime: Arc<AtomicBool>,
 }
@@ -73,16 +118,23 @@ impl Tab {
             startup_key: format!("startup:{id}"),
             startup_session: None,
             restore_target: None,
+            reconnect_reply: None,
             turn_queued: false,
+            compacting: false,
+            settings_writes: 0,
+            preset_reply: None,
             edits: Vec::new(),
             editing: None,
             local_load_failure: None,
+            presentation: None,
             busy_refusal: None,
+            resume_fallback: false,
+            missing_resume: None,
             lifetime: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn session(&self) -> Option<&str> {
+    pub(crate) fn session(&self) -> Option<&str> {
         self.model.conversation.session_id()
     }
 
@@ -107,8 +159,25 @@ impl Tab {
         Ok(())
     }
 
+    pub(crate) fn confirm_reconnect(&mut self) -> mpsc::Receiver<Result<(), String>> {
+        let (tx, rx) = mpsc::channel();
+        self.reconnect_reply = Some(tx);
+        rx
+    }
+
+    fn interrupted_open(&mut self) {
+        // Reconnect must resume the interrupted target rather than the previous journal.
+        if let Some((target, _)) = self.opening.take() {
+            self.restore_target = Some(target);
+        }
+        self.creating = false;
+        self.turn_queued = false;
+        self.compacting = false;
+    }
+
     pub fn protects_work(&self) -> bool {
         self.busy() || self.waiting() || self.transitioning() || self.installing_runtime()
+            || self.settings_writes != 0 || self.model.applying_saved_settings()
     }
 
     fn installing_runtime(&self) -> bool {
@@ -134,6 +203,7 @@ impl Tab {
             }
         }
         if let Some(id) = opening {
+            self.resume_fallback = false;
             self.opening = Some((id, None));
         }
         self.restore_target = None;
@@ -142,27 +212,89 @@ impl Tab {
         Ok(())
     }
 
-    pub fn saved_settings(&mut self) -> Vec<Command> {
-        self.model.saved_settings(self.turn_queued)
+    pub(crate) fn enqueue_resume_fallback(&mut self, id: String) -> Result<(), String> {
+        self.enqueue(Command::Resume(id))?;
+        self.resume_fallback = true;
+        Ok(())
     }
 
-    pub fn select_model_setting(&mut self, command: Command) -> Result<Option<Command>, String> {
+    pub fn enqueue_saved_settings(&mut self) -> Result<(), String> {
+        let engine = self.engine.as_ref().ok_or("Dial is not connected")?;
+        engine.enqueue(Command::GetSettings)?;
+        if self.model.saved_settings(self.turn_queued).contains(&Command::ApplySettings)
+            && let Err(error) = engine.enqueue(Command::ApplySettings)
+        {
+            self.model.apply(Update::RequestFailed { command: Command::ApplySettings, error: error.clone() });
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn write_settings(
+        &mut self,
+        write: crate::engine::SettingsWrite,
+        scope: crate::engine::SettingScope,
+    ) -> Result<crate::engine::RpcReply, String> {
+        let reply = self.engine.as_ref().ok_or("Dial is not connected")?.write_settings(write, scope)?;
+        self.settings_writes += 1;
+        Ok(reply)
+    }
+
+    pub fn apply_preset(
+        &mut self,
+        session: String,
+        roles: serde_json::Value,
+        main: Option<crate::engine::PresetModel>,
+    ) -> Result<crate::engine::RpcReply, String> {
+        self.check_scope(Some(&session))?;
+        if self.protects_work() || !self.model.can_send() || self.model.voice.prevents_restart() {
+            return Err("Wait for the session to settle before applying a preset".into());
+        }
+        let (reply, receiver) = mpsc::channel();
+        self.engine.as_ref().ok_or("Dial is not connected")?.apply_preset(session, roles, main)?;
+        self.preset_reply = Some(reply);
+        Ok(receiver)
+    }
+
+    pub fn select_model_setting(&mut self, command: Command) -> Result<(Option<Command>, EditReceipt), String> {
         if self.opening_session() || self.model.recovering {
             return Err("Wait for the conversation to open".into());
         }
-        // A different model resets effort. Repeated effort picks replace the previous one.
-        match &command {
-            Command::SetModel { .. } => {
-                self.edits.clear();
-                self.local_load_failure = None;
-            }
-            Command::SetThinking { .. } => self
-                .edits
-                .retain(|c| !matches!(c, Command::SetThinking { .. })),
-            _ => return Err("Not a model setting".into()),
+        if self.preset_reply.is_some() {
+            return Err("Wait for the preset to finish before changing the model or reasoning".into());
         }
-        self.edits.push(command);
-        Ok(self.next_edit())
+        let replace_all = match &command {
+            Command::SetModel { session_id, .. } if self.session() == Some(session_id) => {
+                self.local_load_failure = None;
+                true
+            }
+            Command::SetThinking { session_id, .. } if self.session() == Some(session_id) => false,
+            _ => return Err(SCOPE_CHANGED.into()),
+        };
+        // A different model resets effort. Repeated effort picks replace the previous one.
+        for edit in std::mem::take(&mut self.edits) {
+            if replace_all || matches!(edit.command, Command::SetThinking { .. }) {
+                edit.finish(Ok(false));
+            } else {
+                self.edits.push(edit);
+            }
+        }
+        let (reply, receipt) = tauri::async_runtime::channel(1);
+        self.edits.push(ModelEdit { command, reply, request: None });
+        Ok((self.next_edit(), receipt))
+    }
+
+    /// Enqueue on the owner, and settle the receipt if the worker has already gone away.
+    pub(crate) fn dispatch_model_edit(&mut self, command: Command) -> Result<(), String> {
+        debug_assert!(self.editing.as_ref().is_some_and(|edit| edit.command == command));
+        let result = self.engine.as_ref().ok_or_else(|| "Dial is not connected".to_owned())
+            .and_then(|engine| engine.enqueue(command));
+        if let Err(error) = &result {
+            let observed = self.settle_edit(Some(error));
+            self.edits.clear(); // No later edit can reach this worker either.
+            if observed { return Ok(()); } // The receipt caller reports the failure.
+        }
+        result
     }
 
     fn next_edit(&mut self) -> Option<Command> {
@@ -170,23 +302,18 @@ impl Tab {
             return None;
         }
         let next = self.edits.remove(0);
-        if matches!(next, Command::SetModel { .. }) {
+        if matches!(next.command, Command::SetModel { .. }) {
             self.local_load_failure = None;
         }
-        self.editing = Some(next.clone());
-        Some(next)
+        let command = next.command.clone();
+        self.editing = Some(next);
+        Some(command)
     }
 
-    fn settle_edit(&mut self, method: &str, error: Option<&str>) {
-        if self
-            .editing
-            .as_ref()
-            .is_some_and(|c| c.request().1 == method)
-        {
-            if let Some(Command::SetModel { session_id, provider, model_id }) = &self.editing
-                && self.session() == Some(session_id.as_str())
-                && crate::engine::managed_local_provider(provider)
-            {
+    fn settle_edit(&mut self, error: Option<&str>) -> bool {
+        let Some(edit) = self.editing.take() else { return false };
+        if let Command::SetModel { session_id, provider, model_id, .. } = &edit.command {
+            if self.session() == Some(session_id.as_str()) && crate::engine::managed_local_provider(provider) {
                 if let Some(error) = error {
                     self.local_load_failure = Some(LocalLoadFailure {
                         session_id: session_id.clone(), provider: provider.clone(),
@@ -196,17 +323,21 @@ impl Tab {
                     self.model.toast = Some("Model selected. This engine loads it on the first prompt. Update Dial engine to load it on selection.".into());
                 }
             }
-            self.editing = None;
-            if error.is_some()
-                && method == "set_model"
-                && matches!(self.edits.first(), Some(Command::SetThinking { .. }))
-            {
-                self.edits.clear(); // Don't apply the new model's effort to the old model.
+            if error.is_some() && self.edits.first().is_some_and(|e| matches!(e.command, Command::SetThinking { .. })) {
+                for queued in self.edits.drain(..) {
+                    queued.finish(Ok(false)); // Don't apply the new model's effort to the old model.
+                }
             }
         }
+        let observed = !edit.reply.is_closed();
+        edit.finish(error.map_or(Ok(true), |error| Err(error.into())));
+        observed && error.is_some()
     }
 
     pub fn submit_prompt(&mut self, command: Command) -> Result<crate::engine::RpcReply, String> {
+        if self.transitioning() || !self.model.can_send() {
+            return Err("Dial is not ready to accept a prompt".into());
+        }
         let reply = self
             .engine
             .as_ref()
@@ -216,15 +347,119 @@ impl Tab {
         Ok(reply)
     }
 
+    /// Keep the worker alive while compaction runs, even if its project is parked.
+    pub fn submit_compact(&mut self, method: Option<String>, instructions: Option<String>) -> Result<crate::engine::RpcReply, String> {
+        if self.transitioning() {
+            return Err("Wait for the conversation to finish opening or working".into());
+        }
+        let command = self.model.compact(method, instructions)?;
+        let reply = self.engine.as_ref().ok_or("Dial is not connected")?.submit(command)?;
+        self.compacting = true;
+        Ok(reply)
+    }
+
+    pub fn open_question(&self) -> Option<QuestionRef> {
+        let question = QuestionRef::of(self.model.conversation.question()?)?;
+        self.check_scope(Some(&question.session_id)).ok()?;
+        Some(question)
+    }
+
+    /// A single request per open question, shared by both UI surfaces. `None` means that
+    /// this worker has already confirmed presentation.
+    pub fn present_question(&mut self, question: &QuestionRef) -> Result<Option<PresentationReceipt>, String> {
+        if self.open_question().as_ref() != Some(question) {
+            return Err("That question is no longer open".into());
+        }
+        let (reply, receipt) = tauri::async_runtime::channel(1);
+        match self.presentation.as_mut() {
+            Some(Presentation::Accepted(accepted)) if accepted == question => return Ok(None),
+            Some(Presentation::Pending { question: pending, waiters, .. }) if pending == question => {
+                waiters.retain(|waiter| !waiter.is_closed());
+                waiters.push(reply);
+            }
+            _ => {
+                self.engine.as_ref().ok_or("Dial is not connected")?
+                    .enqueue(Command::QuestionPresented(question.clone()))?;
+                self.presentation = Some(Presentation::Pending {
+                    question: question.clone(), request: None, waiters: vec![reply],
+                });
+            }
+        }
+        Ok(Some(receipt))
+    }
+
+    pub fn submit_answer(&self, command: Command) -> Result<crate::engine::RpcReply, String> {
+        let Command::AnswerQuestion { question, .. } = &command else { unreachable!("expected a question answer") };
+        if self.open_question().as_ref() != Some(question) {
+            return Err("That question is no longer open".into());
+        }
+        if !matches!(&self.presentation, Some(Presentation::Accepted(accepted)) if accepted == question) {
+            return Err("Dial has not acknowledged this question's presentation".into());
+        }
+        self.engine.as_ref().ok_or("Dial is not connected")?.submit(command)
+    }
+
+    fn settle_presentation(&mut self, result: PresentationResult) {
+        if let Some(Presentation::Pending { question, waiters, .. }) = self.presentation.take() {
+            if result.is_ok() {
+                self.presentation = Some(Presentation::Accepted(question));
+            }
+            for waiter in waiters {
+                let _ = waiter.try_send(result.clone());
+            }
+        }
+    }
+
+    fn observe_presentation(&mut self, update: &Update) -> Option<PresentationResult> {
+        match update {
+            Update::Connected(_) | Update::ConnectFailed(_) | Update::Message(Message::Disconnected { .. }) => {
+                self.settle_presentation(Err("Dial disconnected before confirming question presentation".into()));
+            }
+            Update::Requested { command: Command::QuestionPresented(sent), id } => {
+                if let Some(Presentation::Pending { question, request, .. }) = &mut self.presentation
+                    && question == sent
+                {
+                    *request = Some(*id);
+                }
+            }
+            Update::RequestFailed { command: Command::QuestionPresented(sent), error }
+                if matches!(&self.presentation, Some(Presentation::Pending { question, request: None, .. }) if question == sent) =>
+            {
+                self.settle_presentation(Err(error.clone()));
+            }
+            Update::Message(Message::Response { id, method, result }) if method == "question_presented"
+                && matches!(&self.presentation, Some(Presentation::Pending { request: Some(request), .. }) if request == id) =>
+            {
+                let result = match result {
+                    Ok(value) if value["presented"].as_bool() == Some(true) => Ok(()),
+                    Ok(_) => Err("Dial did not confirm question presentation".into()),
+                    Err(error) => Err(error.message.clone()),
+                };
+                return Some(result);
+            }
+            _ => {}
+        }
+        None
+    }
+
     pub fn apply(&mut self, update: Update) -> Vec<Command> {
+        let presentation_result = self.observe_presentation(&update);
         if let Update::Connected(ready) = &update && self.startup_session.is_none() {
             self.startup_session = Some(ready.session_id.clone());
         }
+        let mut handled_edit_error = false;
         match &update {
-            Update::Message(Message::Response { method, result, .. }) => {
-                self.settle_edit(method, result.as_ref().err().map(|err| err.message.as_str()))
+            Update::Requested { command, id } => {
+                if let Some(edit) = self.editing.as_mut().filter(|edit| &edit.command == command) {
+                    edit.request = Some(*id);
+                }
             }
-            Update::RequestFailed { command, error } => self.settle_edit(command.request().1, Some(error)),
+            Update::Message(Message::Response { id, result, .. }) if self.editing.as_ref().and_then(|edit| edit.request) == Some(*id) => {
+                handled_edit_error = self.settle_edit(result.as_ref().err().map(|err| err.message.as_str()));
+            }
+            Update::RequestFailed { command, error } if self.editing.as_ref().is_some_and(|edit| &edit.command == command) => {
+                handled_edit_error = self.settle_edit(Some(error));
+            }
             Update::ConnectFailed(_) | Update::Message(Message::Disconnected { .. }) => {
                 self.edits.clear();
                 self.editing = None;
@@ -232,6 +467,27 @@ impl Tab {
             }
             _ => {}
         }
+        let update = match update {
+            Update::PresetSettled(result) => {
+                if let Some(reply) = self.preset_reply.take() {
+                    let _ = reply.send(result);
+                }
+                return Vec::new();
+            }
+            other => other,
+        };
+        match &update {
+            Update::SettingsWritten { changed } => {
+                self.settings_writes = self.settings_writes.saturating_sub(1);
+                return if *changed { self.model.saved_settings(self.turn_queued) } else { Vec::new() };
+            }
+            Update::ConnectFailed(_) | Update::Message(Message::Disconnected { .. }) => {
+                self.settings_writes = 0;
+                self.preset_reply = None;
+            }
+            _ => {}
+        }
+        let mut reconnected = None;
         match &update {
             Update::Requested { command: Command::NewSession, .. } => self.creating = true,
             Update::RequestFailed { command: Command::NewSession, .. } => self.creating = false,
@@ -256,22 +512,34 @@ impl Tab {
             {
                 let (target, _) = self.opening.take().expect("checked above");
                 match result {
-                    Ok(_) => self.restore_target = None,
-                    Err(error) if error.code.as_deref() == Some("busy") => {
-                        self.busy_refusal = Some(target);
+                    Ok(value) => {
+                        self.restore_target = None;
+                        reconnected = Some(if value["session_id"].as_str() == Some(target.as_str()) {
+                            Ok(Some(target))
+                        } else {
+                            Err("The replacement engine did not reopen the requested session".into())
+                        });
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        reconnected = Some(Err(error.message.clone()));
+                        if self.reconnect_reply.is_none() && !self.resume_fallback && error.code.as_deref() == Some("busy") {
+                            self.busy_refusal = Some(target);
+                        } else if error.code.as_deref() == Some("not_found") {
+                            self.missing_resume = Some(target);
+                        }
+                    }
                 }
             }
             Update::RequestFailed {
                 command: Command::Resume(target),
-                ..
+                error,
             } if self
                 .opening
                 .as_ref()
                 .is_some_and(|(wanted, _)| wanted == target) =>
             {
                 self.opening = None;
+                reconnected = Some(Err(error.clone()));
             }
             Update::Requested {
                 command: Command::Send { .. } | Command::Retry { .. },
@@ -283,15 +551,41 @@ impl Tab {
             } => {
                 self.turn_queued = false;
             }
-            Update::ConnectFailed(_) | Update::Message(Message::Disconnected { .. }) => {
-                self.opening = None;
-                self.creating = false;
-                self.turn_queued = false;
+            Update::RequestFailed { command: Command::Compact { .. }, .. } => self.compacting = false,
+            Update::Message(Message::Response { method, .. }) if method == "compact" => self.compacting = false,
+            Update::ConnectFailed(error) => {
+                self.interrupted_open();
+                reconnected = Some(Err(error.clone()));
             }
+            Update::Message(Message::Disconnected { .. }) => {
+                self.interrupted_open();
+                reconnected = Some(Err("The replacement engine disconnected before reopening the session".into()));
+            }
+            Update::Connected(_) if !self.opening_session() => reconnected = Some(Ok(None)),
             _ => {}
         }
         let was_running = self.model.conversation.turn_running();
         let mut follow = self.model.apply(update);
+        if self.presentation.as_ref().is_some_and(|state| self.open_question().as_ref() != Some(state.question())) {
+            self.settle_presentation(Err("That question is no longer open".into()));
+        } else if let Some(result) = presentation_result {
+            self.settle_presentation(result);
+        }
+        if handled_edit_error {
+            self.model.toast = None; // The command caller reports its own awaited failure.
+        }
+        if let Some(result) = reconnected
+            && let Some(reply) = self.reconnect_reply.take()
+        {
+            let result = result.and_then(|expected| {
+                if expected.as_deref().is_none_or(|id| self.session() == Some(id)) {
+                    Ok(())
+                } else {
+                    Err("The replacement engine did not activate the requested session".into())
+                }
+            });
+            let _ = reply.send(result);
+        }
         if self.busy_refusal.is_some() {
             // The app retries in another engine; the refusal is not the user's error.
             self.model.toast = None;
@@ -304,7 +598,7 @@ impl Tab {
         follow
     }
 
-    fn owns(&self, id: &str) -> bool {
+    pub(crate) fn owns(&self, id: &str) -> bool {
         self.session() == Some(id)
             || self
                 .opening
@@ -330,6 +624,10 @@ impl Tab {
         self.busy_refusal.take()
     }
 
+    /// The session id the engine confirmed missing (`not_found`) on resume, once.
+    pub(crate) fn take_missing_resume(&mut self) -> Option<String> {
+        self.missing_resume.take()
+    }
     /// The session this tab is opening, if any.
     pub fn opening_id(&self) -> Option<&str> {
         self.opening.as_ref().map(|(id, _)| id.as_str())
@@ -341,7 +639,7 @@ impl Tab {
 
     /// The model being switched now (not one deferred until the current turn ends).
     pub fn loading_local_model(&self) -> Option<&str> {
-        let Command::SetModel { provider, model_id, .. } = self.editing.as_ref()? else { return None };
+        let Command::SetModel { provider, model_id, .. } = &self.editing.as_ref()?.command else { return None };
         if !self.model.prepare_local_model_supported || !crate::engine::managed_local_provider(provider) { return None; }
         Some(self.model.models.iter().find(|row| &row.provider == provider && &row.model_id == model_id)
             .map_or(model_id.as_str(), |row| row.label.as_str()))
@@ -349,7 +647,10 @@ impl Tab {
 
     pub fn transitioning(&self) -> bool {
         self.opening_session()
+            || self.preset_reply.is_some()
+            || self.reconnect_reply.is_some()
             || self.turn_queued
+            || self.compacting
             || self.editing.is_some()
             || !self.edits.is_empty()
     }
@@ -400,20 +701,12 @@ pub struct SessionNotice {
     pub session_id: String,
     pub kind: NoticeKind,
 }
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
-pub enum RestartDecision {
-    Busy,
-    ConfirmTerminals { ids: Vec<u32> },
-    Reserved,
-}
 
 /// The open tabs; one is on screen.
 pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
     closing: HashMap<String, Weak<AtomicBool>>,
-    restart_reserved: bool,
 }
 
 impl Tabs {
@@ -422,7 +715,6 @@ impl Tabs {
             tabs: vec![tab],
             active: 0,
             closing: HashMap::new(),
-            restart_reserved: false,
         }
     }
 
@@ -441,35 +733,6 @@ impl Tabs {
     /// Number of sessions that closing this window would interrupt, including background tabs.
     pub(crate) fn active_session_count(&self) -> usize {
         self.tabs.iter().filter(|tab| tab.protects_work() || tab.model.voice.prevents_restart()).count()
-    }
-
-    /// Called with the same Inner lock as turn submissions, voice starts and terminal opens.
-    pub fn reserve_restart(
-        &mut self,
-        terminals: Vec<u32>,
-        confirmed: &[u32],
-    ) -> Result<RestartDecision, String> {
-        self.allow_work()?;
-        if self.active_session_count() != 0 {
-            return Ok(RestartDecision::Busy);
-        }
-        if terminals.iter().any(|id| !confirmed.contains(id)) {
-            return Ok(RestartDecision::ConfirmTerminals { ids: terminals });
-        }
-        self.restart_reserved = true;
-        Ok(RestartDecision::Reserved)
-    }
-
-    pub fn allow_work(&self) -> Result<(), String> {
-        if self.restart_reserved {
-            Err("Dial Desktop is installing an update and restarting. Try again after restart.".into())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn release_restart(&mut self) {
-        self.restart_reserved = false;
     }
 
     pub fn check_model_removal(&self, model: &str) -> Result<(), String> {
@@ -499,6 +762,10 @@ impl Tabs {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.tabs.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter()
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
@@ -537,7 +804,8 @@ impl Tabs {
     /// Where starting a fresh session goes.
     pub fn route_new(&self) -> Route {
         let tab = self.active();
-        if tab.busy() || tab.transitioning() || tab.installing_runtime()
+        if tab.protects_work()
+            || tab.model.voice.prevents_restart()
             || matches!(tab.model.connection(), crate::model::Connection::Ended | crate::model::Connection::Failed(_))
         {
             Route::Spawn
@@ -589,8 +857,6 @@ impl Tabs {
             }
             self.active = index;
             self.tabs[index].alerted = false;
-            // The picker lists the models of the engine on screen.
-            self.tabs[index].model.models_changed = true;
         }
     }
 
@@ -611,17 +877,26 @@ impl Tabs {
         self.tabs.push(tab);
     }
 
+    pub(crate) fn position(&self, predicate: impl FnMut(&Tab) -> bool) -> Option<usize> {
+        self.tabs.iter().position(predicate)
+    }
+
     pub fn get_mut(&mut self, index: usize) -> Option<&mut Tab> {
         self.tabs.get_mut(index)
     }
 
     /// Close background tabs with nothing left to do and return them for shutdown.
+    #[cfg(test)]
     pub fn close_idle(&mut self) -> Vec<Tab> {
+        self.close_idle_except(&[])
+    }
+
+    pub fn close_idle_except(&mut self, retained: &[u64]) -> Vec<Tab> {
         self.closing.retain(|_, owner| owner.strong_count() > 0);
         let mut closed = Vec::new();
         let mut index = 0;
         while index < self.tabs.len() {
-            if index != self.active && !self.tabs[index].protects_work() {
+            if index != self.active && !retained.contains(&self.tabs[index].id) && !self.tabs[index].protects_work() {
                 let tab = self.tabs.remove(index);
                 if let Some(id) = tab.session() {
                     let lifetime = tab
@@ -651,7 +926,12 @@ impl Tabs {
             }
             let title = tab.model.title();
             if before.get(index) == Some(&true) && !tab.busy() {
-                news.push(format!("“{title}” finished"));
+                match tab.model.connection() {
+                    crate::model::Connection::Ended | crate::model::Connection::Failed(_) => {
+                        news.push(format!("“{title}” lost its engine connection"));
+                    }
+                    _ => news.push(format!("“{title}” finished")),
+                }
             }
             if tab.waiting() && !tab.alerted {
                 tab.alerted = true;

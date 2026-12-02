@@ -8,12 +8,13 @@ import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { reactive, ref, shallowRef } from "vue";
+import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { alreadyDeleted, readTrash, trashKey, updateTrash, type Deletable } from './deferredDelete';
 import { attachmentPayload } from './attachmentFormats';
+import { lastPrompt, sameSessionWorker } from './draftInput';
 import type { KeyProvider } from './providerKeys';
 import { LastSubmission } from './promptEdit';
-import { nameFailure, saveRejected, settleSaves, startSave } from './settingsFeedback';
+import { restartDone, settingOwner, trackSettingChange } from './settingsFeedback';
 import { ui } from './ui';
 import type { UndoReply } from './undoReport';
 import { activeIdentityId, recordIdentityTurn } from "./identities";
@@ -29,10 +30,10 @@ import type {
   DirEntry,
   FileView,
   ModelOption,
+  OpenSnapshot,
   PageInfo,
   Setting,
   SettingScope,
-  SettingsPage,
   Snapshot,
   TerminalEvent,
   Workspace,
@@ -76,8 +77,22 @@ export function share<T>(prev: unknown, next: T): T {
   return same ? (prev as T) : next;
 }
 
-/** Models the user can switch to; empty until the engine listed them. */
-export const models = shallowRef<ModelOption[]>([]);
+const emptyModels: ModelOption[] = [];
+/** Switchable models for the worker on screen, from the same revision as its active model. */
+export const models = computed(() => snapshot.value?.models ?? emptyModels);
+
+export const collabApi = {
+  status: (workspaceRoot: string) => invoke<boolean | null>('collab_status', { workspaceRoot }),
+  set: (workspaceRoot: string, enabled: boolean) => invoke<boolean>('collab_set', { workspaceRoot, enabled }),
+  openChat: (workspaceRoot: string) => invoke<void>('collab_open_chat', { workspaceRoot }),
+  /** Keep the current Collab chat as an ordinary session and start the next Collab message in a new one. */
+  reset: (workspaceRoot: string) => invoke<void>('collab_reset', { workspaceRoot }),
+  removeNote: (workspaceRoot: string, id: number) => invoke<void>('collab_remove_note', { workspaceRoot, id }),
+  setAutonomy: (workspaceRoot: string, enabled: boolean) => invoke<void>('collab_set_autonomy', { workspaceRoot, enabled }),
+  research: (workspaceRoot: string, topic?: string | null) =>
+    invoke<void>('collab_research', { workspaceRoot, topic: topic?.trim() || null }),
+  onWidgetClosed: (fn: () => void) => listen('collab-widget-closed', fn),
+};
 
 /** Both the recipient and the sending session are explicit; ids on the two transports are unrelated. */
 export const activityWatchApi = {
@@ -130,8 +145,8 @@ export const modelDownloads = {
   },
 };
 
-/** The settings page; `null` until the engine sent it. */
-export const settingsPage = shallowRef<SettingsPage | null>(null);
+/** The page and its destination are accepted together, through the snapshot sequence. */
+export const settingsPage = computed(() => snapshot.value?.settingsPage ?? null);
 
 export interface ToastAction {
   label: string;
@@ -286,9 +301,7 @@ export async function connect() {
   try {
     if (!subscribed) {
       partial.push(await listen<SnapshotEvent>("snapshot", e => receive(e.payload)));
-      partial.push(await listen<ModelOption[]>("models", e => { models.value = e.payload; }));
-      partial.push(await listen<SettingsPage>("settings", e => { settingsPage.value = e.payload; settleSaves(); }));
-      partial.push(await listen<string>("toast", e => showToast(nameFailure(e.payload))));
+      partial.push(await listen<string>("toast", e => showToast(e.payload)));
       partial.push(await listen<{ root: string; session: string }>("attach-session", async ({ payload }) => {
         if (snapshot.value?.workspace?.root !== payload.root) return;
         const { openTaskTerminal } = await import("./commandRunner");
@@ -300,8 +313,6 @@ export async function connect() {
       subscribed = true;
     }
     await resync();
-    const list = await invoke<ModelOption[]>("models");
-    if (!models.value.length) models.value = list;
   } catch (error) {
     if (!subscribed) partial.forEach(unlisten => unlisten());
     connectionError(error);
@@ -310,10 +321,12 @@ export async function connect() {
   }
 }
 
-async function call(command: string, args?: Record<string, unknown>) {
+async function call(command: string, args?: Record<string, unknown>, confirmed = false) {
   try {
-    await invoke(command, args);
-    return true;
+    const reply = await invoke(command, args);
+    if (!confirmed || reply === true) return true;
+    if (reply === false) return false; // Superseded before it ran.
+    throw new Error("Dial did not confirm the model setting");
   } catch (error) {
     showToast(String(error));
     return false;
@@ -343,7 +356,7 @@ function changeTrash(root: string, ids: string[], restore: boolean): boolean {
 }
 export function restoreSessions(root: string, ids: string[]) { return changeTrash(root, ids, true); }
 export const trashPrompt = shallowRef<{ title: string; message: string; action: string; finish: (yes: boolean) => void } | null>(null);
-function confirmTrash(title: string, message: string, action: string): Promise<boolean> {
+export function confirmTrash(title: string, message: string, action: string): Promise<boolean> {
   if (trashPrompt.value) return Promise.resolve(false);
   return new Promise(resolve => { trashPrompt.value = { title, message, action, finish(yes) { trashPrompt.value = null; resolve(yes); } }; });
 }
@@ -394,13 +407,23 @@ function currentUiFocus() {
   return panel || activeFile ? { activePanel: panel, activeFile } : null;
 }
 
+type PromptScope = { workspaceRoot: string; sessionId: string | null; engineId: OpenSnapshot['engineId']; typeId?: string | null };
+
 export const engine = {
-  async send(text: string, attachments: Attachment[], scope: { workspaceRoot: string; sessionId: string | null; typeId?: string | null; identityId?: string | null }) {
-    const settle = lastSubmission.start(snapshot.value, scope, text, attachments);
+  async send(text: string, attachments: Attachment[], scope: PromptScope & { identityId?: string | null }) {
+    const current = snapshot.value;
+    if (!current || current.workspace?.root !== scope.workspaceRoot || current.sessionId !== scope.sessionId || current.engineId !== scope.engineId) {
+      showToast('The conversation changed. The prompt was not sent.');
+      return false;
+    }
+    const settle = lastSubmission.start(current, scope, text, attachments);
     const uiFocus = currentUiFocus();
     const identityId = scope.identityId !== undefined ? scope.identityId : activeIdentityId(scope.workspaceRoot, scope.sessionId);
     try {
-      const displayed = await invoke<string | null>('send_prompt', { ...scope, identityId, text, uiFocus, ...attachmentPayload(attachments, snapshot.value?.model?.acceptsImages, snapshot.value?.model) });
+      const displayed = await invoke<string | null>('send_prompt', {
+        workspaceRoot: scope.workspaceRoot, expectSession: { sessionId: scope.sessionId, engineId: scope.engineId }, typeId: scope.typeId, identityId, text, uiFocus,
+        ...attachmentPayload(attachments, current.model?.acceptsImages, current.model),
+      });
       settle?.(displayed ?? undefined);
       if (identityId) void recordIdentityTurn(scope.workspaceRoot, scope.sessionId, identityId, displayed ?? text);
       return true;
@@ -424,11 +447,11 @@ export const engine = {
       return false;
     }
   },
-  approve: (approvalId: string, decision: Decision) => call("approve", { approvalId, decision }),
-  abort: () => call("abort"),
-  newSession: () => {
+  approve: (snap: OpenSnapshot, approvalId: string, decision: Decision) => call("approve", { ...sessionDestination(snap), approvalId, decision }),
+  abort: (snap: OpenSnapshot) => call("abort", sessionDestination(snap)),
+  newSession: (onlyIfIdle = false) => {
     const snap = snapshot.value;
-    return snap?.workspace ? call("new_session", { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId }) : Promise.resolve(false);
+    return snap?.workspace ? call("new_session", { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, onlyIfIdle }) : Promise.resolve(false);
   },
   resume: (sessionId: string, workspaceRoot?: string, waitForClose = false) => call("resume", { sessionId, workspaceRoot, waitForClose }),
   searchTranscripts: (workspaceRoot: string, query: string, limit: number) =>
@@ -486,7 +509,10 @@ export const engine = {
   },
   /** Ask where to save, inside the project folder, and export the session on screen as Markdown
    * or as a standalone HTML page. */
-  async exportSession(root: string, title: string, format: "markdown" | "html" = "markdown") {
+  async exportSession(snap: OpenSnapshot, title: string, format: "markdown" | "html" = "markdown") {
+    if (!sameSessionWorker(snapshot.value, snap)) return showToast("The conversation changed. Nothing was exported.");
+    const root = snap.workspace.root;
+    const destination = sessionDestination(snap);
     const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "session";
     const html = format === "html";
     try {
@@ -495,7 +521,9 @@ export const engine = {
         defaultPath: `${root}/${slug}.${html ? "html" : "md"}`,
         filters: [html ? { name: "HTML", extensions: ["html"] } : { name: "Markdown", extensions: ["md"] }],
       });
-      if (path) await call("export_session", { path });
+      if (!path) return;
+      if (!sameSessionWorker(snapshot.value, snap)) return showToast("The conversation changed. Nothing was exported.");
+      await call("export_session", { ...destination, path });
     } catch (error) {
       showToast(`Could not open the save dialog: ${error}`);
     }
@@ -504,11 +532,14 @@ export const engine = {
    * undone or the engine's answer is already shown by the model's Undo toast. Refusals before the
    * request are the only toast here. `regenerate` words the confirmation for undoing so the same
    * prompt can be sent again. */
-  async undoTurn(edit?: { missingImages: number; stillCurrent: () => boolean; regenerate?: boolean }): Promise<UndoReply | null> {
-    const current = snapshot.value;
-    if (!current?.workspace) return null;
-    const { sessionId } = current;
-    const workspaceRoot = current.workspace.root;
+  async undoTurn(snap: OpenSnapshot, edit?: { missingImages: number; stillCurrent: () => boolean; regenerate?: boolean }): Promise<UndoReply | null> {
+    const prompt = lastPrompt(snap);
+    const stillCurrent = () => {
+      const current = snapshot.value;
+      return sameSessionWorker(current, snap) && !current.turnRunning && !!prompt && lastPrompt(current) === prompt;
+    };
+    if (!stillCurrent()) return null;
+    const destination = sessionDestination(snap);
     const regenerate = !!edit?.regenerate;
     const confirmed = await ask(
       (regenerate
@@ -522,19 +553,29 @@ export const engine = {
         cancelLabel: 'Cancel',
       },
     ).catch(() => false);
-    if (!confirmed || (edit && !edit.stillCurrent())) return null;
-    const reply = await invoke<any>('undo_turn', { workspaceRoot, sessionId }).catch((error) => {
+    if (!confirmed) return null;
+    if (!stillCurrent()) {
+      showToast('The turn changed. Nothing was undone.');
+      return null;
+    }
+    if (edit && !edit.stillCurrent()) return null;
+    const reply = await invoke<UndoReply | null>('undo_turn', destination).catch((error) => {
       showToast(String(error));
       return null;
     });
-    return reply ? (reply as UndoReply) : null;
+    return reply;
   },
   /** Add guidance to the running turn; Dial reads it at its next step. */
-  steer: (text: string, scope: { workspaceRoot: string; sessionId: string | null; typeId?: string | null }) => call("steer", { ...scope, text }),
+  steer: (text: string, { workspaceRoot, sessionId, engineId, typeId }: PromptScope) =>
+    call("steer", { workspaceRoot, expectSession: { sessionId, engineId }, typeId, text }),
   /** Send the last prompt again after its turn failed. */
-  retryTurn: () => call("retry_turn", { identityId: activeIdentityId(), uiFocus: currentUiFocus() }),
+  retryTurn: (snap: OpenSnapshot) => call("retry_turn", {
+    ...sessionDestination(snap), identityId: activeIdentityId(snap.workspace.root, snap.sessionId), uiFocus: currentUiFocus(),
+  }),
   /** Summarize the conversation so far to free context. */
-  compact: () => call("compact_session"),
+  compact: (snap: OpenSnapshot) => call("compact_session", sessionDestination(snap)),
+  compactWithOptions: (snap: OpenSnapshot, method?: string, instructions?: string) =>
+    invoke<{ compacted?: boolean; context_reset?: boolean; outcome?: unknown }>("compact_session", { ...sessionDestination(snap), method, instructions }),
   /** Start voice mode, or talk again while it waits. */
   voiceStart: () => call("voice_start", { identityId: activeIdentityId(), uiFocus: currentUiFocus() }),
   /** Talk over the reply being read, or stop recording. */
@@ -545,20 +586,21 @@ export const engine = {
   /** Read a reply aloud; with no text, stop reading. */
   readAloud: (text: string | null) => call("read_aloud", { text }),
   refreshSessions: () => call("refresh_sessions"),
-  refreshModels: () => call("discover_models", { force: true }),
+  refreshModels: (snap?: OpenSnapshot) => call("discover_models", { force: true, ...(snap && sessionDestination(snap)) }),
   discoverModels: () => call("discover_models"),
-  setModel: (snap: import("./types").OpenSnapshot, provider: string, modelId: string) => call("set_model", { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, provider, modelId }),
+  setModel: (snap: OpenSnapshot, provider: string, modelId: string, inventory = false) =>
+    call("set_model", { ...sessionDestination(snap), provider, modelId, inventory }, true),
   /** `default` restores the model's own level. */
-  setThinking: (snap: import("./types").OpenSnapshot, level: string) => call("set_thinking", { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, level }),
-  setApproval: (mode: ApprovalMode) => call("set_approval", { mode }),
-  reconnect: (scope?: { workspaceRoot: string; expectSession: import("./engineTools").SessionScope }) => call("reconnect", scope),
+  setThinking: (snap: OpenSnapshot, level: string) => call("set_thinking", { ...sessionDestination(snap), level }, true),
+  setApproval: (snap: OpenSnapshot, mode: ApprovalMode) => call("set_approval", { ...sessionDestination(snap), mode }),
+  reconnect: () => call("reconnect"),
   /** Reconnect without a toast; resolves to `null`, or why the app refused (work still protected). */
   reconnectQuietly: () => invoke("reconnect").then(() => null, (error) => String(error)),
   /** The question is on screen; the engine starts its answer timeout. */
-  questionPresented: (questionId: string) => call("question_presented", { questionId }),
-  answerQuestion: (questionId: string, answers: Answer[]) =>
-    call("answer_question", { questionId, reply: "answers", answers }),
-  skipQuestion: (questionId: string) => call("answer_question", { questionId, reply: "cancel", answers: [] }),
+  questionPresented: (snap: OpenSnapshot, questionId: string) => call("question_presented", { ...sessionDestination(snap), questionId }),
+  answerQuestion: (snap: OpenSnapshot, questionId: string, answers: Answer[]) =>
+    call("answer_question", { ...sessionDestination(snap), questionId, reply: "answers", answers }),
+  skipQuestion: (snap: OpenSnapshot, questionId: string) => call("answer_question", { ...sessionDestination(snap), questionId, reply: "cancel", answers: [] }),
 };
 
 export const folders = {
@@ -659,29 +701,58 @@ export function openExternal(url: string) {
 }
 
 export const settings = {
-  /** Show what is loaded and (re)load from the engine; the fresh page follows as an event. */
-  async load() {
-    try {
-      const page = await invoke<SettingsPage | null>("settings");
-      if (page) settingsPage.value = page;
-    } catch (error) {
-      showToast(String(error));
-    }
+  /** Request a refresh; the result renders through the snapshot, never through the command reply. */
+  load(snap: OpenSnapshot) {
+    return call("refresh_settings", sessionDestination(snap));
   },
-  save: (key: string, value: unknown, scope: SettingScope) => call("save_setting", { key, value, scope }),
-  reset: (key: string, scope: SettingScope) => call("reset_setting", { key, scope }),
+  /** Await this read and a snapshot carrying its saved values (or a later read). */
+  async refresh(snap: OpenSnapshot, timeout = 5000): Promise<boolean> {
+    const matches = () => sameSessionWorker(snapshot.value, snap) && snapshot.value.connection.state === "live" && !snapshot.value.historyLoading;
+    if (!matches()) return false;
+    return new Promise(resolve => {
+      let revision: number | undefined;
+      const finish = (ok: boolean) => { stop(); clearTimeout(timer); resolve(ok); };
+      const check = () => {
+        if (!matches()) finish(false);
+        else if (revision !== undefined && (settingsPage.value?.savedRevision ?? 0) >= revision) finish(true);
+      };
+      const stop = watch(snapshot, check, { flush: "sync" });
+      const timer = setTimeout(() => finish(false), timeout);
+      void invoke<number>("refresh_settings", sessionDestination(snap)).then(value => {
+        if (!Number.isSafeInteger(value) || value <= 0) return finish(false);
+        revision = value;
+        check();
+      }, () => finish(false));
+    });
+  },
 };
 
-/** Shared by Settings and inline editors. A fresh engine settings event confirms the write. */
-export async function saveSettingRow(s: Setting, value: unknown, scope: SettingScope, turnRunning: boolean, linked?: Record<string, unknown>) {
-  startSave(s, turnRunning);
-  if (!(await settings.save(s.key, value, scope))) return saveRejected(s.key);
-  for (const [key, also] of Object.entries(linked ?? {})) settings.save(key, also, scope);
+/** Restart this worker and confirm it reopened the conversation before clearing its reminders. */
+export async function restartForSettings(snap: OpenSnapshot) {
+  const restarted = await call("reconnect", sessionDestination(snap));
+  if (restarted) restartDone(settingOwner(snap));
+  return restarted;
 }
 
-export async function resetSettingRow(s: Setting, scope: SettingScope, turnRunning: boolean) {
-  startSave(s, turnRunning);
-  if (!(await settings.reset(s.key, scope))) saveRejected(s.key);
+function sessionDestination(snap: OpenSnapshot) {
+  return { workspaceRoot: snap.workspace.root, expectSession: { sessionId: snap.sessionId, engineId: snap.engineId } };
+}
+
+type SettingWrite = { action: "set"; key: string; value: unknown; linked?: Record<string, unknown> }
+  | { action: "reset"; key: string };
+
+function writeSettingRow(snap: OpenSnapshot, s: Setting, scope: SettingScope, write: SettingWrite) {
+  const destination = sessionDestination(snap);
+  return trackSettingChange({ ...s, owner: settingOwner(snap), scope },
+    () => invoke("write_setting", { ...destination, scope, write }), showToast, write.action === "set" ? "save" : "reset");
+}
+
+export function saveSettingRow(snap: OpenSnapshot, s: Setting, value: unknown, scope: SettingScope, linked?: Record<string, unknown>) {
+  return writeSettingRow(snap, s, scope, { action: "set", key: s.key, value, linked });
+}
+
+export function resetSettingRow(snap: OpenSnapshot, s: Setting, scope: SettingScope) {
+  return writeSettingRow(snap, s, scope, { action: "reset", key: s.key });
 }
 
 /** How the engine binary was chosen (`launcher::EngineOrigin`). */

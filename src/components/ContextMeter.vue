@@ -2,11 +2,11 @@
 // A small fill bar shows usage when reported (a bar, so it never reads as a loading spinner);
 // editing the budget does not require a first turn.
 import { computed, ref, watch } from "vue";
-import type { ContextView } from "../types";
-import { resetSettingRow, saveSettingRow, settings, settingsPage } from "../bridge";
+import type { ContextView, OpenSnapshot } from "../types";
+import { settings, settingsPage } from "../bridge";
 import SettingRow from "./SettingRow.vue";
 
-const props = defineProps<{ context: ContextView | null; live: boolean; turnRunning: boolean; canCompact?: boolean; local?: boolean }>();
+const props = defineProps<{ context: ContextView | null; live: boolean; snap: OpenSnapshot; canCompact?: boolean; local?: boolean }>();
 const emit = defineEmits<{ compact: [] }>();
 const open = ref(false);
 const root = ref<HTMLElement | null>(null);
@@ -20,7 +20,7 @@ const rows = computed(() => {
 });
 watch(open, (shown, _, cleanup) => {
   if (!shown) return;
-  void settings.load();
+  void settings.load(props.snap);
   const outside = (event: Event) => { if (!root.value?.contains(event.target as Node)) open.value = false; };
   document.addEventListener('pointerdown', outside);
   document.addEventListener('focusin', outside);
@@ -29,7 +29,7 @@ watch(open, (shown, _, cleanup) => {
     document.removeEventListener('focusin', outside);
   });
 });
-watch(() => props.live, () => { open.value = false; });
+watch(() => [props.live, props.snap.workspace.root, props.snap.engineId, props.snap.sessionId], () => { open.value = false; });
 function close() {
   open.value = false;
   trigger.value?.focus();
@@ -98,8 +98,7 @@ const title = computed(() => {
       </header>
       <template v-if="rows.length">
         <p>Changes here apply to this project.</p>
-        <SettingRow v-for="s in rows" :key="s.key" :setting="{ ...s, modified: s.modified && s.source !== 'global' }" page-scope="project"
-          @save="value => saveSettingRow(s, value, 'project', turnRunning)" @reset="resetSettingRow(s, 'project', turnRunning)" />
+        <SettingRow v-for="s in rows" :key="s.key" :setting="{ ...s, modified: s.modified && s.source !== 'global' }" :snap="snap" page-scope="project" reset-at="project" />
       </template>
       <p v-else>{{ settingsPage ? 'This engine does not offer context window settings.' : 'Waiting for engine settings…' }}</p>
       <button class="btn btn-secondary" :disabled="!canCompact" @click="close(); emit('compact')">Compact conversation</button>

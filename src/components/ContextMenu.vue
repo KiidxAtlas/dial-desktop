@@ -10,11 +10,16 @@ const position = ref({ left: 0, top: 0 });
 
 type Action = Exclude<MenuItem, { divider: true }>;
 const isAction = (item: MenuItem): item is Action => !("divider" in item);
-const items = computed(() => ui.menu?.items ?? []);
+const submenu = ref<Action | null>(null);
+const items = computed(() => submenu.value ? [{ label: 'Back', run: back }, ...(submenu.value.submenu ?? [])] : (ui.menu?.items ?? []));
 const icon = (name?: string) => (name && name in PATHS ? (name as keyof typeof PATHS) : null);
 const prompt = ref<NonNullable<Action['prompt']> | null>(null);
 const value = ref('');
 
+function back() {
+  submenu.value = null;
+  void place();
+}
 function cancel() {
   const anchor = ui.menu?.anchor;
   close();
@@ -35,6 +40,11 @@ function close() {
 
 function choose(item: Action) {
   if (item.disabled) return;
+  if (item.submenu) {
+    submenu.value = item;
+    void place();
+    return;
+  }
   if (item.prompt) {
     prompt.value = item.prompt;
     void place();
@@ -62,7 +72,7 @@ function onKey(event: KeyboardEvent) {
   if (event.key === "Escape") {
     event.preventDefault();
     event.stopPropagation();
-    if (!event.isComposing) cancel();
+    if (!event.isComposing) submenu.value && !prompt.value ? back() : cancel();
   } else if (!prompt.value && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
     event.preventDefault();
     const buttons = [...(root.value?.querySelectorAll<HTMLElement>("button:not(:disabled)") ?? [])];
@@ -75,18 +85,21 @@ function onKey(event: KeyboardEvent) {
 function onOutside(event: MouseEvent) {
   if (root.value && !root.value.contains(event.target as Node)) close();
 }
+function onScroll(event: Event) {
+  if (event.target !== root.value) close();
+}
 
 function listen(on: boolean) {
   if (on) {
     document.addEventListener("mousedown", onOutside, true);
     document.addEventListener("keydown", onKey, true);
-    document.addEventListener("scroll", close, true);
+    document.addEventListener("scroll", onScroll, true);
     window.addEventListener("blur", close);
     window.addEventListener("resize", close);
   } else {
     document.removeEventListener("mousedown", onOutside, true);
     document.removeEventListener("keydown", onKey, true);
-    document.removeEventListener("scroll", close, true);
+    document.removeEventListener("scroll", onScroll, true);
     window.removeEventListener("blur", close);
     window.removeEventListener("resize", close);
   }
@@ -96,6 +109,7 @@ watch(
   () => ui.menu,
   (menu, before) => {
     prompt.value = null;
+    submenu.value = null;
     value.value = '';
     if (menu && !before) listen(true);
     if (!menu && before) listen(false);
@@ -116,7 +130,7 @@ onBeforeUnmount(() => listen(false));
       :style="{ left: `${position.left}px`, top: `${position.top}px` }"
       @contextmenu.prevent
     >
-      <div v-if="ui.menu.title" class="menu-title">{{ ui.menu.title }}</div>
+      <div v-if="submenu || ui.menu.title" class="menu-title">{{ submenu?.label ?? ui.menu.title }}</div>
       <form v-if="prompt" class="menu-form" @submit.prevent="submit">
         <label>{{ prompt.label }}<input v-model="value" :maxlength="prompt.maxLength" :placeholder="prompt.placeholder" required /></label>
         <div class="form-actions">
@@ -130,12 +144,14 @@ onBeforeUnmount(() => listen(false));
           v-else
           role="menuitem"
           :class="{ danger: item.danger }"
+          :aria-haspopup="item.submenu ? 'menu' : undefined"
           :disabled="item.disabled"
           @click="choose(item)"
         >
           <Icon v-if="icon(item.icon)" :name="icon(item.icon)!" :size="14" />
           <span class="label">{{ item.label }}</span>
           <kbd v-if="item.hint">{{ item.hint }}</kbd>
+          <Icon v-if="item.submenu" name="chevronRight" :size="12" />
         </button>
       </template>
     </div>
@@ -148,6 +164,8 @@ onBeforeUnmount(() => listen(false));
   /* Above every panel and the image viewer (75), below toasts (80). */
   z-index: 78;
   min-width: 200px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: 4px;
   border-radius: var(--radius-md);
   background: var(--raised);

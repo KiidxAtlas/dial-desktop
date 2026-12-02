@@ -2,7 +2,7 @@
 import { reactive } from "vue";
 import { engine, showToast, snapshot } from './bridge';
 import { draftFor, draftRecord } from './drafts';
-import { draftReady, readyForFollowUp, restoreInput } from './draftInput';
+import { draftReady, readyForFollowUp, restoreInput, sameSessionWorker } from './draftInput';
 import { DRAFTS, QUEUES, localKeys, readLocal, writeLocal } from './localPrompts';
 import { canRetry } from "./sessionActions";
 import type { Attachment, OpenSnapshot } from "./types";
@@ -34,6 +34,8 @@ const queues = new Map<string, SessionQueue>();
 const queuedKeys = reactive(new Set<string>());
 let queuedIndex: Promise<void> | undefined;
 
+// The persisted queue belongs to the journal; permission to auto-dispatch belongs to its worker.
+const queueWorkers = new WeakMap<SessionQueue, OpenSnapshot['engineId']>();
 /** Sidebar badges need only keys, not every saved follow-up's attachment bytes. */
 export function hasQueuedFollowUp(root: string, id: string): boolean {
   const key = JSON.stringify([root, id]);
@@ -45,6 +47,7 @@ export function hasQueuedFollowUp(root: string, id: string): boolean {
   return queue && !queue.loading ? queue.items.length > 0 : saved;
 }
 let observedKey: string | undefined;
+let observedWorker: OpenSnapshot['engineId'];
 let observedRunning = false;
 let turnEpoch = 0;
 let nextId = 0;
@@ -122,7 +125,7 @@ export function queueFor(snap: Pick<OpenSnapshot, "workspace" | "sessionId">): S
 
 /** Add a follow-up prompt to this session's queue; returns whether anything was queued. */
 export async function enqueuePrompt(snap: OpenSnapshot, text: string, attachments: Attachment[]): Promise<boolean> {
-  if (!snap.sessionId || !snap.turnRunning || snap.connection.state !== "live") return false;
+  if (!snap.sessionId || !snap.turnRunning || snap.connection.state !== "live" || !sameSessionWorker(snapshot.value, snap)) return false;
   const trimmed = text.trim();
   if (!trimmed && !attachments.length) return false;
   const queue = queueFor(snap);
@@ -130,35 +133,27 @@ export async function enqueuePrompt(snap: OpenSnapshot, text: string, attachment
   const key = keyOf(snap);
   if (observedKey === undefined) {
     observedKey = key;
+    observedWorker = snap.engineId;
     observedRunning = snap.turnRunning;
   }
   const started = turnEpoch;
   const saved = await changeItems(key, queue, [...queue.items, { id: ++nextId, text: trimmed, attachments: [...attachments] }]);
   if (!saved) return false;
-  if (observedKey !== key) {
+  if (observedKey !== key || observedWorker !== snap.engineId) {
     queue.paused = true;
-    queue.pausedBySwitch = true;
+    queue.pausedBySwitch = observedKey !== key && queueWorkers.get(queue) === snap.engineId;
     queue.pendingDispatch = false;
     return true;
   }
-  if (observedRunning && started === turnEpoch) {
-    if (!queue.recovered) {
-      queue.paused = false;
-      queue.pausedBySwitch = false;
-    }
-    return true;
-  }
+  if (observedRunning && started === turnEpoch) return true;
   // The turn finished while this queued prompt was saving: send it once the session is ready,
   // unless the turn failed, was aborted, or has an unreviewed crash-recovered queue.
   const current = snapshot.value;
-  const open: OpenSnapshot | null =
-    current && current.workspace ? { ...current, workspace: current.workspace } : null;
+  const open = sameSessionWorker(current, snap) ? current : null;
   if (
     !queue.paused &&
     !queue.recovered &&
     open &&
-    open.workspace.root === snap.workspace.root &&
-    open.sessionId === snap.sessionId &&
     !canRetry(open)
   ) {
     if (readyForFollowUp(current, snap)) {
@@ -214,7 +209,7 @@ export async function editQueued(snap: OpenSnapshot, id: number): Promise<boolea
 export async function sendQueuedNext(snap: OpenSnapshot): Promise<boolean> {
   const key = keyOf(snap);
   const queue = queues.get(key);
-  if (!queue || queue.loading || queue.saving || queue.sending || !queue.items.length) return false;
+  if (!queue || queue.loading || queue.saving || queue.sending || !queue.items.length || !sameSessionWorker(snapshot.value, snap)) return false;
   if (!snap.sessionId || !readyForFollowUp(snapshot.value, snap)) {
     queue.paused = true;
     queue.pendingDispatch = false;
@@ -227,7 +222,7 @@ export async function sendQueuedNext(snap: OpenSnapshot): Promise<boolean> {
   queue.pendingDispatch = false;
   // Keep the restart warning on a rejected or unconfirmed send.
   try {
-    const scope = { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, typeId: typeIdFor(snap.sessionId), identityId: activeIdentityId(snap.workspace.root, snap.sessionId) };
+    const scope = { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, engineId: snap.engineId, typeId: typeIdFor(snap.sessionId), identityId: activeIdentityId(snap.workspace.root, snap.sessionId) };
     const accepted = await engine.send(item.text, item.attachments, scope);
     if (!accepted) {
       // No acceptance: leave the persisted copy intact and require manual review before retry.
@@ -246,22 +241,25 @@ export async function sendQueuedNext(snap: OpenSnapshot): Promise<boolean> {
   }
 }
 
-/** Pause this session's queue when the user stops the running turn. */
-export function markTurnAborted(snap: Pick<OpenSnapshot, "workspace" | "sessionId">) {
-  const queue = queues.get(keyOf(snap));
-  if (queue) {
-    queue.paused = true;
-    queue.pausedBySwitch = false;
-    queue.pendingDispatch = false;
-  }
+/** Pause before calling Stop: turn end can arrive before the engine's reply. An unconfirmed
+ * Stop still leaves the user's follow-ups held for manual review. */
+export function stopTurn(snap: OpenSnapshot): Promise<boolean> {
+  const current = snapshot.value;
+  if (!sameSessionWorker(current, snap) || !current.turnRunning) return Promise.resolve(false);
+  const queue = queueFor(snap);
+  queue.paused = true;
+  queue.pausedBySwitch = false;
+  queue.pendingDispatch = false;
+  return engine.abort(snap);
 }
 
 /** Observe snapshots so a finished turn advances the queue (or pauses on error/abort). */
 export function syncQueue(snap: OpenSnapshot) {
   const key = keyOf(snap);
   const switched = observedKey !== undefined && key !== observedKey;
-  const finished = !switched && observedRunning && !snap.turnRunning;
-  if (switched || observedRunning !== snap.turnRunning) turnEpoch++;
+  const replaced = observedKey === key && observedWorker !== snap.engineId;
+  const finished = !switched && !replaced && observedRunning && !snap.turnRunning;
+  if (switched || replaced || observedRunning !== snap.turnRunning) turnEpoch++;
   if (observedKey && switched) {
     const previous = queues.get(observedKey);
     if (previous) previous.pendingDispatch = false;
@@ -272,21 +270,28 @@ export function syncQueue(snap: OpenSnapshot) {
     }
   }
   observedKey = key;
-  const currentQueue = queues.get(key);
-  if (snap.turnRunning) {
-    const q = currentQueue ?? queueFor(snap);
-    q.pendingDispatch = false;
-    if ((switched || !observedRunning) && !q.items.length) {
-      q.paused = false;
-      q.pausedBySwitch = false;
-    } else if (switched && q.pausedBySwitch && !q.recovered) {
-      q.paused = false;
-      q.pausedBySwitch = false;
+  observedWorker = snap.engineId;
+  const queue = queues.get(key) ?? (snap.turnRunning ? queueFor(snap) : undefined);
+  if (queue) {
+    const changedWorker = queueWorkers.has(queue) && queueWorkers.get(queue) !== snap.engineId;
+    queueWorkers.set(queue, snap.engineId);
+    if (changedWorker && (queue.items.length || queue.saving)) {
+      queue.paused = true;
+      queue.pausedBySwitch = false;
+      queue.pendingDispatch = false;
+    } else if (snap.turnRunning) {
+      queue.pendingDispatch = false;
+      if ((switched || replaced || !observedRunning) && !queue.items.length && !queue.saving) {
+        queue.paused = false;
+        queue.pausedBySwitch = false;
+      } else if (switched && queue.pausedBySwitch && !queue.recovered) {
+        queue.paused = false;
+        queue.pausedBySwitch = false;
+      }
     }
   }
   observedRunning = snap.turnRunning;
 
-  const queue = queues.get(key);
   if (!queue || !queue.items.length) return;
   if (!finished && !queue.pendingDispatch) return;
   if (snap.turnRunning) {

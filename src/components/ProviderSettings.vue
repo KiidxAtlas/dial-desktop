@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ask } from "@tauri-apps/plugin-dialog";
 import { canRemoveKey, removeSavedKey } from "../providerKeys";
 import { engine, models, openExternal, providerApi, settings, settingsPage, setupApi, type KeyProvider, type ProviderAccount, type ProviderEvent, type StoredAccount } from "../bridge";
-import { applySaved, engineCall, readable } from "../engineTools";
+import { applySettingsChange, engineCall, readable, settingsApplyNote } from "../engineTools";
 import { checkEndpoint, editedTable, endpointForm, endpointTable, ENDPOINT_PROTOCOLS, testProviderId, testResult, type EndpointForm, type ListedReply, type TestResult } from "../providerEndpoint";
 import type { SettingScope, Snapshot } from "../types";
 import { needsEngineInstall } from "../updates";
@@ -178,20 +178,20 @@ async function changeStored(a: StoredAccount, action: "select" | "remove") {
 
 /** The last test per `list_models` provider id; shown under the row that ran it. */
 const tests = ref<Record<string, { busy: boolean; result?: TestResult; error?: string }>>({});
-async function testConnection(provider: string) {
-  if (tests.value[provider]?.busy) return;
+async function testConnection(provider: string, destination = props.snap) {
+  if (tests.value[provider]?.busy || !destination.workspace || !stillHere(destination)) return;
   tests.value = { ...tests.value, [provider]: { busy: true } };
   let next: { busy: boolean; result?: TestResult; error?: string };
   try {
-    // A test right after saving an endpoint must see it: wait for that apply first.
-    await applying?.catch(() => {});
-    const reply = await engineCall<ListedReply>("list_models", { provider, refresh: true });
+    const root = destination.workspace.root;
+    const scope = { engineId: destination.engineId, sessionId: destination.sessionId };
+    const reply = await engineCall<ListedReply>("list_models", { provider, refresh: true }, root, scope);
     next = { busy: false, result: testResult(reply, provider) };
-    if (next.result?.ok) void engine.refreshModels();
+    if (next.result?.ok && stillHere(destination)) void engine.refreshModels({ ...destination, workspace: destination.workspace });
   } catch (e) {
     next = { busy: false, error: `Test failed: ${readable(e)}` };
   }
-  tests.value = { ...tests.value, [provider]: next };
+  if (stillHere(destination)) tests.value = { ...tests.value, [provider]: next };
 }
 const testText = (provider: string) => {
   const t = tests.value[provider];
@@ -221,10 +221,14 @@ const configured = computed(() =>
     return [{ id, label: typeof s.label === "string" && s.label ? s.label : id, baseUrl: s.base_url }];
   }),
 );
-/** Where an endpoint is saved: the `providers` layer the engine reports, else everywhere. A
- *  remove that leaves it in place (also saved in the other layer) flips to that one. */
-const otherLayer = ref<Record<string, SettingScope>>({});
-const scopeOf = (id: string): SettingScope => otherLayer.value[id] ?? (providersRow.value?.source === "project" ? "project" : "global");
+/** Use the endpoint's own layer, not the aggregate source of the providers table. */
+const scopeOf = (id: string): SettingScope => providersRow.value?.memberSources?.[id] ?? providersRow.value?.source ?? "global";
+/** Undefined is the legacy aggregate-source fallback, not a list of invented owners. */
+function endpointSources(id: string) {
+  const prefix = `${id}.`;
+  const leaves = Object.entries(providersRow.value?.leafSources ?? {}).filter(([key]) => key.startsWith(prefix));
+  return leaves.length ? Object.fromEntries(leaves.map(([key, scope]) => [key.slice(prefix.length), scope])) : undefined;
+}
 /** Every provider id Dial already knows, so a new endpoint does not replace one. */
 const knownIds = computed(() => new Set([
   ...configured.value.map((p) => p.id),
@@ -251,39 +255,18 @@ const check = computed(() => {
   return result;
 });
 const valid = computed(() => Object.keys(check.value.errors).length === 0);
-/** The apply after the last endpoint change; tests wait for it. */
-let applying: Promise<void> | null = null;
-const applyingNow = ref(false);
 
-/** Apply saved settings and resolve once the engine has (a connection test then sees them).
- *  Mid-turn the engine refuses; the session applies them after the turn: `false`. */
-function applyNow(): Promise<boolean> {
-  const run = (async () => {
-    if (props.snap.turnRunning) {
-      await applySaved();
-      return false;
-    }
-    try {
-      await engineCall("apply_settings");
-    } catch {
-      await applySaved();
-      return false;
-    }
-    // Re-read the saved values and wait for the fresh page, so the list shows the change.
-    await settings.load();
-    const shown = settingsPage.value;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => { stop(); resolve(); }, 5000);
-      const stop = watch(settingsPage, (page) => { if (page !== shown) { clearTimeout(timer); stop(); resolve(); } });
-    });
-    void engine.refreshModels();
-    return true;
-  })();
-  applyingNow.value = true;
-  const done = run.then(() => {}, () => {}).finally(() => { if (applying === done) { applying = null; applyingNow.value = false; } });
-  applying = done;
-  return run;
+function stillHere(destination: Snapshot) {
+  return props.snap.workspace?.root === destination.workspace?.root && props.snap.engineId === destination.engineId &&
+    props.snap.sessionId === destination.sessionId && !props.snap.historyLoading;
 }
+
+watch([() => props.snap.workspace?.root, () => props.snap.engineId, () => props.snap.sessionId, () => props.snap.historyLoading], () => {
+  tests.value = {};
+  adding.value = false;
+  editing.value = null;
+  formError.value = formNotice.value = "";
+});
 
 function openForm(id: string | null = null) {
   editing.value = id;
@@ -294,60 +277,77 @@ function openForm(id: string | null = null) {
 }
 async function saveEndpoint() {
   tried.value = true;
-  if (!valid.value || saving.value) return;
+  if (!valid.value || saving.value || removing.value) return;
   const id = form.value.id.trim(), edit = editing.value;
   const where: SettingScope = edit ? scopeOf(edit) : "global";
+  if (!props.snap.workspace) return;
+  const destination = { ...props.snap, workspace: props.snap.workspace };
+  const scope = { engineId: destination.engineId, sessionId: destination.sessionId };
   const name = form.value.label.trim() || id;
   const keyNote = form.value.apiKeyEnv.trim() ? ` Dial reads its key from $${form.value.apiKeyEnv.trim()} when it starts.` : "";
   saving.value = true;
   formError.value = formNotice.value = "";
   try {
-    // One table, so the engine never sees a half-made provider.
-    const value = edit ? editedTable(savedTables.value[edit] ?? {}, form.value) : endpointTable(form.value);
-    await engineCall("set_setting", { key: `providers.${id}`, value, scope: where });
+    // Replace only the selected layer, not the merged effective endpoint.
+    const value = edit ? editedTable(savedTables.value[edit] ?? {}, form.value, where, endpointSources(edit)) : endpointTable(form.value);
+    if (value === null) { adding.value = false; editing.value = null; return; }
+    const reply = await engineCall("set_setting", { key: `providers.${id}`, value, scope: where }, destination.workspace.root, scope);
+    if (reply?.saved !== true) throw new Error("Dial did not confirm the save");
+    if (!stillHere(destination)) return;
     adding.value = false;
     editing.value = null;
-    formNotice.value = `Saved “${name}”${where === "project" ? " for this project" : " for every project"}. Applying…`;
-    saving.value = false;
-    const applied = await applyNow();
-    // The sign-in connection reads the saved configuration, so the new endpoint can take a key.
+    const saved = `Saved “${name}”${where === "project" ? " for this project" : " for every project"}.`;
+    formNotice.value = `${saved} Applying…`;
+    const applied = await applySettingsChange(destination);
+    const fresh = await settings.refresh(destination);
+    if (!stillHere(destination)) return;
     if (session !== null) await list(session).catch(() => {});
-    formNotice.value = `Saved “${name}”${where === "project" ? " for this project" : " for every project"}.${keyNote}${applied ? " Testing the connection…" : " It applies when the running turn ends; test it then."}`;
-    if (applied) await testConnection(id);
+    if (!stillHere(destination)) return;
+    formNotice.value = saved + keyNote + settingsApplyNote(applied) + (fresh ? "" : " The settings page could not be refreshed.");
+    if (applied === "applied") await testConnection(id, destination);
   } catch (e) {
-    formError.value = `Could not save the endpoint: ${readable(e)}`;
+    if (stillHere(destination)) formError.value = `Could not save the endpoint: ${readable(e)}`;
   } finally {
     saving.value = false;
   }
 }
 async function removeEndpoint(p: { id: string; label: string }) {
-  if (removing.value) return;
+  if (removing.value || saving.value) return;
+  if (!props.snap.workspace) return;
+  const destination = { ...props.snap, workspace: props.snap.workspace };
+  const scope = { engineId: destination.engineId, sessionId: destination.sessionId };
   const where = scopeOf(p.id);
   const ok = await ask(
     `Remove the “${p.label}” endpoint (providers.${p.id}) from Dial’s configuration ${where === "project" ? "for this project" : "for every project"}? Sessions using its models need another model afterwards. The server itself and any API key variable are untouched.${endpointKey(p.id)?.key_saved ? " Its saved key stays on this computer; use Remove key first to delete it." : ""}`,
     { title: "Remove endpoint?", kind: "warning", okLabel: "Remove", cancelLabel: "Cancel" },
   ).catch(() => false);
-  if (!ok) return;
+  if (!ok || !stillHere(destination) || removing.value || saving.value) return;
   removing.value = p.id;
   formError.value = formNotice.value = "";
   try {
-    await engineCall("reset_setting", { key: `providers.${p.id}`, scope: where });
-    const applied = await applyNow();
+    const reply = await engineCall("reset_setting", { key: `providers.${p.id}`, scope: where }, destination.workspace.root, scope);
+    if (typeof reply?.removed !== "boolean") throw new Error("Dial did not confirm the removal");
+    if (!stillHere(destination)) return;
+    const applied = reply.removed ? await applySettingsChange(destination) : null;
+    const fresh = await settings.refresh(destination);
+    if (!stillHere(destination)) return;
     if (session !== null) await list(session).catch(() => {});
-    const left = configured.value.some((c) => c.id === p.id);
-    if (left) otherLayer.value = { ...otherLayer.value, [p.id]: where === "project" ? "global" : "project" };
-    else { const { [p.id]: _, ...rest } = otherLayer.value; otherLayer.value = rest; }
+    if (!stillHere(destination)) return;
+    if (applied === "applied") void engine.refreshModels(destination);
+    const nextLayer = providersRow.value?.memberSources?.[p.id] ?? providersRow.value?.source;
+    const left = fresh && nextLayer && nextLayer !== where && configured.value.some((c) => c.id === p.id);
     const { [p.id]: __, ...tested } = tests.value;
     tests.value = tested;
-    formNotice.value = left
-      ? `Removed “${p.label}” ${where === "project" ? "from this project" : "from every project"}, but it is also saved ${where === "project" ? "for every project" : "for this project"}. Remove it again to remove that one too.`
-      : `Removed “${p.label}”.${applied ? "" : " The session drops it when the running turn ends."}`;
+    formNotice.value = (left && reply.removed
+      ? `Removed “${p.label}” ${where === "project" ? "from this project" : "from every project"}; an endpoint with that ID is still saved ${nextLayer === "project" ? "for this project" : "for every project"}.`
+      : reply.removed ? `Removed “${p.label}”.` : "No endpoint was removed from that layer.") + (applied ? settingsApplyNote(applied) : "") + (fresh ? "" : " The settings page could not be refreshed.");
   } catch (e) {
-    formError.value = `Could not remove the endpoint: ${readable(e)}`;
+    if (stillHere(destination)) formError.value = `Could not remove the endpoint: ${readable(e)}`;
   } finally {
     removing.value = "";
   }
 }
+
 </script>
 
 <template>
@@ -394,15 +394,15 @@ async function removeEndpoint(p: { id: string; label: string }) {
     </SGroup>
     <p v-if="!hasProject" class="s-note">Accounts and keys are saved for every project. Open a project to test a connection or add a custom endpoint.</p>
     <SGroup v-if="hasProject" title="Custom endpoints" description="OpenAI-compatible and self-hosted servers: Ollama, LM Studio, vLLM, OpenRouter or a company proxy. New ones are saved for every project.">
-      <SRow v-for="p in configured" :key="p.id" :label="p.label" :description="[p.baseUrl, endpointKey(p.id)?.key_saved && 'Key saved', testText(p.id)].filter(Boolean).join(' · ')" :hint="`providers.${p.id}${scopeOf(p.id) === 'project' ? ' · this project' : ''}`" :status="applyingNow && !tests[p.id] ? { text: 'Applying…' } : testStatus(p.id)">
-        <button class="btn btn-secondary" :disabled="tests[p.id]?.busy || removing === p.id" :title="applyingNow ? 'Waits for the saved settings to apply' : undefined" @click="testConnection(p.id)">Test connection</button>
+      <SRow v-for="p in configured" :key="p.id" :label="p.label" :description="[p.baseUrl, endpointKey(p.id)?.key_saved && 'Key saved', testText(p.id)].filter(Boolean).join(' · ')" :hint="`providers.${p.id}${scopeOf(p.id) === 'project' ? ' · this project' : ''}`" :status="testStatus(p.id)">
+        <button class="btn btn-secondary" :disabled="tests[p.id]?.busy || saving || !!removing" @click="testConnection(p.id)">Test connection</button>
         <button v-if="endpointKey(p.id)" class="btn btn-secondary" :disabled="!!busy || removing === p.id" title="Dial stores the key on this computer; it is never written to the settings file" @click="start(`api-key:${p.id}`)">{{ endpointKey(p.id)?.key_saved ? "Replace key" : "Add key" }}</button>
         <button v-if="endpointKey(p.id)?.key_saved && endpointKey(p.id)?.can_remove" class="btn btn-secondary" :disabled="!!busy || removing === p.id" @click="removeKey(endpointKey(p.id))">Remove key</button>
         <button class="btn btn-secondary" :disabled="saving || removing === p.id || (adding && editing === p.id)" @click="openForm(p.id)">Edit</button>
         <button class="btn btn-secondary" :disabled="saving || !!removing" @click="removeEndpoint(p)">{{ removing === p.id ? "Removing…" : "Remove" }}</button>
       </SRow>
       <SRow v-if="!adding" :label="configured.length ? 'Add another endpoint' : 'No custom endpoints'" description="Point Dial at any server that speaks a supported protocol.">
-        <button class="btn btn-secondary" :disabled="unavailable !== ''" @click="openForm()">Add custom endpoint</button>
+        <button class="btn btn-secondary" :disabled="!!unavailable || saving || !!removing" @click="openForm()">Add custom endpoint</button>
       </SRow>
       <SRow v-else :label="editing ? `Edit “${configured.find((c) => c.id === editing)?.label ?? editing}”` : 'Add custom endpoint'" :description="editing ? `Saved ${scopeOf(editing) === 'project' ? 'for this project' : 'for every project'}; other keys in its table are kept.` : undefined" stacked>
         <form class="endpoint" novalidate @submit.prevent="saveEndpoint">
@@ -434,8 +434,10 @@ async function removeEndpoint(p: { id: string; label: string }) {
           </div>
         </form>
       </SRow>
-      <p v-if="formError" role="alert" class="s-note bad">{{ formError }}</p>
-      <p v-if="formNotice" role="status" class="s-note">{{ formNotice }}</p>
+      <template #after>
+        <p v-if="formError" role="alert" class="s-note s-note-error">{{ formError }}</p>
+        <p v-if="formNotice" role="status" class="s-note">{{ formNotice }}</p>
+      </template>
     </SGroup>
     <p v-if="error" role="alert" class="s-note">{{ error }}</p>
     <p v-if="notice" role="status" class="s-note">{{ notice }}</p>
@@ -453,6 +455,5 @@ form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .endpoint .actions { display: flex; justify-content: flex-end; gap: 8px; }
 .endpoint .s-input, .endpoint .s-select { width: 100%; max-width: 100%; }
 .mono { font-family: var(--font-mono); }
-.s-warn { font-size: 12px; color: var(--warning); }
-.bad { color: var(--danger); }
+.s-warn { font-size: var(--text-sm); color: var(--warning); }
 </style>

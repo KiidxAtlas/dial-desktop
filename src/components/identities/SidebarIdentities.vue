@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
-import { ask } from "@tauri-apps/plugin-dialog";
 import { showToast, snapshot } from "../../bridge";
 import { openMenu, ui } from "../../ui";
 import {
@@ -99,15 +98,8 @@ function resourceSummary(item: IdentitySummary): string {
 }
 
 async function remove(item: IdentitySummary) {
-  const sure = await ask(`“${item.name}” and all of its files, links, and documentation will be permanently deleted.`, {
-    title: "Delete Identity?",
-    kind: "warning",
-    okLabel: "Delete",
-    cancelLabel: "Cancel",
-  }).catch(() => false);
-  if (!sure) return;
   try {
-    await deleteIdentity(item.id);
+    await deleteIdentity(item.id, item.name);
   } catch (error) {
     showToast(String(error));
   }

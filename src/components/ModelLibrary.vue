@@ -20,9 +20,11 @@ import {
   type HubSort,
 } from "../bridge";
 import { MODEL_LIBRARY_SECTIONS, ui } from "../ui";
-import { embeddingCatalog, isOllamaModelListed, listEmbeddingModels, setupEmbeddingModel, type EmbeddingModel } from "../embeddingModels";
+import { discoverEmbeddingModels, embeddingCatalog, isOllamaModelListed, setupEmbeddingModel, type EmbeddingModel } from "../embeddingModels";
 import { readable } from "../engineTools";
 import { assignDecisionModel, assignListedRole, listDecisionModels, type DecisionModel } from "../roles";
+import { roleSelectable, verifyModelRole, withReadiness, type ModelRole } from "../roleInventory";
+import ModelReadiness from "./ModelReadiness.vue";
 import AvailableModels from "./AvailableModels.vue";
 const props = defineProps<{ preview: boolean }>();
 const query = ref(""),
@@ -154,12 +156,16 @@ const modelRoleRoot = computed(() =>
   !props.preview && snapshot.value?.connection.state === "live" ? snapshot.value.workspace?.root : undefined,
 );
 const embeddingRoot = modelRoleRoot;
+const roleEngineId = computed(() => snapshot.value?.engineId);
+const roleSessionId = computed(() => snapshot.value?.sessionId);
 const decisionQuery = ref("");
 const decisionRows = ref<DecisionModel[]>([]);
 const decisionLoading = ref(false);
 const decisionError = ref("");
 const decisionNotice = ref("");
 const decisionBusy = ref(false);
+const roleVerifying = ref('');
+const embeddingNotice = ref('');
 let decisionVersion = 0;
 const decisionPicked = computed(() => decisionRows.value.find(m => m.current));
 const visibleDecisions = computed(() => {
@@ -197,6 +203,26 @@ async function useDecision(model: DecisionModel) {
     decisionBusy.value = false;
   }
 }
+
+async function verifyRole(role: Extract<ModelRole, 'embedding' | 'decision'>, model: EmbeddingModel | DecisionModel) {
+  const root = modelRoleRoot.value;
+  if (!root || roleVerifying.value || snapshot.value?.turnRunning) return;
+  const version = role === 'decision' ? decisionVersion : embeddingVersion;
+  const here = () => mounted && root === modelRoleRoot.value && version === (role === 'decision' ? decisionVersion : embeddingVersion);
+  const error = role === 'decision' ? decisionError : embeddingError;
+  roleVerifying.value = embeddingKey(model);
+  error.value = '';
+  try {
+    const readiness = await verifyModelRole(role, model, root);
+    if (!readiness || !here()) return;
+    if (role === 'decision') decisionRows.value = withReadiness(decisionRows.value, model, role, readiness);
+    else embeddingRows.value = withReadiness(embeddingRows.value, model, role, readiness);
+  } catch (e) {
+    if (here()) error.value = readable(e);
+  } finally {
+    roleVerifying.value = '';
+  }
+}
 const embeddingQuery = ref("");
 const embeddingRows = ref<EmbeddingModel[]>([]);
 const embeddingLoading = ref(false);
@@ -216,8 +242,11 @@ async function loadEmbeddings(refresh = false) {
   embeddingLoading.value = true;
   embeddingError.value = "";
   try {
-    const rows = await listEmbeddingModels(refresh, root);
-    if (mounted && request === embeddingVersion) embeddingRows.value = rows;
+    const { rows, notice } = await discoverEmbeddingModels(refresh, root);
+    if (mounted && request === embeddingVersion) {
+      embeddingRows.value = rows;
+      embeddingNotice.value = notice;
+    }
   } catch (e) {
     if (mounted && request === embeddingVersion) embeddingError.value = readable(e);
   } finally {
@@ -544,8 +573,8 @@ onMounted(() => {
   void refresh();
   void loadCached();
   // Show what's available straight away; the search box narrows it.
-  if (embeddings.value) void loadEmbeddings(true);
-  else if (decisions.value) void loadDecisions(true);
+  if (embeddings.value) void loadEmbeddings();
+  else if (decisions.value) void loadDecisions();
   else if (!props.preview && !images.value) void searchHub();
   if (!props.preview)
     modelDownloads.hostMemory().then(
@@ -555,25 +584,28 @@ onMounted(() => {
       () => {},
     );
 });
-watch([embeddings, embeddingRoot], ([shown, root], [wasShown, oldRoot]) => {
-  if (root !== oldRoot) {
+watch([embeddings, embeddingRoot, roleEngineId, roleSessionId], ([shown, root, engineId, sessionId], [wasShown, oldRoot, oldEngineId, oldSessionId]) => {
+  const changed = root !== oldRoot || engineId !== oldEngineId || sessionId !== oldSessionId;
+  if (changed) {
     ++embeddingVersion;
     embeddingRows.value = [];
     embeddingLoading.value = false;
     embeddingError.value = "";
+    embeddingNotice.value = "";
     embeddingResult.value = "";
   }
-  if (shown && (!wasShown || root !== oldRoot)) void loadEmbeddings(true);
+  if (shown && (!wasShown || changed)) void loadEmbeddings();
 });
-watch([decisions, modelRoleRoot], ([shown, root], [wasShown, oldRoot]) => {
-  if (root !== oldRoot) {
+watch([decisions, modelRoleRoot, roleEngineId, roleSessionId], ([shown, root, engineId, sessionId], [wasShown, oldRoot, oldEngineId, oldSessionId]) => {
+  const changed = root !== oldRoot || engineId !== oldEngineId || sessionId !== oldSessionId;
+  if (changed) {
     ++decisionVersion;
     decisionRows.value = [];
     decisionLoading.value = false;
     decisionError.value = "";
     decisionNotice.value = "";
   }
-  if (shown && (!wasShown || root !== oldRoot)) void loadDecisions(true);
+  if (shown && (!wasShown || changed)) void loadDecisions();
 });
 onBeforeUnmount(() => {
   mounted = false;
@@ -698,9 +730,10 @@ onBeforeUnmount(() => {
       <p v-if="!preview && !embeddingRoot" class="note">Open a project with a connected Dial engine to find, download, or select embedding models.</p>
       <h3>
         Available embedding models
-        <button v-if="embeddingRoot" class="guide reload" :disabled="embeddingLoading || !!embeddingBusy" @click="loadEmbeddings(true)">Refresh</button>
+        <button v-if="embeddingRoot" class="guide reload" :disabled="embeddingLoading || !!embeddingBusy || !!roleVerifying" @click="loadEmbeddings(true)">Refresh</button>
       </h3>
       <aside v-if="embeddingError" role="alert">{{ embeddingError }}</aside>
+      <p v-if="embeddingNotice" class="note">{{ embeddingNotice }}</p>
       <p v-if="embeddingLoading" role="status">Checking configured providers for embedding models…</p>
       <p v-else-if="embeddingRoot && !embeddingError && !embeddingRows.length">No embedding models found. Download a suggested model below, or start a configured embedding server and refresh.</p>
       <p v-else-if="embeddingRows.length && !availableEmbeddings.length">No available embedding models match.</p>
@@ -708,8 +741,10 @@ onBeforeUnmount(() => {
         <div>
           <strong>{{ model.label }}</strong>
           <p>{{ model.provider_label }}<template v-if="model.label !== model.model_id"> · {{ model.model_id }}</template></p>
+          <ModelReadiness :model="model" role="embedding" :disabled="embeddingLoading || !!embeddingBusy || !!roleVerifying || !!snapshot?.turnRunning"
+            :verifying="roleVerifying === embeddingKey(model)" @verify="verifyRole('embedding', model)" />
         </div>
-        <button class="btn btn-secondary" :disabled="model.current || embeddingLoading || !!embeddingBusy"
+        <button v-if="model.current || roleSelectable(model, 'embedding')" class="btn btn-secondary" :disabled="model.current || embeddingLoading || !!embeddingBusy || !!roleVerifying"
           :aria-label="model.current ? 'Current embedding model' : `Use ${model.label} for embeddings`" @click="useEmbedding(model)">
           {{ model.current ? "In use" : "Use for embeddings" }}
         </button>
@@ -737,7 +772,7 @@ onBeforeUnmount(() => {
       </div>
       <h3>
         Available decision models
-        <button v-if="modelRoleRoot" class="guide reload" :disabled="decisionLoading || decisionBusy" @click="loadDecisions(true)">Refresh</button>
+        <button v-if="modelRoleRoot" class="guide reload" :disabled="decisionLoading || decisionBusy || !!roleVerifying" @click="loadDecisions(true)">Refresh</button>
       </h3>
       <aside v-if="decisionError" role="alert">{{ decisionError }}</aside>
       <p v-if="decisionNotice" class="note">{{ decisionNotice }}</p>
@@ -748,15 +783,18 @@ onBeforeUnmount(() => {
         <div>
           <strong>{{ model.label }}</strong>
           <p>{{ model.provider_label ?? model.provider }} · {{ model.decision_service ? 'Dedicated decision service' : 'Chat model' }}</p>
-          <p v-if="model.enabled === false && model.setup_hint">{{ model.setup_hint }}</p>
-          <p v-if="model.provider === 'laya' && model.enabled">Checkpoint configured or installed. Service health not checked.</p>
-          <p v-if="model.provider === 'typesafe'">Supports shared judgments, not active-message steering.</p>
+          <ModelReadiness :model="model" role="decision" :disabled="decisionLoading || decisionBusy || !!roleVerifying || !!snapshot?.turnRunning"
+            :verifying="roleVerifying === embeddingKey(model)" @verify="verifyRole('decision', model)" />
+          <template v-if="model.role_readiness === undefined">
+            <p v-if="model.provider === 'laya' && model.enabled">Checkpoint configured or installed. Service health not checked.</p>
+            <p v-if="model.provider === 'typesafe'">Supports shared judgments, not active-message steering.</p>
+          </template>
         </div>
-        <button class="btn btn-secondary"
-          :disabled="model.enabled === false || model.current || decisionLoading || decisionBusy || snapshot?.turnRunning"
-          :aria-label="model.current ? `Current decision model: ${model.label}` : model.enabled === false ? `${model.label}: setup required` : `Use ${model.label} for decisions`"
+        <button v-if="model.current || roleSelectable(model, 'decision')" class="btn btn-secondary"
+          :disabled="model.current || decisionLoading || decisionBusy || !!roleVerifying || snapshot?.turnRunning"
+          :aria-label="model.current ? `Current decision model: ${model.label}` : `Use ${model.label} for decisions`"
           @click="useDecision(model)">
-          {{ model.current ? "In use" : model.enabled === false ? "Setup required" : "Use for decisions" }}
+          {{ model.current ? "In use" : "Use for decisions" }}
         </button>
       </article>
       <p v-if="modelRoleRoot && !decisionPicked && !decisionLoading && !decisionError" class="note">To review or clear your assignment, open Roles &amp; presets. Without an assignment Dial uses Small, then the conversation model.</p>

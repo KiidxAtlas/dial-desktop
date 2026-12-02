@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { parse as parseVue } from 'vue/compiler-sfc';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(SRC_DIR, '..');
@@ -62,28 +64,80 @@ function frontendEngineMethods(text) {
   return captures(text, /\b(?:engineCall|tryEngine)(?:<[^()]*?>)?\(\s*['"]([a-z0-9_]+)['"]/g);
 }
 
-test('every frontend invoke() target is registered in Tauri generate_handler', () => {
-  const registered = registeredTauriCommands(fs.readFileSync(APP_RS, 'utf8'));
-  assert.ok(registered.size > 50, `expected >50 registered commands, found ${registered.size}`);
+// These actions select from a string-literal union declared at the call site.
+function unionValues(parameter) {
+  const type = parameter.type;
+  if (!type || !ts.isUnionTypeNode(type)) return [];
+  return type.types.flatMap(node => ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal) ? [node.literal.text] : []);
+}
 
-  const files = walkFiles(SRC_DIR, ['.ts', '.vue']);
-  const missing = [];
-  const invokePattern = /\binvoke(?:<[^()]*>)?\(\s*['"]([a-zA-Z0-9_]+)['"]/g;
-  for (const file of files) {
-    const text = fs.readFileSync(file, 'utf8');
-    let m;
-    while ((m = invokePattern.exec(text)) !== null) {
-      const cmd = m[1];
-      if (!registered.has(cmd)) {
-        missing.push(`${path.relative(DESKTOP_ROOT, file)}: ${cmd}`);
+function invokedCommands(text, bridge) {
+  const source = ts.createSourceFile('ipc.ts', text, ts.ScriptTarget.Latest, true);
+  const names = [];
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.arguments.length) {
+      const name = node.expression.text;
+      const target = node.arguments[0];
+      if (name === 'invoke' || (bridge && name === 'call')) {
+        if (ts.isStringLiteral(target)) names.push(target.text);
+        else if (!(bridge && name === 'invoke' && ts.isIdentifier(target) && target.text === 'command')) {
+          let owner = node.parent;
+          while (owner && !ts.isFunctionLike(owner)) owner = owner.parent;
+          const parameter = owner?.parameters.find(p => ts.isIdentifier(p.name) && ts.isIdentifier(target) && p.name.text === target.text);
+          const choices = parameter ? unionValues(parameter) : [];
+          assert.ok(choices.length, `Cannot resolve Tauri IPC target: ${target.getText(source)}`);
+          names.push(...choices);
+        }
       }
     }
+    ts.forEachChild(node, visit);
   }
-  assert.deepEqual(
-    missing,
-    [],
-    `Frontend calls unregistered Tauri command(s):\n${missing.join('\n')}`,
-  );
+  visit(source);
+  return names;
+}
+
+function* templateExpressions(node) {
+  if (!node) return;
+  for (const prop of node.props ?? []) {
+    if (prop.exp) yield prop.exp.content;
+    if (prop.arg && !prop.arg.isStatic) yield prop.arg.content;
+  }
+  if (typeof node.content?.content === 'string') yield node.content.content;
+  for (const child of node.children ?? []) yield* templateExpressions(child);
+}
+
+function vueSources(text, filename) {
+  const { descriptor, errors } = parseVue(text, { filename });
+  assert.deepEqual(errors, [], `Cannot parse ${filename}`);
+  return [descriptor.script?.content ?? '', descriptor.scriptSetup?.content ?? '',
+    ...templateExpressions(descriptor.template?.ast)];
+}
+
+test('the IPC extractor covers typed, wrapped and union-dispatched calls', () => {
+  assert.deepEqual(invokedCommands(`invoke<{reply: import("./types").Reply; code: number}>("search");
+    call("stop", args); function send(action: 'start' | 'cancel') { invoke(action, args); }`, true),
+  ['search', 'stop', 'start', 'cancel']);
+  assert.throws(() => invokedCommands('invoke(target)', false), /Cannot resolve/);
+  const sources = vueSources(`<template><button @click="invoke('stop')">invoke('text_only')</button></template>`, 'Fixture.vue');
+  assert.deepEqual(sources.flatMap(source => invokedCommands(source, false)), ['stop']);
+});
+
+test('registered Tauri commands and frontend invoke targets agree in both directions', () => {
+  const registered = registeredTauriCommands(fs.readFileSync(APP_RS, 'utf8'));
+  assert.ok(registered.size > 50, `expected >50 registered commands, found ${registered.size}`);
+  const used = new Set();
+  const missing = [];
+  for (const file of walkFiles(SRC_DIR, ['.ts', '.vue'])) {
+    const text = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(SRC_DIR, file).split(path.sep).join('/');
+    const sources = rel.endsWith('.vue') ? vueSources(text, rel) : [text];
+    for (const cmd of sources.flatMap(source => invokedCommands(source, rel === 'bridge.ts'))) {
+      used.add(cmd);
+      if (!registered.has(cmd)) missing.push(`${rel}: ${cmd}`);
+    }
+  }
+  assert.deepEqual(missing, [], `Frontend calls unregistered Tauri command(s):\n${missing.join('\n')}`);
+  assert.deepEqual([...registered].filter(cmd => !used.has(cmd)), [], 'Registered Tauri commands without a frontend caller');
 });
 
 test('the engine method extractors find renamed methods in each form Desktop sends them', () => {

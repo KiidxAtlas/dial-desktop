@@ -84,7 +84,7 @@ const defaultModel = computed(() => {
   return typeof value === "string" && value ? value : null;
 });
 watch(() => ui.modelPickerOpen, (open) => {
-  if (open && !settingsPage.value && props.snap.connection.state === "live") void settings.load();
+  if (open && !settingsPage.value && props.snap.connection.state === "live" && !props.snap.historyLoading) void settings.load(props.snap);
 });
 function changeDefault() {
   close(false);
@@ -224,10 +224,7 @@ function choose(m: ModelOption) {
   void chooseConversationModel(m, close);
 }
 function think(level: string) {
-  const snap = props.snap;
-  void engine.setThinking(snap, level).then(ok => {
-    if (ok && snap.turnRunning) showToast(`Next turn in this session: ${level} effort`);
-  });
+  void engine.setThinking(props.snap, level);
 }
 
 function onKey(event: KeyboardEvent) {

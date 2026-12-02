@@ -95,7 +95,7 @@ test('embedding setup reviews first, assigns only after consent, and applies in 
           if (switches) snapshot.value = { workspace: { root: '/other' } };
           return 'Setup finished';
         }
-        if (cmd === 'apply_saved_settings') return;
+        if (cmd === 'apply_saved_settings') return true;
         assert.fail(cmd);
       });
       assert.equal(await setupEmbeddingModel('embeddinggemma', workspaceRoot), confirm ? 'Setup finished' : null);
@@ -273,15 +273,42 @@ test('chat model selection needs runtime setup consent and stays with the origin
         calls.push([command, args]);
         if (command === switchAt) snap = { ...snap, sessionId: 'different-chat' };
         if (command === 'runtime_setup') return accepted;
-        assert.ok(command === 'discover_models' || command === 'set_model', command);
+        if (command === 'set_model') return true;
+        assert.equal(command, 'discover_models');
       });
       const ok = accepted && switchAt === null;
+      const expectSession = { sessionId, engineId: 1 };
       assert.equal(await useConversationModelChoice(() => snap).choose(model), ok);
       assert.deepEqual(calls, [
         ['runtime_setup', { runtime: 'mlx' }],
-        ...(accepted && switchAt !== 'runtime_setup' ? [['discover_models', { force: true }]] : []),
-        ...(ok ? [['set_model', { workspaceRoot, sessionId, provider: 'mlx', modelId: 'local-chat' }]] : []),
+        ...(accepted && switchAt !== 'runtime_setup' ? [['discover_models', { force: true, workspaceRoot, expectSession }]] : []),
+        ...(ok ? [['set_model', { workspaceRoot, expectSession, provider: 'mlx', modelId: 'local-chat', inventory: false }]] : []),
       ]);
+    });
+  }
+});
+
+test('a dispatched model pick waits for the original worker reply after navigation', async t => {
+  const server = await createServer({ configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { useConversationModelChoice } = await server.ssrLoadModule('/src/conversationModelChoice.ts');
+  for (const confirmed of [true, false]) {
+    await t.test(confirmed ? 'confirmed' : 'rejected', async s => {
+      let snap = { workspace: { root: '/original' }, sessionId: 'chat', engineId: 1, connection: { state: 'live' }, turnRunning: true };
+      const reply = Promise.withResolvers();
+      fakeIpc(s, (command, args) => {
+        assert.equal(command, 'set_model');
+        assert.deepEqual(args.expectSession, { sessionId: 'chat', engineId: 1 });
+        return reply.promise;
+      });
+      let settled = false;
+      const result = useConversationModelChoice(() => snap).choose({ provider: 'fixture', modelId: 'new' }).then(ok => { settled = true; return ok; });
+      snap = { ...snap, engineId: 2 };
+      await Promise.resolve();
+      assert.equal(settled, false);
+      if (confirmed) reply.resolve(true);
+      else reply.reject('The engine refused the model');
+      assert.equal(await result, confirmed);
     });
   }
 });
@@ -312,8 +339,8 @@ test('image model discovery refreshes the image purpose and retains cached rows 
       assert.deepEqual(result.route, route);
       assert.equal(result.warning, failed ? 'Scan unavailable' : '');
       assert.deepEqual(calls.slice(0, failed ? 2 : 1), [
-        ['list_models', { purpose: 'image', refresh: true }],
-        ...(failed ? [['list_models', { purpose: 'image' }]] : []),
+        ['list_models', { inventory: true, purpose: 'image', refresh: true }],
+        ...(failed ? [['list_models', { inventory: true, purpose: 'image' }]] : []),
       ]);
     });
   }

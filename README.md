@@ -9,8 +9,9 @@ client for the versioned RPC protocol. It never links engine crates.
 
 What changed in each release: [CHANGELOG](CHANGELOG.md). More documentation:
 [sessions and the sidebar](docs/sessions.md), [browser panel and agent tools](docs/browser-agent.md),
-[App runtime packaging](docs/app-runtime-packaging.md) and
-[local inference on Windows](docs/windows-local-inference-smoke.md).
+[App runtime packaging](docs/app-runtime-packaging.md),
+[local inference on Windows](docs/windows-local-inference-smoke.md), and
+[cross-platform compatibility matrix](docs/compatibility.md).
 
 ## Setup
 
@@ -69,9 +70,15 @@ another server. The preview takes `?state=session|idle|approvals|long|offline|em
 Release build and bundle (`.app`/`.dmg`, `.msi`, `.deb`/`.AppImage` depending on the OS):
 
 ```sh
-npm run build
-./src-tauri/target/release/dial-desktop ~/code/my-project   # or $CARGO_TARGET_DIR/release/…
+make release
 ```
+
+On macOS, `make release` signs the bundle and fails if `codesign` cannot verify the finished
+`Dial.app`. It uses your configured Apple signing identity or certificate, falling back to an
+ad-hoc signature for local use. Open the verified `.app` (or install it from its `.dmg`), not
+the bare executable, before granting permissions in **System Settings → Privacy & Security**.
+An ad-hoc build is not notarized, and macOS may ask you to grant permissions again after a
+rebuild. Use the same Apple signing identity across builds for a stable identity.
 
 `DIAL_BIN` also selects the engine binary.
 On macOS and Linux, automatic engine discovery skips files without an execute bit. Desktop stores private state only under an absolute per-user directory; empty or relative `XDG_CONFIG_HOME` (Linux) and `APPDATA` (Windows) fall back to the home directory, never the workspace.
@@ -89,8 +96,8 @@ keys keep working in text fields and the terminal (except <kbd>Ctrl</kbd>+<kbd>`
 In a window too narrow for the sidebar, the side panel and the conversation together, the sidebar
 steps aside while the side panel is open; showing it again (<kbd>⌘/Ctrl</kbd>+<kbd>B</kbd>) closes the side panel.
 
-Sessions waiting for a reply appear under **Needs you** in the sidebar, running ones under **Working**. Open
-one there to return to its running conversation. To browse local chat models that Dial already
+Unfiled sessions waiting for a reply appear under **Needs you** in the sidebar, and running ones under **Working**.
+Filed sessions keep their status indicator inside their folder. To browse local chat models that Dial already
 detects on disk, open the composer’s model picker and choose **Downloaded**. Model details show
 the source, folder and size. Use **Get models…** to download a library model, or reload the list
 after adding one outside Desktop. You can also confirm removal of an unused model from a supported store.
@@ -140,6 +147,11 @@ platform succeeds. Only stable `vX.Y.Z` tags are accepted. Builds may finish out
 publication is queued across tags and checks all published stable versions before advancing
 `releases/latest` and refreshing the website. Older tags keep their versioned downloads.
 
+The release uses the engine version pinned in `packaging/engine/VERSION`. On each platform,
+the build verifies the signature and checksum, then starts that exact sidecar in an isolated
+project using Desktop's pinned RPC client. Missing protocol or Settings/model capabilities
+stop the build before bundling. Older and custom engines still negotiate capabilities at runtime.
+
 Before tagging, smoke-test the candidate from the app icon in a clean OS account, with no
 `dial` or `hf` on PATH. Open a project, install the engine, connect a test provider or download
 a local model, and send a prompt with a screenshot. Edit and resend that prompt; confirm the
@@ -171,8 +183,8 @@ continues. Local builds without the release config do not contact Azure.
 
 ## What it does today
 
-- **Sessions sidebar**: the project's session history with search: sessions that need you first,
-  then working ones, pinned ones and the rest by age. A working or waiting row says so under its title.
+- **Sessions sidebar**: the project's session history with search. Outside chat folders, sessions that
+  need you come first, then working ones, pinned ones and the rest by age. A working or waiting row says so under its title.
   Click any session to open it, even while another one is working: the busy session keeps running
   in its own `dial rpc` process in the background (one engine per running session, as the protocol
   asks), and clicking it again brings it back. A pulsing dot marks running sessions, an amber dot
@@ -184,6 +196,8 @@ continues. Local builds without the release config do not contact Azure.
   range; then delete them together from the bar above the list or with <kbd>Delete</kbd>
   (several at once are confirmed first, and can be undone the same way; <kbd>Esc</kbd> clears the
   pick, <kbd>⌘/Ctrl</kbd>+<kbd>A</kbd> picks every listed session). Filtering drops hidden rows from the pick.
+  Right-click in the Sessions list and choose **New chat folder…**, or use the sidebar button. Drag chats onto a folder header or use **Move to chat folder…** from a chat's menu. Working and waiting chats can be filed without interrupting them. Removing a folder keeps the chats. Folder organization is local to Desktop on this computer.
+  Use **Move to another project…** on an idle chat to choose a destination folder. Dial moves the chat history, not your working files. You can also ask Dial to move a chat; review and confirm the proposed destination before it moves.
   Type in the sidebar to filter session titles. Press <kbd>Enter</kbd> or choose **Search all messages**
   to search saved conversations in the project; the **Messages** chip returns to titles.
   **Show more matches** expands the results up to 1,000. Pick a hit to open its conversation:
@@ -272,7 +286,7 @@ continues. Local builds without the release config do not contact Azure.
 - **Model library** (Settings, or **Get models…** in the model picker): lists the models already in your Hugging Face cache (honoring `HF_HUB_CACHE` and `HF_HOME`). **Browse Hugging Face** lists MLX or GGUF models, most downloaded first; search by name, switch the format, or sort by trending, likes or last update. Each result shows its download size and how it fits this computer's RAM. **Download** gets the whole MLX model, or for GGUF the largest single-file quantization that fits your RAM comfortably (the smallest when none does); open **Quants** or **Files** to choose another file. **Image models** lists image generators the same way and always downloads the whole repository. Suggested models are pinned to tested revisions. Each download asks for confirmation with its size. If the official Hugging Face helper is missing, Desktop offers to download it and a private Python runtime into its app data, then continues the selected download. **Set up model downloads** also lets you do this after a search error. No terminal, administrator access or restart is needed. You can leave Settings while a model downloads, return to see the outcome, or cancel. Downloading does not select a session model or install an inference runtime.
   Cached files and platform-filtered suggestions come from local data. The library also searches Hugging Face as soon as it opens, then looks up the size of each result; without a connection or the helper it shows the search error and **Set up model downloads** under **Browse Hugging Face**. A size that could not be loaded says so on its row and is looked up again by the next search, or when you open **Files**. **Image models** starts with two offline suggestions and searches only when you choose **Show models**. **Choose a downloaded model for this session…** opens the composer’s Downloaded filter without changing your selection.
   Use an absolute path when overriding the cache. Desktop and the engine skip relative overrides (their working directories differ) and use the first absolute location from `HF_HUB_CACHE`, the legacy `HUGGINGFACE_HUB_CACHE`, `HF_HOME/hub`, or the normal user cache.
-  **Embedding models** lists models discovered from configured providers and offers suggested Ollama downloads. **Use for embeddings** assigns an available model; **Download & use** shows a setup plan first, then downloads through Ollama and assigns it. This changes the embedding role used by code search and semantic memory, not your chat model. Reload the provider list with **Refresh** after installing a model outside Dial.
+  **Embedding models** and **Roles & presets** automatically list supported downloaded embedding models and models discovered from providers. On Apple Silicon, Dial can use supported MLX checkpoints such as EmbeddingGemma directly from the cache. Downloaded checkpoints that need an external embedding server are marked rather than offered for assignment. **Download & use** previews an Ollama setup and only downloads after confirmation. The embedding role is used by code search and semantic memory; it does not change your chat model. Use **Refresh** to rescan running providers.
   The **Language models** and **Image models** tabs also list provider models separately from downloads. Selecting a chat model switches the current conversation; selecting an image model assigns the image role. **Decision models** lists chat judges and dedicated decision services. A missing service prerequisite is shown before selection. Choosing a decision model does not change the conversation model.
   A missing cache is normal on first use. If Desktop cannot open the configured cache, it shows an error and **Retry cache scan** rather than reporting that nothing is downloaded.
   If a managed model fails to load, the composer keeps the engine’s diagnostic with **Retry load** and **Choose another model**. Retrying targets that session and file; it does not resend a prompt.
@@ -384,6 +398,9 @@ continues. Local builds without the release config do not contact Azure.
   While they are off, Desktop offers them once: after a turn has run for a minute, or when you
   return to a request that arrived while the window was in the background.
 - **Images**: paste a screenshot, drop a PNG, JPEG, GIF or WebP, or pick it with **Attach files**. Dial sends the image shown in the draft to a vision-capable model; you don’t need to provide a path or ask it to open a file. If the selected model is text-only, choose a vision-capable model or remove the image before sending. On macOS, the attach menu also offers native clipboard image paste and can convert TIFF screenshots to PNG. Relative Markdown image links in replies preview supported images inside the open project.
+- **Collab companion**: turn on **Collab** in the project header and drag the handle to move its floating window. Send a message without switching the active chat; completed replies expand in the widget. The **Collab chat** row under Sessions opens the same saved conversation for this project, even after restarting Desktop. Placement and always-on-top behavior can vary by compositor, and the widget may not appear over exclusive full-screen or protected windows. Turning Collab off, switching projects, or closing Dial dismisses the widget without clearing the chat.
+  On macOS, **Attach a screenshot** offers a region, a window, or the main display. Dial only requests screen access after you choose a mode; the screenshot stays in the draft until you send it, remove it, or dismiss the companion. **Voice mode** uses Dial's configured voice runtime for the Collab chat. **Speak replies** requires an available local webview speech voice. Opening Collab greets you without starting the microphone or making a model request. Computer use is configured separately under **Settings → Integrations** and remains subject to action approvals.
+  With an updated engine, Collab carries forward decisions and work from its saved conversation and can use the configured project memory backend. Type a reply to a single answerable question, or choose **Answer in Dial** for a question that needs the full form.
 - **Side panel** (drag its left edge to resize; the width is remembered per kind of panel):
   - **Plan** and **Changes** are always visible as tabs. The panel dropdown has separate **Workers** and **Peers** entries, alongside **Activity**, **Files**, **Terminal**, **Browser**, and **App**.
   - **Boards** (More panels → Boards, or search for **Open Boards**): every serial device on this computer, listed by name with Dial’s best guess at what it is (Arduino, ESP32, RP2040, Flipper Zero, common USB-to-UART bridges and debug probes), its maker, USB ID, serial number and port, plus a hint on how to talk to it. The selected board gets a card naming what it is (from its USB details, or from the chip an ESP32 boot log names once connected; **Board type** overrides the guess and is remembered per device), what it can do, and **What can I build with it?**; boards Dial cannot name get steps to identify them and **Ask Dial to identify it**. Choosing a board brings its usual baud rate and line ending. Below the card, tabs hold the **Console**, **Pins & wiring**, **Code** and **Capture**. **Pins & wiring** draws the board’s pins as laid out (Flipper Zero header, Raspberry Pi Pico, ESP32, ESP32-C3, ESP32-C6, ESP32-S3, Arduino Uno and USB-serial adapters), coloured by power, ground, free, use-with-care and taken-by-the-board; clicking a pin lists what it can do and its catches (strapping, flash, USB and input-only pins), and on a Flipper reads or sets it from the console. **What to connect** gives wiring tables for an LED, a button, an analog sensor, I²C and UART that light up the pins they use, **Try it** where the console can do it, and **Ask Dial to write it** with the wiring included. Plug a device in and it appears and is selected by itself; non-USB ports (Bluetooth, built-in) are listed after USB devices. **Connect** opens a live two-way console at the chosen baud rate: click it and type, and every key goes to the device, so REPLs and firmware shells work as in a terminal. **Reset** pulses the reset lines, **Break** sends a break, **DTR** and **RTS** hold those lines, **Hex** shows incoming bytes as a hex dump, **Echo** shows what you send, and the line under the console sends text with a chosen line ending or raw hex bytes. Repeated numeric `name=value` readings are charted live, and **Ask Dial** quotes the selection or the latest output. Changing the baud rate or **Port settings** (data bits, parity, stop bits, flow control) reopens the console, and a device that is unplugged or re-enumerates gets its console back when it returns. Opening a port can reset some boards. Known boards add one-click commands above the console (for example the Flipper’s `device_info` or a Pico’s Ctrl-C). In the **Capture** tab, without connecting, **Capture 5 seconds** listens for up to five seconds or 8 KiB without sending anything, and **Send** sends one line first. **Pin as baseline**, reproduce a problem, then capture again on the same port and baud rate to compare the first differing text line and overlay up to three shared numeric signals by sample number, not elapsed time. Baselines stay in memory. **Add comparison to chat draft** includes both logs for review before sending. Dial itself never writes to a device; only your own actions in this panel do. The **Code** tab is a small editor for the firmware project in the open folder: Dial recognises PlatformIO, Arduino, ESP-IDF, Zephyr, embedded Rust and MicroPython/CircuitPython projects, lists their source files, and gives you **Build** and **Upload to board** (the project's usual commands, which you can change under *Build and upload commands*; `{port}` becomes the selected device's port, and an upload closes the console and reopens it afterwards). Python files get **Run on board** and **Save to board**, which use the board's own prompt and need no tools installed. Builds and uploads need the project's toolchain (for example PlatformIO Core or arduino-cli) installed and on your login shell's PATH. Dial has the same abilities as `board_*` tools (list, connect, read, send, reset, run, put, build, flash, job), acting through this panel's console so you see everything it sends and receives; a failed build or run offers **Ask Dial to fix this**.
@@ -477,6 +494,7 @@ Not yet: agent screenshots of the Browser panel on Linux (macOS and Windows are 
 | `src-tauri/src/model.rs` | Pure app state: connection, `dial_client::Conversation`, sessions, toasts, follow-up requests |
 | `src-tauri/src/view.rs` | The serializable `Snapshot` the UI renders; every display decision that needs engine knowledge |
 | `src-tauri/src/tabs.rs` | One engine per running session: routes opening a session, closes idle background engines |
+| `src-tauri/src/app/session_host.rs` | Selects projects, retains their workers off screen, and applies window-wide session guards |
 | `src-tauri/src/settings.rs` | The settings page: the engine's settings reference joined with saved values into typed controls |
 | `src-tauri/src/app.rs` | Tauri setup: window, pump thread (`snapshot`, `models`, `settings` and `toast` events), UI commands |
 | `src-tauri/src/browser.rs` | The Browser panel's child web view: address normalizing, navigation guard, page inspection script, `browser` events |

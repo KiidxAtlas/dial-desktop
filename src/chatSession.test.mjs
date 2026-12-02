@@ -117,8 +117,8 @@ test("a scroll position keeps the entry that was at the top", () => {
 });
 
 test('scroll anchoring counts resized rows above the reader, never detached or hidden rows', () => {
-  const row = bottom => ({ getBoundingClientRect: () => ({ bottom }) });
-  const above = row(20), below = row(600), removed = row(0);
+  const row = (bottom, order) => ({ getBoundingClientRect: () => ({ bottom }), compareDocumentPosition: other => order < other.order ? 4 : 2, order });
+  const above = row(20, 0), below = row(600, 1), removed = row(0, 2);
   const live = new Set([above, below, removed]);
   const view = { contains: el => live.has(el), clientHeight: 400, getBoundingClientRect: () => ({ top: 48 }) };
   const heights = new WeakMap();
@@ -131,4 +131,18 @@ test('scroll anchoring counts resized rows above the reader, never detached or h
   assert.equal(measure(0), 0);
   view.clientHeight = 400;
   assert.equal(measure(120), 0);
+});
+
+test('scroll anchoring uses the position before an offscreen row grew or shrank', () => {
+  const first = { getBoundingClientRect: () => ({ bottom: 90 }), compareDocumentPosition: () => 4 };
+  const second = { getBoundingClientRect: () => ({ bottom: 130 }), compareDocumentPosition: () => 2 };
+  const view = { contains: () => true, clientHeight: 400, getBoundingClientRect: () => ({ top: 50 }) };
+  const heights = new WeakMap([[first, 40], [second, 35]]);
+  const resize = (target, height) => ({ target, contentRect: { height } });
+  assert.equal(readingOffsetChange(view, [resize(second, 15), resize(first, 95)], heights, false), 55,
+    'the first row used to end at 35; the second used to end at 95, so only the first contributes');
+  const visible = { getBoundingClientRect: () => ({ bottom: 45 }) };
+  heights.set(visible, 75);
+  assert.equal(readingOffsetChange(view, [resize(visible, 20)], heights, false), 0,
+    'a row that used to be visible must not move the reader when it shrinks');
 });

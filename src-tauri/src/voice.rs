@@ -183,6 +183,14 @@ impl Voice {
         }
     }
 
+    /// No request ID was assigned, so no `live_listen` response will settle the mic.
+    pub fn listen_not_sent(&mut self, error: &str) {
+        if self.active() && self.listen.is_none() {
+            self.phase = Phase::Paused;
+            self.problem = Some(hint(error));
+        }
+    }
+
     /// `live_transcript`: the listen request whose speech is now a turn, to show as a prompt, and
     /// whether it repeats what was heard last. Noise recognized as words tends to come back as the
     /// same phrase every time, so a repeat stops the loop instead of answering it again.

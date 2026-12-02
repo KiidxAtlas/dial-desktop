@@ -22,6 +22,24 @@ fn event(body: Value) -> Update {
 }
 
 #[test]
+fn voice_dispatch_refusals_dont_leave_a_dead_microphone_active() {
+    use crate::voice::Phase;
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    let start = model.start_voice().unwrap().unwrap();
+    model.apply(Update::RequestFailed { command: start, error: "unsupported".into() });
+    assert_eq!(model.voice.phase, Phase::Off);
+    assert_eq!(model.voice.problem.as_deref(), Some("unsupported"));
+
+    model.start_voice().unwrap().unwrap();
+    let listen = model.voice.started(Ok(&json!({}))).pop().unwrap();
+    model.apply(Update::RequestFailed { command: listen, error: "no microphone audio".into() });
+    assert_eq!(model.voice.phase, Phase::Paused);
+    assert!(model.voice.problem.as_deref().unwrap().contains("microphone permission"));
+    assert!(matches!(model.voice_tap(), Some(Command::LiveListen { .. })));
+}
+
+#[test]
 fn live_and_replayed_file_receipts_attach_to_the_prompt_not_a_worker_message() {
     let messages = [
         json!({"role":"user","content":"make a change","dial_structured_text":true}),
@@ -571,7 +589,7 @@ fn undo_needs_an_idle_turn_and_reloads_the_conversation() {
 fn context_meter_prefers_the_effective_window_with_a_catalog_fallback() {
     let mut model = Model::starting();
     let mut wire = json!({"provider":"mlx", "model_id":"m", "context_window":65536});
-    model.models = vec![ModelOption::from_wire(&wire).unwrap()];
+    model.models = vec![ModelOption::from_wire(&wire).unwrap()].into();
     for (reported, expected) in [(json!(8192), 8192), (Value::Null, 65536)] {
         wire["context_window"] = reported;
         model.current_model = CurrentModel::from_wire(&wire);
@@ -626,7 +644,7 @@ fn settings_load_and_saved_changes_apply_when_idle() {
         json!({"settings": [{"path": "ui.theme"}]}),
     );
     assert_eq!(model.settings_schema.as_ref().map(Vec::len), Some(1));
-    assert!(std::mem::take(&mut model.settings_changed));
+    assert!(model.settings_view.is_none(), "a reference alone does not constitute a page");
 
     let (id, _) = requested(&mut model, Command::GetSettings, 2);
     respond(
@@ -648,24 +666,23 @@ fn settings_load_and_saved_changes_apply_when_idle() {
     assert_eq!(saved["ui.motion"].scope.as_deref(), Some("global"));
     assert_eq!(saved["ui.zoom"].scope, None);
     assert_eq!(saved["keys.openai"].scope, None);
+    assert!(model.settings_view.is_some());
+}
 
-    // Idle: a save is applied right away.
-    let save = Model::save_setting("ui.theme", json!("light"), "global").unwrap();
-    let (id, _) = requested(&mut model, save, 3);
-    let follow = respond(&mut model, id, "set_setting", json!({"saved": true}));
-    assert_eq!(follow, vec![Command::GetSettings, Command::ApplySettings]);
-
-    // Mid-turn: the apply waits for the turn to end.
-    let (turn, _) = requested(&mut model, prompt("go", 4), 4);
-    let reset = Model::reset_setting("ui.theme", "project").unwrap();
-    let (id, _) = requested(&mut model, reset, 5);
-    let follow = respond(&mut model, id, "reset_setting", json!({"removed": true}));
-    assert_eq!(follow, vec![Command::GetSettings]);
-    let follow = respond(&mut model, turn, "send", json!({"outcome": "completed"}));
-    assert_eq!(follow, vec![Command::ListSessions, Command::ApplySettings]);
-
-    assert!(Model::save_setting("ui.theme", Value::Null, "global").is_err());
-    assert!(Model::reset_setting("ui.theme", "user").is_err());
+#[test]
+fn saved_settings_projection_ignores_older_and_malformed_reads() {
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    let (schema, _) = requested(&mut model, Command::SettingsSchema, 1);
+    respond(&mut model, schema, "settings_schema", json!({"settings":[{"path":"ui.theme"}]}));
+    let (older, _) = requested(&mut model, Command::GetSettings, 2);
+    let (newer, _) = requested(&mut model, Command::GetSettings, 3);
+    let (malformed, _) = requested(&mut model, Command::GetSettings, 4);
+    respond(&mut model, newer, "get_settings", json!({"settings":[{"key":"ui.theme","value":"dark"}]}));
+    respond(&mut model, older, "get_settings", json!({"settings":[{"key":"ui.theme","value":"light"}]}));
+    respond(&mut model, malformed, "get_settings", json!({"settings":[{"key":"ui.theme"}]}));
+    assert_eq!(model.settings_view.as_ref().unwrap().saved_revision, 3);
+    assert_eq!(model.settings.as_ref().unwrap()["ui.theme"].value, "dark");
 }
 
 #[test]
@@ -681,6 +698,18 @@ fn a_sent_prompt_runs_until_its_own_response_and_then_refreshes_sessions() {
     let follow = respond(&mut model, turn, "send", json!({"outcome": "completed"}));
     assert!(!model.conversation.turn_running());
     assert_eq!(follow, vec![Command::ListSessions]);
+}
+
+#[test]
+fn approval_reply_updates_the_mode_without_ending_the_turn() {
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    requested(&mut model, prompt("keep working", 0), 1);
+    let (request, _) = requested(&mut model, Command::SetApproval("readonly".into()), 2);
+    let follow = respond(&mut model, request, "set_approval", json!({"approval": "readonly"}));
+    assert_eq!(model.approval.as_deref(), Some("readonly"));
+    assert!(model.conversation.turn_running());
+    assert!(follow.is_empty());
 }
 
 #[test]
@@ -715,15 +744,19 @@ fn state_and_models_load_the_model_controls() {
         models,
         "list_models",
         json!({"models": [
-            {"provider": "anthropic", "model_id": "claude-opus", "label": "Claude Opus", "sources": ["main"], "reasoning": true, "context_window": 1000000},
+            {"provider": "anthropic", "model_id": "claude-opus", "label": "Claude Opus", "sources": ["main"], "reasoning": true, "context_window": 1000000,
+                "role_readiness": {"chat": {"state": "ready", "evidence": "probe", "capabilities": {"tools": true}}, "decision": {"state": "unverified"}}},
             {"provider": "mlx", "model_id": "/models/test", "sources": ["local", "favorite"]},
             {"provider": "openai", "model_id": "gpt", "sources": ["catalog"]},
             {"provider": "", "model_id": "broken"}
         ]}),
     );
-    assert!(model.models_changed);
     assert_eq!(model.models.len(), 3);
     assert_eq!(model.models[0].label, "Claude Opus");
+    let wire = serde_json::to_value(&model.models[0]).unwrap();
+    assert_eq!(wire["roleReadiness"]["chat"]["capabilities"], json!({"tools": true}));
+    assert_eq!(wire["roleReadiness"]["decision"]["state"], "unverified");
+    assert!(serde_json::to_value(&model.models[1]).unwrap().get("roleReadiness").is_none());
     assert!(model.models[0].configured);
     assert!(!model.models[0].local);
     assert!(model.models[1].local && model.models[1].configured);
@@ -754,7 +787,6 @@ fn discovering_models_asks_for_a_refresh_and_replaces_the_list() {
             {"provider": "google-antigravity", "model_id": "gemini-b", "sources": ["listing"]}
         ], "checked": {"providers": 1}}),
     );
-    assert!(model.models_changed);
     assert_eq!(model.models.len(), 2);
     assert!(model.models.iter().all(|m| m.listed && !m.catalog_only));
 }
@@ -781,7 +813,9 @@ fn switching_model_rereads_state_and_failures_toast() {
         session_id: "s1".into(),
         provider: "openai".into(),
         model_id: "gpt".into(),
+        inventory: true,
     };
+    assert_eq!(switch.request().2, json!({"session_id": "s1", "provider": "openai", "model_id": "gpt", "inventory": true}));
     let (id, _) = requested(&mut model, switch, 1);
     let follow = respond(&mut model, id, "set_model", json!({"model": "gpt"}));
     assert_eq!(follow, vec![Command::State]);
@@ -849,7 +883,7 @@ fn steering_retrying_and_compacting_follow_the_turn() {
     let mut model = Model::starting();
     model.apply(Update::Connected(Box::new(ready("s1"))));
     assert!(model.retry().is_err(), "no prompt yet");
-    assert!(model.compact().is_err(), "nothing to compact");
+    assert!(model.compact(None, None).is_err(), "nothing to compact");
     assert!(model.steer("more", None).is_err(), "no turn to steer");
 
     // Guidance goes to the running turn only.
@@ -860,7 +894,7 @@ fn steering_retrying_and_compacting_follow_the_turn() {
     );
     assert!(model.steer("   ", None).is_err());
     assert!(
-        model.retry().is_err() && model.compact().is_err(),
+        model.retry().is_err() && model.compact(None, None).is_err(),
         "not mid-turn"
     );
     let rows = model.conversation.entries().len();
@@ -895,8 +929,9 @@ fn steering_retrying_and_compacting_follow_the_turn() {
     assert!(!model.conversation.turn_running());
 
     // Compaction reloads the rewritten history.
-    assert_eq!(model.compact(), Ok(Command::Compact));
-    let (id, _) = requested(&mut model, Command::Compact, 4);
+    let compact = Command::Compact { method: None, instructions: None };
+    assert_eq!(model.compact(None, None), Ok(compact.clone()));
+    let (id, _) = requested(&mut model, compact, 4);
     assert_eq!(
         respond(&mut model, id, "compact", json!({})),
         vec![Command::Recover, Command::ListSessions]
@@ -925,6 +960,29 @@ fn session_pages_parse_with_fallback_titles() {
     assert_eq!(model.sessions[1].updated, "1700000000");
     assert!(model.sessions[1].pinned);
     assert_eq!(model.title(), "Refactor parser");
+}
+
+#[test]
+fn approval_scope_follows_the_pending_request_across_live_events_and_recovery() {
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    let mut frame = json!({"event":"approval", "approval_id":"a1", "tool":"bash", "summary":"git push", "seq":2,
+        "approval_preview":{"session":null,"project":null,"unavailableReason":"One-time only"}});
+    model.apply(event(frame.clone()));
+    assert_eq!(model.approval_previews["a1"].unavailable_reason.as_deref(), Some("One-time only"));
+    model.apply(event(json!({"event":"approval_resolved", "approval_id":"a1", "seq":3})));
+    assert!(model.approval_previews.is_empty());
+
+    frame["approval_id"] = json!("a2");
+    frame["summary"] = json!("cargo test");
+    frame["approval_preview"] = json!({"session":"Session scope", "project":"Project scope", "unavailableReason":null});
+    let (id, _) = requested(&mut model, Command::Recover, 7);
+    respond(&mut model, id, "recovery_snapshot", json!({
+        "session_id":"s1", "seq":4, "messages":[], "busy":true,
+        "pending_approvals":[frame], "question":null, "todo":[]
+    }));
+    assert_eq!(model.approval_previews["a2"].project.as_deref(), Some("Project scope"));
+    assert_eq!(model.conversation.pending_approvals()[0].request.approval_id, "a2");
 }
 
 #[test]
@@ -964,7 +1022,7 @@ fn refused_requests_become_toasts_not_rows() {
 }
 
 #[test]
-fn questions_are_acknowledged_once_then_answered() {
+fn question_answers_use_the_current_question_and_preserve_input() {
     let mut model = Model::starting();
     model.apply(Update::Connected(Box::new(ready("s1"))));
     let answers = [Answer {
@@ -982,17 +1040,6 @@ fn questions_are_acknowledged_once_then_answered() {
         "question_id": "q1", "generation": 1, "session_id": "s1",
         "questions": [{"id": "a", "question": "Remote?", "options": [{"label": "origin"}]}]
     }})));
-
-    // Answering before the question is on screen would be refused by the engine.
-    assert!(
-        model
-            .answer_question("q1", Reply::Answers, &answers)
-            .is_err()
-    );
-    assert_eq!(model.present_question("other"), None);
-    let ack = model.present_question("q1").expect("first acknowledgement");
-    assert!(matches!(&ack, Command::QuestionPresented(q) if q.question_id == "q1"));
-    assert_eq!(model.present_question("q1"), None, "acknowledged once");
 
     assert!(
         model
@@ -1174,6 +1221,7 @@ fn model_switch_only_requests_preparation_when_the_engine_offers_it() {
         session_id: "s1".into(),
         provider: provider.into(),
         model_id: "model".into(),
+        inventory: false,
     };
     for supported in [true, false] {
         let mut frame = ready("s1");
@@ -1206,10 +1254,8 @@ fn cannot_send_while_recover_or_apply_settings_is_in_flight() {
 
     // Post-turn deferred `apply_settings` keeps `can_send` false until it settles.
     let (turn, _) = requested(&mut model, prompt("go", 0), 1);
-    let save = Model::save_setting("ui.theme", json!("light"), "global").unwrap();
-    let (save_id, _) = requested(&mut model, save, 2);
     assert_eq!(
-        respond(&mut model, save_id, "set_setting", json!({"saved": true})),
+        model.saved_settings(false),
         vec![Command::GetSettings]
     );
     let follow = respond(&mut model, turn, "send", json!({"outcome": "completed"}));

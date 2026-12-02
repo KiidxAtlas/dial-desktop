@@ -10,42 +10,22 @@ import { browserApi, showToast, snapshot } from "./bridge";
 import { draftFor } from "./drafts";
 import { MIN_WIDTH, maxInspectorWidth, sidebarFits } from "./layoutRoom";
 import { DraftStore } from "./workspaceDrafts";
+import { workspacePreference } from "./workspacePrefs";
 
 export { MIN_WIDTH };
 /** Workspace-level inline file editor drafts, preserved across file and panel switches. */
 export const workspaceDrafts = reactive(new DraftStore());
 
-const KEY = "dial.workspace";
-
 /** Panels that need room: the inspector widens while they show (Files only with a file open). */
 const WIDE: InspectorTab[] = ["terminal", "browser", "app", "boards"];
 
-interface Prefs {
-  /** Inspector width for the plan, changes and activity lists. */
-  narrowWidth: number;
-  /** Inspector width for the files, terminal and browser panels (and a diff). */
-  wideWidth: number;
-  /** Open a dev server Dial starts in the browser panel at once. */
-  autoOpenPreviews: boolean;
-}
-
-function load(): Prefs {
-  const defaults: Prefs = { narrowWidth: 300, wideWidth: 620, autoOpenPreviews: false };
-  try {
-    const value = JSON.parse(localStorage.getItem(KEY) ?? "{}");
-    return {
-      narrowWidth: Number.isFinite(value?.narrowWidth) ? value.narrowWidth : defaults.narrowWidth,
-      wideWidth: Number.isFinite(value?.wideWidth) ? value.wideWidth : defaults.wideWidth,
-      // The old autoOpenPreviews value was also persisted on resize, so true wasn't an opt-in.
-      autoOpenPreviews: value?.previewAutoOpenOptIn === true,
-    };
-  } catch {
-    return defaults;
-  }
-}
+const { narrowWidth, wideWidth, previewAutoOpenOptIn } = workspacePreference.read();
 
 export const workspace = reactive({
-  ...load(),
+  narrowWidth,
+  wideWidth,
+  /** Open a dev server Dial starts only after the user opts in. */
+  autoOpenPreviews: previewAutoOpenOptIn,
   /** Local addresses seen in this session's tool output, oldest first. */
   previews: [] as string[],
   /** An address the browser panel should open when it next shows. */
@@ -54,17 +34,11 @@ export const workspace = reactive({
   agentActivity: null as string | null,
 });
 
-watch(
-  () => [workspace.narrowWidth, workspace.wideWidth, workspace.autoOpenPreviews],
-  () => {
-    try {
-      const { narrowWidth, wideWidth, autoOpenPreviews } = workspace;
-      localStorage.setItem(KEY, JSON.stringify({ narrowWidth, wideWidth, previewAutoOpenOptIn: autoOpenPreviews }));
-    } catch {
-      // Storage may be unavailable; the choice still holds for this run.
-    }
-  },
-);
+watch(() => ({
+  narrowWidth: workspace.narrowWidth,
+  wideWidth: workspace.wideWidth,
+  previewAutoOpenOptIn: workspace.autoOpenPreviews,
+}), workspacePreference.write);
 
 /** Projects whose panel state is kept; older ones are dropped first. */
 const PROJECT_PREFS_CAP = 30;

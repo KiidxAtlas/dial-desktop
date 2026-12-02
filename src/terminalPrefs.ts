@@ -3,6 +3,7 @@
 // other appearance choices.
 
 import { reactive, watch } from "vue";
+import { devicePreference } from './devicePreference.ts';
 
 export interface TerminalPrefs {
   /** Font size in CSS pixels. */
@@ -11,7 +12,6 @@ export interface TerminalPrefs {
   scrollback: number;
 }
 
-const KEY = "dial.terminal";
 export const TERMINAL_FONT_SIZE = { min: 9, max: 24, step: 0.5, default: 12.5 } as const;
 export const TERMINAL_SCROLLBACK = { min: 500, max: 100_000, step: 500, default: 5000 } as const;
 
@@ -34,23 +34,7 @@ export function parseTerminalPrefs(raw: string | null): TerminalPrefs {
   };
 }
 
-function stored(): string | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage.getItem(KEY);
-  } catch {
-    return null;
-  }
-}
+const preference = devicePreference('dial.terminal', parseTerminalPrefs);
+export const terminalPrefs = reactive<TerminalPrefs>(preference.read());
 
-export const terminalPrefs = reactive<TerminalPrefs>(parseTerminalPrefs(stored()));
-
-watch(
-  () => ({ ...terminalPrefs }),
-  (now) => {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(now));
-    } catch {
-      // Storage may be unavailable; the choice still holds for this run.
-    }
-  },
-);
+watch(() => ({ ...terminalPrefs }), preference.write);

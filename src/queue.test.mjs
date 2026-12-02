@@ -146,20 +146,27 @@ test('queued follow-up resumes if user returns while turn still runs, but pauses
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(sent, ['after glance']);
 
-  // Aborted turn pauses queue and does not send.
+  // A Stop refusal is reported, but the queue must not auto-send against the user's intent.
   const runningErr = snap({ sessionId: 'sc', turnRunning: true, canSend: false });
   bridge.snapshot.value = runningErr;
   queueMod.syncQueue(runningErr);
   const qC = queueMod.queueFor(runningErr);
   qC.loading = false;
   assert.equal(await queueMod.enqueuePrompt(runningErr, 'do not auto send', []), true);
-  queueMod.markTurnAborted(runningErr);
+  const origAbort = bridge.engine.abort;
+  bridge.engine.abort = async () => false;
+  t.after(() => { bridge.engine.abort = origAbort; });
+  const stopping = queueMod.stopTurn(runningErr);
+  // Adding a follow-up while Stop is in flight must not clear the pause.
+  assert.equal(await queueMod.enqueuePrompt(runningErr, 'also held', []), true);
+  assert.equal(await stopping, false);
   const doneC = snap({ sessionId: 'sc', turnRunning: false, canSend: true });
   bridge.snapshot.value = doneC;
   queueMod.syncQueue(doneC);
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(sent, ['after glance']);
   assert.equal(qC.paused, true);
+  assert.equal(qC.items.length, 2);
 
   // Failed turn (ends in error entry -> canRetry) pauses queue and does not send.
   const runningFail = snap({ sessionId: 'sd', turnRunning: true, canSend: false });
@@ -179,4 +186,31 @@ test('queued follow-up resumes if user returns while turn still runs, but pauses
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(sent, ['after glance']);
   assert.equal(qD.paused, true);
+});
+
+test('replacing a worker never dispatches follow-ups from its unfinished turn', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const bridge = await vite.ssrLoadModule('/src/bridge.ts');
+  const queue = await vite.ssrLoadModule('/src/queue.ts');
+  const sent = [];
+  bridge.engine.send = async (text) => { sent.push(text); return true; };
+  const show = (s) => { bridge.snapshot.value = s; queue.syncQueue(s); };
+
+  for (const park of [false, true]) {
+    const old = snap({ sessionId: `replacement-${park}`, engineId: 1, turnRunning: true, canSend: false });
+    const next = { ...old, engineId: 2 };
+    show(old);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await queue.enqueuePrompt(old, 'keep for review', []), true);
+    if (park) show(snap({ sessionId: 'elsewhere', engineId: 3 }));
+    show(next);
+    assert.equal(await queue.stopTurn(old), false, 'stale Stop must not reach the replacement');
+    assert.equal(queue.queueFor(next).paused, true, 'a new worker cannot resume the old auto-dispatch');
+    const done = { ...next, turnRunning: false, canSend: true };
+    show(done);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.length, Number(park));
+    assert.equal(await queue.sendQueuedNext(done), true, 'the user can still send the saved item');
+  }
 });

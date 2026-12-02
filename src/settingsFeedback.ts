@@ -1,103 +1,86 @@
-// What happened to a saved setting: a short state on its row, failure toasts that name it, and
-// the restart-tagged changes still waiting for the engine to restart.
-//
-// The engine answers a save asynchronously: success shows up as a fresh settings page, failure as
-// a toast ("Could not save the setting: …"). Saves are answered in order, so the oldest pending
-// one is the one a failure is about.
+// Row feedback follows the promise for its write, not a refresh or a generic engine toast.
+import type { SettingScope } from "./types";
 import { reactive } from "vue";
 
-/** `turn`: saved, applied once the running turn ends. `restart`: saved, needs an engine restart. */
-export type RowState = "saving" | "saved" | "turn" | "restart" | "failed";
+export type RowState = "saving" | "saved" | "unchanged" | "restart" | "failed" | "unconfirmed";
 
-interface Pending {
-  key: string;
-  label: string;
-  restart: boolean;
-  turn: boolean;
+type SettingDestination = { workspace: { root: string }; engineId?: number | null; sessionId?: string | null };
+
+export function settingOwner(snap: SettingDestination) {
+  return JSON.stringify([snap.workspace.root, snap.engineId ?? null, snap.sessionId ?? null]);
 }
 
-/** How long a row keeps saying "Saved" (and the rest, except a pending restart). */
-const SHOWN_MS = 3000;
-const FAILED_MS = 8000;
-
-export const settingFeedback = reactive({
-  rows: {} as Record<string, RowState>,
-  /** Labels of restart-tagged settings changed since the engine last restarted. */
-  restart: [] as string[],
-});
-
-const pending: Pending[] = [];
-const timers = new Map<string, ReturnType<typeof setTimeout>>();
-
-/** `message` reworded to name `label` when it reports a failed save or reset; else `null`. */
-export function namedFailure(message: string, label: string): string | null {
-  const m = /^Could not (save|reset) the setting(?::\s*([\s\S]*))?$/.exec(message.trim());
-  if (!m) return null;
-  return `Could not ${m[1]} “${label}”${m[2] ? `: ${m[2]}` : ""}`;
+export function settingRowKey(owner: string, scope: SettingScope, key: string) {
+  return JSON.stringify([owner, scope, key]);
 }
-
-/** What a row says once the engine accepted its change. */
-export function savedState(p: { restart: boolean; turn: boolean }): RowState {
-  return p.restart ? "restart" : p.turn ? "turn" : "saved";
-}
-
-/** Row text for each state. */
 export const ROW_TEXT: Record<RowState, string> = {
   saving: "Saving…",
   saved: "Saved",
-  turn: "Applies after this turn",
+  unchanged: "Already reset",
   restart: "Restart needed",
   failed: "Not saved",
+  unconfirmed: "Save not confirmed",
 };
+
+export const settingFeedback = reactive({
+  rows: Object.create(null) as Record<string, RowState>,
+  restart: new Map<string, Map<string, string>>(),
+});
+
+const latest = new Map<string, symbol>();
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function show(key: string, state: RowState) {
   clearTimeout(timers.get(key));
   timers.delete(key);
   settingFeedback.rows[key] = state;
   if (state === "saving" || state === "restart") return;
-  timers.set(
-    key,
-    setTimeout(() => {
-      timers.delete(key);
-      if (settingFeedback.rows[key] === state) delete settingFeedback.rows[key];
-    }, state === "failed" ? FAILED_MS : SHOWN_MS),
-  );
+  const timer = setTimeout(() => {
+    timers.delete(key);
+    delete settingFeedback.rows[key];
+  }, state === "failed" || state === "unconfirmed" ? 8000 : 3000);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  timers.set(key, timer);
 }
 
-/** A save or reset of `key` was sent. */
-export function startSave(s: { key: string; label: string; restart: boolean }, turnRunning: boolean) {
-  pending.push({ key: s.key, label: s.label, restart: s.restart, turn: turnRunning });
-  show(s.key, "saving");
-}
-
-/** The app refused the request outright (already reported by a toast). */
-export function saveRejected(key: string) {
-  const i = pending.findIndex((p) => p.key === key);
-  if (i >= 0) pending.splice(i, 1);
-  show(key, "failed");
-}
-
-/** A fresh settings page arrived: every save still pending went through. */
-export function settleSaves() {
-  for (const p of pending.splice(0)) {
-    const state = savedState(p);
-    if (state === "restart" && !settingFeedback.restart.includes(p.label)) settingFeedback.restart.push(p.label);
-    show(p.key, state);
+export async function trackSettingChange(
+  setting: { owner: string; scope: SettingScope; key: string; label: string; restart: boolean },
+  write: () => Promise<unknown>,
+  onError: (message: string) => void,
+  action: "save" | "reset" = "save",
+) {
+  const { owner, scope, label, restart } = setting;
+  const key = settingRowKey(owner, scope, setting.key);
+  const ticket = Symbol();
+  latest.set(key, ticket);
+  show(key, "saving");
+  try {
+    const reply = await write() as { saved?: unknown; removed?: unknown } | null;
+    const changed = action === "save" ? reply?.saved === true : reply?.removed;
+    if (action === "save" ? !changed : typeof changed !== "boolean") {
+      throw { code: "unconfirmed", message: "Dial did not confirm the write. Reload settings before trying again." };
+    }
+    if (changed && restart) {
+      if (!settingFeedback.restart.has(owner)) settingFeedback.restart.set(owner, new Map());
+      settingFeedback.restart.get(owner)!.set(key, label);
+    }
+    if (latest.get(key) === ticket) show(key, !changed ? "unchanged" : restart ? "restart" : "saved");
+    return true;
+  } catch (error) {
+    const detail = typeof error === "object" && error !== null && "message" in error ? String(error.message) : String(error);
+    const unconfirmed = typeof error === "object" && error !== null && "code" in error && error.code === "unconfirmed";
+    if (latest.get(key) === ticket) show(key, unconfirmed ? "unconfirmed" : "failed");
+    onError(`${unconfirmed ? "Could not confirm the change to" : `Could not ${action}`} “${label}”: ${detail}`);
+    return false;
+  } finally {
+    if (latest.get(key) === ticket) latest.delete(key);
   }
 }
-
-/** The toast to show for an engine `message`, naming the setting when it is about a pending save. */
-export function nameFailure(message: string): string {
-  const p = pending[0];
-  const named = p && namedFailure(message, p.label);
-  if (!p || !named) return message;
-  pending.shift();
-  show(p.key, "failed");
-  return named;
-}
-
-/** The engine restarted: restart-tagged changes are in effect. */
-export function restartDone() {
-  settingFeedback.restart = [];
-  for (const [key, state] of Object.entries(settingFeedback.rows)) if (state === "restart") delete settingFeedback.rows[key];
+/** Called only after the replacement confirms the requested session. */
+export function restartDone(owner: string) {
+  const rows = settingFeedback.restart.get(owner);
+  if (rows) for (const key of rows.keys()) {
+    if (settingFeedback.rows[key] === "restart") delete settingFeedback.rows[key];
+  }
+  settingFeedback.restart.delete(owner);
 }

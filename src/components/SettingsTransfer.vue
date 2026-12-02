@@ -3,8 +3,8 @@
 // credentials) to a file, and import one after showing what changes (`settingsTransfer`).
 import { computed, ref } from "vue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { settings, settingsFiles, showToast } from "../bridge";
-import { applySaved, engineCall, readable } from "../engineTools";
+import { settings, settingsFiles } from "../bridge";
+import { applySettingsChange, engineCall, readable, settingsApplyNote } from "../engineTools";
 import { buildExport, importPlan, parseImport, preview, type ImportItem } from "../settingsTransfer";
 import type { OpenSnapshot, Setting, SettingScope } from "../types";
 import SGroup from "./settings/SGroup.vue";
@@ -19,14 +19,15 @@ const withProject = ref(false);
 const busy = ref(false), error = ref(""), notice = ref("");
 
 async function exportSettings() {
+  if (busy.value) return;
   error.value = notice.value = "";
   if (!props.rows.length) { error.value = "Engine settings load with the engine; try again once Dial is connected."; return; }
   const file = buildExport(props.rows, withProject.value);
   const count = Object.keys(file.settings).length + Object.keys(file.project ?? {}).length;
+  busy.value = true;
   try {
     const path = await saveDialog({ title: "Export Dial settings", defaultPath: "dial-settings.json", filters: [{ name: "Dial settings", extensions: ["json"] }] });
     if (!path) return;
-    busy.value = true;
     await settingsFiles.write(path, `${JSON.stringify(file, null, 2)}\n`);
     notice.value = `Exported ${count} setting${count === 1 ? "" : "s"} to ${path}. Credentials and hidden values are left out.`;
   } catch (e) {
@@ -45,6 +46,8 @@ const applicable = computed(() => plan.value.filter((p) => p.kind === "change" |
 const KIND_TEXT: Record<ImportItem["kind"], string> = { change: "Changes", same: "Already set", new: "New key", secret: "Skipped: credential" };
 
 async function chooseImport() {
+  if (busy.value) return;
+  busy.value = true;
   error.value = notice.value = "";
   try {
     const path = await openDialog({ title: "Import Dial settings", multiple: false, directory: false, filters: [{ name: "Dial settings", extensions: ["json"] }] });
@@ -59,6 +62,8 @@ async function chooseImport() {
     }
   } catch (e) {
     error.value = `Could not import: ${readable(e)}`;
+  } finally {
+    busy.value = false;
   }
 }
 function choosePart(next: "settings" | "project") {
@@ -69,29 +74,27 @@ function choosePart(next: "settings" | "project") {
 async function applyImport() {
   const items = applicable.value, where = target.value;
   if (!items.length || busy.value) return;
+  const destination = props.snap;
+  const root = destination.workspace.root;
+  const scope = { engineId: destination.engineId, sessionId: destination.sessionId };
   busy.value = true;
   error.value = notice.value = "";
   const failed: string[] = [];
   for (const item of items) {
     try {
-      await engineCall("set_setting", { key: item.key, value: item.value, scope: where });
+      const reply = await engineCall("set_setting", { key: item.key, value: item.value, scope: where }, root, scope);
+      if (reply?.saved !== true) throw new Error("Dial did not confirm the save");
     } catch (e) {
       failed.push(`${item.label}: ${readable(e)}`);
     }
   }
   const done = items.length - failed.length;
-  try {
-    if (done) {
-      await applySaved();
-      await settings.load();
-    }
-  } catch (e) {
-    failed.push(`Applying: ${readable(e)}`);
-  }
+  const applied = done ? await applySettingsChange(destination) : null;
+  const refreshed = done ? await settings.refresh(destination) : null;
   busy.value = false;
-  notice.value = `Imported ${done} of ${items.length} setting${items.length === 1 ? "" : "s"} ${where === "project" ? `for ${props.snap.workspace.name}` : "for every project"}.${props.snap.turnRunning ? " They apply when the running turn ends." : ""}`;
-  if (failed.length) error.value = `Not imported:\n${failed.join("\n")}`;
-  else { pending.value = null; showToast("Settings imported"); }
+  notice.value = `Confirmed ${done} of ${items.length} setting${items.length === 1 ? "" : "s"} saved ${where === "project" ? `for ${destination.workspace.name}` : "for every project"}.${applied ? settingsApplyNote(applied) : ""}${refreshed === false ? " The settings page could not be refreshed." : ""}`;
+  if (failed.length) error.value = `Saves not confirmed:\n${failed.join("\n")}`;
+  else pending.value = null;
 }
 </script>
 
@@ -112,10 +115,11 @@ async function applyImport() {
             :model-value="part"
             :options="[{ value: 'settings', label: 'Everywhere values' }, { value: 'project', label: 'Project values' }]"
             label="Values to import"
+            :disabled="busy"
             @update:model-value="choosePart($event as 'settings' | 'project')"
           />
           <span class="s-note">Save for</span>
-          <SSegmented v-model="target" :options="scopeOptions" label="Save imported values for" />
+          <SSegmented v-model="target" :options="scopeOptions" label="Save imported values for" :disabled="busy" />
         </div>
         <ul v-if="plan.length" class="plan">
           <li v-for="item in plan" :key="item.key" :class="item.kind">
@@ -135,7 +139,7 @@ async function applyImport() {
       </div>
     </SRow>
     <template #after>
-      <p v-if="error" role="alert" class="s-note bad">{{ error }}</p>
+      <p v-if="error" role="alert" class="s-note s-note-error">{{ error }}</p>
       <p v-if="notice" role="status" class="s-note">{{ notice }}</p>
     </template>
   </SGroup>
@@ -152,7 +156,6 @@ async function applyImport() {
 .plan .kind { color: var(--text-faint); }
 .plan .values { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
 .plan li.same, .plan li.secret { opacity: 0.6; }
-.plan code { font-family: var(--font-mono); font-size: 11.5px; }
+.plan code { font-family: var(--font-mono); font-size: var(--text-xs); }
 .actions { display: flex; justify-content: flex-end; gap: 8px; }
-.bad { color: var(--danger, #c53030); white-space: pre-wrap; }
 </style>

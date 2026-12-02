@@ -49,8 +49,8 @@ open: ## Launch the built debug app: make open DIR=~/code/app
 	@test -x $(DEBUG_BIN) || { echo "No build yet; run 'make app' first"; exit 1; }
 	./$(DEBUG_BIN) $(APP_ARGS)
 
-release: node_modules ## Release build and installable bundle
-	npm run build
+release: node_modules ## Release build and installable bundle (signed and verified on macOS)
+	node packaging/macos-guest/tauri.mjs release
 
 test: ## Rust tests and the TypeScript type check
 	cargo test --manifest-path src-tauri/Cargo.toml

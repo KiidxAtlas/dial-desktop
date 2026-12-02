@@ -211,7 +211,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", outside, true));
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 30px;
+  min-height: var(--control-height);
   padding: 0 8px;
   border-radius: 6px;
   font-size: var(--text-base);

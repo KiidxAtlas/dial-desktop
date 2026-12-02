@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { showToast, snapshot } from "../../bridge";
+import { showToast, snapshot, trashPrompt } from "../../bridge";
 import {
   IDENTITY_ACCENTS,
   IDENTITY_ICONS,
@@ -164,16 +163,8 @@ async function doDuplicate() {
 
 async function doDelete() {
   if (!full.value) return;
-  const sure = await ask(`“${full.value.def.name}” and all of its attached files, links, and docs will be permanently deleted.`, {
-    title: "Delete Identity?",
-    kind: "warning",
-    okLabel: "Delete",
-    cancelLabel: "Cancel",
-  }).catch(() => false);
-  if (!sure) return;
   try {
-    await deleteIdentity(props.id);
-    showToast("Identity deleted");
+    if (await deleteIdentity(props.id, full.value.def.name)) showToast("Identity deleted");
   } catch (error) {
     showToast(String(error));
   }
@@ -478,6 +469,7 @@ watch(
 );
 
 function onKeydown(event: KeyboardEvent) {
+  if (trashPrompt.value) return; // Let the confirmation dialog handle Escape before the editor.
   if (event.key === "Escape" && !event.isComposing) {
     if (styleOpen.value) {
       event.preventDefault();

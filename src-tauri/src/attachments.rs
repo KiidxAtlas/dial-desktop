@@ -74,9 +74,9 @@ pub fn read_image(path: &Path) -> Result<ImageFile, String> {
     })
 }
 
-/// Check a prompt's attachments: paths of supported images and valid base64 for pasted ones.
-pub fn check(images: &[String], inline_images: &[String]) -> Result<(), String> {
-    if images.len() + inline_images.len() > MAX_IMAGES {
+/// Check the combined count and on-disk attachments. `save_pasted` validates inline bytes.
+pub fn check_paths(images: &[String], inline_count: usize) -> Result<(), String> {
+    if images.len() + inline_count > MAX_IMAGES {
         return Err(format!("Attach at most {MAX_IMAGES} images to one prompt"));
     }
     for image in images {
@@ -85,21 +85,6 @@ pub fn check(images: &[String], inline_images: &[String]) -> Result<(), String> 
             return Err(format!("{image} is not a PNG, JPEG, GIF or WebP image"));
         }
         validate_path(path)?;
-    }
-    for data in inline_images {
-        let data = data.trim();
-        if data.len() > (MAX_IMAGE_BYTES as usize).div_ceil(3) * 4 {
-            return Err(pasted_image_too_large());
-        }
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|_| "A pasted image could not be read")?;
-        if bytes.is_empty() {
-            return Err("A pasted image could not be read".into());
-        }
-        if bytes.len() > MAX_IMAGE_BYTES as usize {
-            return Err(pasted_image_too_large());
-        }
     }
     Ok(())
 }
@@ -173,8 +158,7 @@ pub fn save_image(path: &Path, data: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Turn pasted images (base64, already [`check`]ed) into private files in `dir` and return their
-/// paths, so the prompt sends them by path like chosen files.
+/// Validate pasted images and stage them in private files, so prompts send them by path.
 ///
 /// The engine's RPC refuses a request over 1 MiB, and a pasted screenshot as base64 is usually
 /// larger, so inline images made such prompts fail. Each file is created with a random name and
@@ -185,21 +169,35 @@ pub fn save_pasted(dir: &Path, inline_images: &[String]) -> Result<Vec<String>, 
     }
     create_private_dir(dir).map_err(|e| format!("Could not save the pasted image: {e}"))?;
     prune(dir, PASTED_KEEP);
-    inline_images
-        .iter()
-        .map(|data| {
-            let bytes = STANDARD
-                .decode(data.trim())
-                .map_err(|_| "A pasted image could not be read".to_owned())?;
-            let ext = sniff_extension(&bytes)
-                .ok_or("A pasted image is not a PNG, JPEG, GIF or WebP image")?;
-            let mut file = tempfile::Builder::new()
-                .prefix("pasted-")
-                .suffix(&format!(".{ext}"))
-                .tempfile_in(dir)
-                .map_err(|e| format!("Could not save the pasted image: {e}"))?;
-            std::io::Write::write_all(&mut file, &bytes)
-                .map_err(|e| format!("Could not save the pasted image: {e}"))?;
+    let mut staged = Vec::with_capacity(inline_images.len());
+    for data in inline_images {
+        let data = data.trim();
+        if data.len() > (MAX_IMAGE_BYTES as usize).div_ceil(3) * 4 {
+            return Err(pasted_image_too_large());
+        }
+        let bytes = STANDARD
+            .decode(data)
+            .map_err(|_| "A pasted image could not be read")?;
+        if bytes.is_empty() {
+            return Err("A pasted image could not be read".into());
+        }
+        if bytes.len() > MAX_IMAGE_BYTES as usize {
+            return Err(pasted_image_too_large());
+        }
+        let ext = sniff_extension(&bytes)
+            .ok_or("A pasted image is not a PNG, JPEG, GIF or WebP image")?;
+        let mut file = tempfile::Builder::new()
+            .prefix("pasted-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(dir)
+            .map_err(|e| format!("Could not save the pasted image: {e}"))?;
+        std::io::Write::write_all(&mut file, &bytes)
+            .map_err(|e| format!("Could not save the pasted image: {e}"))?;
+        staged.push(file);
+    }
+    staged
+        .into_iter()
+        .map(|file| {
             let (_, path) = file
                 .keep()
                 .map_err(|e| format!("Could not save the pasted image: {e}"))?;

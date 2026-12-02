@@ -66,17 +66,15 @@ export function useConversationModelChoice(active: () => OpenSnapshot | null) {
         const target = selected === 'auto' ? (pin.default ?? '') : selected;
         if (target && pin.installed?.[target] === false) {
           if (!await ensureRuntimeInstalled(pin, selected) || !sameSession(active())) return false;
-          await engine.refreshModels();
+          await engine.refreshModels(initial);
         }
       }
       const snap = active();
       if (!sameSession(snap)) return false;
       const apply = snap.turnRunning || !isCurrentConversationModel(m, snap.model) || m.local || m.provider === 'mlx';
-      const pending = apply ? engine.setModel(snap, m.provider, m.modelId) : Promise.resolve(true);
+      const pending = apply ? engine.setModel(snap, m.provider, m.modelId, m.roleReadiness !== undefined) : Promise.resolve(true);
       afterDispatch?.();
-      const ok = await pending;
-      if (apply && ok && snap.turnRunning) showToast(`Next turn in this session: ${m.label}`);
-      return ok;
+      return pending; // The worker confirms the choice, even if the user navigates away.
     } catch (error) {
       showToast(String(error));
       return false;

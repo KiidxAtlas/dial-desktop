@@ -81,6 +81,8 @@ pub struct ClientBrowserFocus {
 pub struct ClientContext {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub voice_mode: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub collab_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_panel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,6 +94,7 @@ pub struct ClientContext {
 impl ClientContext {
     pub fn is_empty(&self) -> bool {
         !self.voice_mode
+            && !self.collab_mode
             && self.active_panel.is_none()
             && self.active_file.is_none()
             && self.browser.is_none()
@@ -197,17 +200,6 @@ pub enum Command {
     SettingsSchema,
     /// Read every saved setting's effective value.
     GetSettings,
-    /// Save one setting in `scope` (`global` or `project`).
-    SetSetting {
-        key: String,
-        value: Value,
-        scope: String,
-    },
-    /// Remove one setting from `scope`, so the default (or the other scope) applies again.
-    ResetSetting {
-        key: String,
-        scope: String,
-    },
     /// Reload the saved settings into the running session.
     ApplySettings,
 /// Replace the view with an authoritative snapshot after lost events.
@@ -229,6 +221,7 @@ pub enum Command {
         session_id: String,
         provider: String,
         model_id: String,
+        inventory: bool,
     },
     /// Set the reasoning level; `default` restores the model's default.
     SetThinking { session_id: String, level: String },
@@ -265,7 +258,7 @@ pub enum Command {
         identity_context: Option<IdentityContext>,
     },
     /// Summarize the conversation so far to free context.
-    Compact,
+    Compact { method: Option<String>, instructions: Option<String> },
     /// Start voice mode: the engine reads each final answer aloud.
     LiveStart {
         instructions: Option<String>,
@@ -326,8 +319,6 @@ pub enum Purpose {
     DeleteSession,
     SettingsSchema,
     Settings,
-    SetSetting,
-    ResetSetting,
     ApplySettings,
     Recover,
     MessagesPage,
@@ -456,16 +447,6 @@ impl Command {
             ),
             Self::SettingsSchema => (Purpose::SettingsSchema, "settings_schema", json!({})),
             Self::GetSettings => (Purpose::Settings, "get_settings", json!({})),
-            Self::SetSetting { key, value, scope } => (
-                Purpose::SetSetting,
-                "set_setting",
-                json!({ "key": key, "value": value, "scope": scope }),
-            ),
-            Self::ResetSetting { key, scope } => (
-                Purpose::ResetSetting,
-                "reset_setting",
-                json!({ "key": key, "scope": scope }),
-            ),
             Self::ApplySettings => (Purpose::ApplySettings, "apply_settings", json!({})),
             Self::Recover => (Purpose::Recover, "recovery_snapshot", json!({})),
             Self::MessagesPage { offset, .. } => (
@@ -480,11 +461,13 @@ impl Command {
                 "list_models",
                 json!({ "purpose": "image" }),
             ),
-            Self::SetModel { session_id, provider, model_id } => (
-                Purpose::SetModel,
-                "set_model",
-                json!({ "session_id": session_id, "provider": provider, "model_id": model_id }),
-            ),
+            Self::SetModel { session_id, provider, model_id, inventory, .. } => {
+                let mut params = json!({ "session_id": session_id, "provider": provider, "model_id": model_id });
+                if *inventory {
+                    params["inventory"] = json!(true);
+                }
+                (Purpose::SetModel, "set_model", params)
+            }
             Self::SetThinking { session_id, level } => (
                 Purpose::SetThinking,
                 "set_thinking",
@@ -549,7 +532,17 @@ impl Command {
                 }
                 (Purpose::Turn, "retry", params)
             }
-            Self::Compact => (Purpose::Compact, "compact", json!({ "reason": "manual" })),
+            Self::Compact { method, instructions } => {
+                let mut params = json!({ "reason": "manual" });
+                if let Some(method) = method {
+                    params["method"] = json!(method);
+                    params["require_method"] = json!(true);
+                }
+                if let Some(instructions) = instructions {
+                    params["instructions"] = json!(instructions);
+                }
+                (Purpose::Compact, "compact", params)
+            }
             Self::LiveStart { instructions } => {
                 let mut params = json!({});
                 if let Some(instructions) = instructions {
@@ -612,9 +605,13 @@ pub enum Update {
     RequestFailed { command: Command, error: String },
     /// A message from the engine.
     Message(Message),
+    /// A settings write finished; only a confirmed change schedules refresh and application.
+    SettingsWritten { changed: bool },
+    /// Completes the owning tab's preset after its final state update has been reduced.
+    PresetSettled(Result<Value, RpcFailure>),
 }
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub enum RpcFailure {
     Message(String),
@@ -638,22 +635,89 @@ impl std::fmt::Display for RpcFailure {
     }
 }
 
-// A runtime install protects the worker until its actual reply or disconnect, even if the caller
-// times out or the session moves off screen. The guard travels with the queued and pending reply.
+// Long operations protect their worker through the actual reply, even if the caller leaves.
 struct ReplySender {
     tx: Sender<Result<Value, RpcFailure>>,
-    install_guard: Option<Arc<()>>,
+    work_guard: Option<Arc<()>>,
 }
 
 impl ReplySender {
     fn send(self, result: Result<Value, RpcFailure>) {
         // Release the worker before waking an installer that may immediately request a restart.
-        drop(self.install_guard);
+        drop(self.work_guard);
         let _ = self.tx.send(result);
     }
 }
 
 pub type RpcReply = Receiver<Result<Value, RpcFailure>>;
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingScope {
+    Global,
+    Project,
+}
+
+impl SettingScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum SettingsWrite {
+    Set {
+        key: String,
+        value: Value,
+        #[serde(default)]
+        linked: serde_json::Map<String, Value>,
+    },
+    Reset { key: String },
+}
+
+impl SettingsWrite {
+    fn request(self, scope: SettingScope) -> (&'static str, Value) {
+        let scope = scope.as_str();
+        match self {
+            Self::Set { key, value, linked } if linked.is_empty() =>
+                ("set_setting", json!({ "key": key, "value": value, "scope": scope })),
+            Self::Set { key, value, mut linked } => {
+                linked.insert(key, value);
+                ("set_settings", json!({ "values": linked, "scope": scope }))
+            }
+            Self::Reset { key } => ("reset_setting", json!({ "key": key, "scope": scope })),
+        }
+    }
+}
+fn settings_change(method: &str, value: &Value) -> Result<bool, RpcFailure> {
+    if method == "reset_setting" {
+        value["removed"].as_bool().ok_or_else(unconfirmed_settings_write)
+    } else if value["saved"].as_bool() == Some(true) {
+        Ok(true)
+    } else {
+        Err(unconfirmed_settings_write())
+    }
+}
+
+
+pub fn unconfirmed_settings_write() -> RpcFailure {
+    RpcFailure::Coded {
+        code: "unconfirmed".into(),
+        message: "Dial did not confirm the write. Reload settings before trying again.".into(),
+    }
+}
+
+/// A read receipt and its projection must agree on what counts as a complete page.
+pub(crate) fn saved_settings_rows(page: &Value) -> Option<&[Value]> {
+    let rows = page.get("settings")?.as_array()?;
+    rows.iter().all(|row| {
+        row["key"].as_str().is_some_and(|key| !key.is_empty()) && row.get("value").is_some()
+    }).then_some(rows)
+}
 
 /// What a reply error says when the engine does not implement the requested method. The engine's
 /// own `unknown_method` refusal and the client's refusal of a method the handshake did not list
@@ -694,6 +758,7 @@ struct Work {
 enum Call {
     Command(Box<Command>),
     Rpc(&'static str, Value),
+    Settings(SettingsWrite, SettingScope),
     Watch { session: String, request: watch::Request },
     Preset { session: String, roles: Value, main: Option<PresetModel> },
 }
@@ -710,17 +775,25 @@ fn apply_preset(
     session: &str,
     roles: Value,
     main: Option<PresetModel>,
-) -> Result<(), String> {
+    atomic_model_supported: bool,
+    prepare_local_model_supported: bool,
+) -> Result<Option<Value>, String> {
+    if main.is_some() && !atomic_model_supported {
+        return Err("This engine cannot change a preset’s model and reasoning together. Update the engine and try again.".into());
+    }
     if rpc("get_session_stats", json!({}))?["session_id"].as_str() != Some(session) {
         return Err("The active session changed; try again from that session".into());
     }
     rpc("set_setting", json!({"key":"model_roles", "value":roles, "scope":"global"}))?;
     rpc("apply_settings", json!({}))?;
-    if let Some(main) = main {
-        rpc("set_model", json!({"provider":main.provider,"model_id":main.model}))?;
-        rpc("set_thinking", json!({"level":main.thinking.as_deref().unwrap_or("default")}))?;
-    }
-    Ok(())
+    Ok(main.map(|main| {
+        let mut params = json!({"session_id":session, "provider":main.provider, "model_id":main.model,
+            "level":main.thinking.as_deref().unwrap_or("default")});
+        if prepare_local_model_supported && managed_local_provider(&main.provider) {
+            params["prepare_local_model"] = json!(true);
+        }
+        params
+    }))
 }
 
 /// Handle to the worker thread.
@@ -818,6 +891,10 @@ impl Engine {
         self.with_reply(Call::Rpc(method, params))
     }
 
+    pub fn write_settings(&self, write: SettingsWrite, scope: SettingScope) -> Result<RpcReply, String> {
+        self.with_reply(Call::Settings(write, scope))
+    }
+
     pub fn installing_runtime(&self) -> bool {
         Arc::strong_count(&self.runtime_install) > 1
     }
@@ -827,17 +904,19 @@ impl Engine {
     }
 
     /// Run the steps consecutively on this worker; switching tabs cannot redirect a later step.
-    pub fn apply_preset(&self, session: String, roles: Value, main: Option<PresetModel>) -> Result<RpcReply, String> {
-        self.with_reply(Call::Preset { session, roles, main })
+    pub(crate) fn apply_preset(&self, session: String, roles: Value, main: Option<PresetModel>) -> Result<(), String> {
+        self.queue(Work { call: Call::Preset { session, roles, main }, reply: None })
     }
 
     fn with_reply(&self, call: Call) -> Result<RpcReply, String> {
         let (tx, rx) = mpsc::channel();
-        let guard = matches!(&call, Call::Rpc("runtime_update", params) if params["action"] == "apply")
-            .then(|| self.runtime_install.clone());
+        let guard = match &call {
+            Call::Rpc("runtime_update", params) if params["action"] == "apply" => Some(self.runtime_install.clone()),
+            _ => None,
+        };
         self.queue(Work {
             call,
-            reply: Some(ReplySender { tx, install_guard: guard }),
+            reply: Some(ReplySender { tx, work_guard: guard }),
         })?;
         Ok(rx)
     }
@@ -992,6 +1071,7 @@ fn run(
     let mut board = watch::Board::new(client.ready().session_id.clone());
     emit(Update::Connected(Box::new(client.ready().clone())));
     let mut replies = HashMap::new();
+    let mut preset_reply = None;
     loop {
         if stop.load(Ordering::SeqCst) {
             let _ = client.shutdown(SHUTDOWN);
@@ -1000,6 +1080,8 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Work { call, reply }) => {
+                    let settings_write = matches!(&call, Call::Settings(..));
+                    let settings_read = matches!(&call, Call::Command(command) if matches!(command.as_ref(), Command::GetSettings));
                     let mut board_read = None;
                     let (command, method, params) = match call {
                         Call::Command(command) => {
@@ -1011,6 +1093,10 @@ fn run(
                             (Some(*command), method, params)
                         }
                         Call::Rpc(method, params) => (None, method, params),
+                        Call::Settings(write, scope) => {
+                            let (method, params) = write.request(scope);
+                            (None, method, params)
+                        }
                         Call::Watch { session, request } => {
                             match board.action(client.ready(), &session, &client.outstanding(), request) {
                                 Ok(watch::Action::Rpc(method, params)) => {
@@ -1028,34 +1114,49 @@ fn run(
                             }
                         }
                         Call::Preset { session, roles, main } => {
-                            let result = apply_preset(&mut |method, params| {
+                            let atomic_model_supported = client.supports("set_model_selection");
+                            let next = apply_preset(&mut |method, params| {
                                 client.call(method, params, Duration::from_secs(30)).map_err(|e| e.to_string())
-                            }, &session, roles, main);
-                            // Even a partial failure can have saved settings or changed the model.
-                            for command in [Command::GetSettings, Command::State] {
-                                let (_, method, params) = command.request();
-                                if let Ok(id) = client.request(method, params) {
-                                    emit(Update::Requested { command, id });
-                                }
-                            }
-                            if let Some(reply) = reply {
-                                reply.send(result.map(|()| Value::Null).map_err(Into::into));
-                            }
+                            }, &session, roles, main, atomic_model_supported, prepare_local_model_supported);
+                            // Role defaults may have changed even if applying them failed.
+                            let _ = send_projection(&mut client, &emit, Command::GetSettings);
+                            let answer = match next {
+                                Ok(Some(params)) => match client.request("set_model_selection", params) {
+                                    Ok(id) => {
+                                        preset_reply = Some((id, PresetReply::Selection { session }));
+                                        continue;
+                                    }
+                                    Err(error) => Err(refusal(&error).into()),
+                                },
+                                Ok(None) => Ok(Value::Null),
+                                Err(error) => Err(error.into()),
+                            };
+                            preset_reply = project_preset(&mut client, &emit, session, answer);
                             continue;
                         }
                     };
                     match client.request(method, params) {
                         Ok(id) => {
                             if let Some(reply) = reply {
-                                replies.insert(id, (method, reply, board_read));
+                                replies.insert(id, (method, reply, board_read, settings_write, settings_read));
                             }
                             if let Some(command) = command {
                                 emit(Update::Requested { command, id });
                             }
                         }
                         Err(error) => {
+                            if settings_write {
+                                emit(Update::SettingsWritten { changed: false });
+                            }
                             if let Some(reply) = reply {
-                                reply.send(Err(refusal(&error).into()));
+                                let error = match error {
+                                    ClientError::Unsupported(_) if method == "set_settings" =>
+                                        "This engine cannot save linked settings together. Update the engine and try again.".into(),
+                                    ClientError::Unsupported(_) => refusal(&error).into(),
+                                    ClientError::Disconnected { .. } if settings_write => unconfirmed_settings_write(),
+                                    _ => refusal(&error).into(),
+                                };
+                                reply.send(Err(error));
                             }
                             if let Some(command) = command {
                                 emit(Update::RequestFailed {
@@ -1087,13 +1188,56 @@ fn run(
             board.observe(&message, client.lost_events());
             let ended = matches!(message, Message::Disconnected { .. });
             if let Message::Response { id, result, .. } = &message
-                && let Some((_, reply, board_read)) = replies.remove(id)
+                && preset_reply.as_ref().is_some_and(|(expected, _)| id == expected)
+                && let Some((_, pending)) = preset_reply.take()
+            {
+                match pending {
+                    PresetReply::Selection { session } => {
+                        let answer = result.clone().map_err(|error| {
+                            format!("Role defaults were saved, but the session model was not changed: {}", failure(&error)).into()
+                        });
+                        preset_reply = project_preset(&mut client, &emit, session, answer);
+                    }
+                    PresetReply::Projection { session, answer } => {
+                        let confirmed = answer.and_then(|selection| {
+                            if selection.is_null() || result.as_ref().is_ok_and(|state| {
+                                state["session_id"].as_str() == Some(&session)
+                                    && same_model_selection(&selection, &state["current_model"])
+                            }) {
+                                Ok(selection)
+                            } else {
+                                Err(unconfirmed_preset())
+                            }
+                        });
+                        emit(Update::Message(message));
+                        emit(Update::PresetSettled(confirmed));
+                        continue;
+                    }
+                }
+            }
+            if let Message::Response { id, result, .. } = &message
+                && let Some((method, reply, board_read, settings_write, settings_read)) = replies.remove(id)
             {
                 let answer = match (result, board_read) {
                     (Err(error), _) => Err(failure(error)),
                     (Ok(_), Some(epoch)) if epoch != board.epoch => Err("The worker board changed. Refresh Activity".into()),
                     (Ok(value), Some(_)) => board.status_view(value).map_err(Into::into),
                     (Ok(value), None) => Ok(value.clone()),
+                };
+                let answer = if settings_write {
+                    let checked = answer.and_then(|value| settings_change(method, &value).map(|changed| (value, changed)));
+                    emit(Update::SettingsWritten { changed: checked.as_ref().is_ok_and(|(_, changed)| *changed) });
+                    checked.map(|(value, _)| value)
+                } else {
+                    answer
+                };
+                let answer = if settings_read {
+                    answer.and_then(|page| {
+                        if saved_settings_rows(&page).is_some() { Ok(json!(id.get())) }
+                        else { Err("Dial did not return saved settings".into()) }
+                    })
+                } else {
+                    answer
                 };
                 reply.send(answer);
             }
@@ -1107,8 +1251,8 @@ fn run(
                 && let Some(id) = event.request_id()
                 && replies
                     .get(&id)
-                    .is_some_and(|(method, _, _)| *method == "send")
-                && let Some((_, reply, _)) = replies.remove(&id)
+                    .is_some_and(|(method, _, _, _, _)| *method == "send")
+                && let Some((_, reply, _, _, _)) = replies.remove(&id)
             {
                 reply.send(Ok(Value::Null));
             }
@@ -1118,4 +1262,42 @@ fn run(
             }
         }
     }
+}
+
+enum PresetReply {
+    Selection { session: String },
+    Projection { session: String, answer: Result<Value, RpcFailure> },
+}
+
+fn send_projection(client: &mut Client, emit: &impl Fn(Update), command: Command) -> Result<RequestId, ClientError> {
+    let (_, method, params) = command.request();
+    let id = client.request(method, params)?;
+    emit(Update::Requested { command, id });
+    Ok(id)
+}
+
+fn project_preset(
+    client: &mut Client, emit: &impl Fn(Update), session: String, answer: Result<Value, RpcFailure>,
+) -> Option<(RequestId, PresetReply)> {
+    match send_projection(client, emit, Command::State) {
+        Ok(id) => Some((id, PresetReply::Projection { session, answer })),
+        Err(_) => {
+            emit(Update::PresetSettled(answer.and_then(|value| {
+                if value.is_null() { Ok(value) } else { Err(unconfirmed_preset()) }
+            })));
+            None
+        }
+    }
+}
+
+fn same_model_selection(selection: &Value, projected: &Value) -> bool {
+    use crate::model::CurrentModel;
+    let (Some(selection), Some(projected)) = (CurrentModel::from_wire(selection), CurrentModel::from_wire(projected)) else {
+        return false;
+    };
+    (selection.provider, selection.model_id, selection.thinking) == (projected.provider, projected.model_id, projected.thinking)
+}
+
+fn unconfirmed_preset() -> RpcFailure {
+    "The preset write was acknowledged, but Dial could not confirm the session model. Reopen the chat to refresh it.".into()
 }

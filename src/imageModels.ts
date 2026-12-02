@@ -1,3 +1,5 @@
+import type { RoleReadiness } from "./roleInventory";
+
 export interface RoleModel {
   provider: string;
   provider_label?: string;
@@ -9,8 +11,10 @@ export interface RoleModel {
   image_capability_source?: "verified" | "metadata" | "documented" | "candidate";
   image_checked_at?: number;
   enabled?: boolean;
+  setup_hint?: string;
   current?: boolean;
   output_modalities?: string[];
+  role_readiness?: RoleReadiness;
 }
 
 export interface ImageModelsChecked {
@@ -39,6 +43,7 @@ export function matchesImageRoute(row: RoleModel, route?: ImageRoute): boolean {
 /** Display label for an image model option, annotating verified vs unverified candidates. */
 export function imageModelLabel(row: RoleModel, fallback?: string): string {
   const base = row.label || fallback || row.model_id;
+  if (row.role_readiness !== undefined) return base;
   if (row.image_capability_source === "verified") return `${base} · verified`;
   if (row.image_capability === "candidate") return `${base} · unverified`;
   return base;

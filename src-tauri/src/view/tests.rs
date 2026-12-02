@@ -380,6 +380,8 @@ fn published_snapshots_send_only_what_changed() {
     let w = workspace();
     let model = preview::model(Preview::Session, &w.root);
     let first = Snapshot::new(&model, Some(&w), 0);
+    let mut first = first;
+    first.settings_page = Some(Arc::new(SettingsView { saved_revision: 1, tabs: vec![], settings: vec![] }));
     let mut published = Published::default();
 
     let event = published.advance(first.clone()).unwrap();
@@ -409,6 +411,16 @@ fn published_snapshots_send_only_what_changed() {
     assert_eq!(patch["entriesFrom"], last);
     assert_eq!(apply(&first, &patch), serde_json::to_value(&next).unwrap());
 
+    let mut refresh = next.clone();
+    refresh.settings_page = next.settings_page.as_deref().cloned().map(Arc::new);
+    assert!(published.advance(refresh.clone()).is_none(), "equal page without a new saved read");
+    Arc::make_mut(refresh.settings_page.as_mut().unwrap()).saved_revision += 1;
+    let delta = published.advance(refresh.clone()).unwrap().patch.unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta["settingsPage"]["savedRevision"], 2);
+    assert_eq!(apply(&next, &delta), serde_json::to_value(&refresh).unwrap());
+    let next = refresh;
+
     // Undoing a turn shortens the transcript.
     let mut shorter = next.clone();
     shorter.entries.truncate(2);
@@ -421,7 +433,29 @@ fn published_snapshots_send_only_what_changed() {
     );
 
     let at = published.current(|| unreachable!("already published"));
-    assert_eq!((at.seq, &at.snapshot), (3, &shorter));
+    assert_eq!((at.seq, &at.snapshot), (4, &shorter));
+}
+
+#[test]
+fn model_inventory_is_replaced_or_cleared_in_the_same_patch_as_the_worker() {
+    let w = workspace();
+    let first_model = preview::model(Preview::Empty, &w.root);
+    let mut first = Snapshot::new(&first_model, Some(&w), 0);
+    first.engine_id = Some(1);
+    assert!(Arc::ptr_eq(&first.models, &first_model.models));
+    let mut starting = first.clone();
+    starting.engine_id = Some(2);
+    starting.models = Model::starting().models;
+    assert_eq!(patch(&first, &starting), json!({"engineId": 2, "models": []}).as_object().unwrap().clone());
+
+    let mut discovered = starting.clone();
+    discovered.models = first.models.clone();
+    let delta = patch(&starting, &discovered);
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta["models"][0]["modelId"], "claude-sonnet-4-5");
+    assert_eq!(delta["models"][0]["vision"], true);
+    assert_eq!(delta["models"][0]["audio"], false);
+    assert_eq!(apply(&starting, &delta), serde_json::to_value(&discovered).unwrap());
 }
 
 #[test]
@@ -622,7 +656,8 @@ fn the_model_view_prefers_state_and_labels_from_the_list() {
         catalog_only: false,
         local_engine: None,
         memory_fit: None,
-    }];
+        role_readiness: None,
+    }].into();
     model.approval = Some("ask".into());
     let value = serde_json::to_value(Snapshot::new(&model, None, 0)).unwrap();
     assert_eq!(value["workspace"], json!(null));
@@ -654,14 +689,14 @@ fn image_support_comes_from_the_list_else_from_ready_for_the_starting_model() {
     model.models = [row("m1"), row("m2")]
         .iter()
         .filter_map(crate::model::ModelOption::from_wire)
-        .collect();
+        .collect::<Vec<_>>().into();
     assert_eq!(ModelView::of(&model).unwrap().accepts_images, Some(true));
     // After a switch, `ready` says nothing about the new model.
     model.current_model = Some(current("m2"));
     assert_eq!(ModelView::of(&model).unwrap().accepts_images, None);
     let mut text_only = row("m2");
     text_only["vision"] = json!(false);
-    model.models = vec![crate::model::ModelOption::from_wire(&text_only).unwrap()];
+    model.models = vec![crate::model::ModelOption::from_wire(&text_only).unwrap()].into();
     assert_eq!(ModelView::of(&model).unwrap().accepts_images, Some(false));
 }
 

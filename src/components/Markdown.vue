@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { whenNearChatViewport } from '../chatScroll';
 import { createMarkdownStream } from '../markdown';
 import MarkdownPart from './MarkdownPart.vue';
 
@@ -7,9 +8,24 @@ import MarkdownPart from './MarkdownPart.vue';
  * `defer`: show the source as plain text for now. An old answer far from the view is parsed,
  * highlighted and given its cards only once it comes near. */
 const props = defineProps<{ text: string; workspaceRoot: string; streaming?: boolean; nested?: boolean; defer?: boolean }>();
-// Once drawn it stays drawn, so a rendered answer never falls back to its source.
-const drawn = ref(!props.defer);
-watch(() => props.defer, (defer) => { if (!defer) drawn.value = true; });
+// Keep visibility local: revealing an old answer must not rerender the entire timeline.
+const drawn = ref(!props.defer || typeof IntersectionObserver === 'undefined');
+const prose = ref<HTMLElement | null>(null);
+let stopWatching: (() => void) | undefined;
+function draw() {
+  stopWatching?.();
+  stopWatching = undefined;
+  drawn.value = true;
+}
+onMounted(() => {
+  if (drawn.value || !prose.value) return;
+  const row = prose.value.parentElement;
+  const viewport = row?.closest('.scroller');
+  if (row && viewport) stopWatching = whenNearChatViewport(viewport, row, draw);
+  else draw();
+});
+onBeforeUnmount(() => stopWatching?.());
+watch(() => props.defer, (defer) => { if (!defer) draw(); });
 const render = createMarkdownStream();
 const parts = computed(() => {
   if (!drawn.value) return [];
@@ -20,7 +36,7 @@ const interactive = (html: string) => /(?:class="reply-(?:app|diagram)"|<img [^>
 </script>
 
 <template>
-  <div class="prose">
+  <div ref="prose" class="prose">
     <p v-if="!drawn" class="markdown-source">{{ text }}</p>
     <template v-for="(html, index) in parts" v-else :key="index">
       <MarkdownPart v-if="interactive(html)" :html="html" :workspace-root="workspaceRoot" :nested="nested" />

@@ -5,6 +5,7 @@
 
 use crate::engine::QuestionRef;
 use crate::model::{Connection, Model, ModelOption};
+use crate::settings::SettingsView;
 use crate::tabs::Activity;
 use crate::time;
 use dial_client::{Entry, ToolEntry};
@@ -435,6 +436,7 @@ pub struct ApprovalView {
     pub approval_id: String,
     pub tool: String,
     pub summary: String,
+    pub preview: Option<crate::model::ApprovalPreview>,
 }
 
 /// The open `ask` request: one or more questions answered together.
@@ -594,47 +596,6 @@ impl ModelView {
     }
 }
 
-/// One model the user can switch to (the `models` event).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelOptionView {
-    pub provider: String,
-    pub model_id: String,
-    pub label: String,
-    pub context_window: Option<u64>,
-    pub reasoning: bool,
-    pub vision: bool,
-    pub audio: bool,
-    pub video: bool,
-    pub configured: bool,
-    pub local: bool,
-    pub listed: bool,
-    pub catalog_only: bool,
-    pub local_engine: Option<crate::model::EngineChoice>,
-    pub memory_fit: Option<crate::model::MemoryFit>,
-}
-
-impl From<&ModelOption> for ModelOptionView {
-    fn from(m: &ModelOption) -> Self {
-        Self {
-            provider: m.provider.clone(),
-            model_id: m.model_id.clone(),
-            label: m.label.clone(),
-            context_window: m.context_window,
-            reasoning: m.reasoning,
-            vision: m.vision == Some(true),
-            audio: m.audio == Some(true),
-            video: m.video == Some(true),
-            configured: m.configured,
-            local: m.local,
-            listed: m.listed,
-            catalog_only: m.catalog_only,
-            local_engine: m.local_engine.clone(),
-            memory_fit: m.memory_fit.clone(),
-        }
-    }
-}
-
 /// Everything the UI shows.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -648,9 +609,16 @@ pub struct Snapshot {
     pub engine_id: Option<u64>,
     pub title: String,
     pub model: Option<ModelView>,
+    /// Switchable models belonging to this worker, shared across unchanged snapshots.
+    pub models: Arc<Vec<ModelOption>>,
+    /// The selected worker's settings page, absent before loading or while opening a session.
+    pub settings_page: Option<Arc<SettingsView>>,
     /// Approval mode in force: `readonly`, `ask`, `write` or `auto`.
     pub approval: Option<String>,
     pub session_id: Option<String>,
+    pub collab_session_id: Option<String>,
+    /// Populated only when the active session on screen is the project's Collab chat.
+    pub(crate) collab_mind: Option<crate::app::collab::session::MindView>,
     /// Binds pre-handshake input to the conversation this engine actually opened.
     pub startup_draft_key: Option<String>,
     pub history_loading: bool,
@@ -765,6 +733,7 @@ impl Snapshot {
                 approval_id: p.request.approval_id.clone(),
                 tool: p.request.tool.clone(),
                 summary: p.request.summary.clone(),
+                preview: model.approval_previews.get(&p.request.approval_id).cloned(),
             })
             .collect();
         let plan = conversation
@@ -804,9 +773,13 @@ impl Snapshot {
             connection: model.connection().into(),
             engine_id: None,
             model: ModelView::of(model),
+            models: Arc::clone(&model.models),
+            settings_page: if workspace.is_some() && !model.recovering { model.settings_view.clone() } else { None },
             approval: model.approval.clone(),
             title: model.title(),
             session_id,
+            collab_session_id: None,
+            collab_mind: None,
             startup_draft_key: None,
             history_loading: model.recovering,
             show_thinking: model
@@ -1065,8 +1038,12 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
         engine_id,
         title,
         model,
+        models,
+        settings_page,
         approval,
         session_id,
+        collab_session_id,
+        collab_mind,
         startup_draft_key,
         history_loading,
         show_thinking,
@@ -1101,8 +1078,16 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
     field!(engine_id, "engineId");
     field!(title, "title");
     field!(model, "model");
+    if !Arc::ptr_eq(&prev.models, models) {
+        field!(models, "models");
+    }
+    if !matches!((&prev.settings_page, settings_page), (Some(old), Some(new)) if Arc::ptr_eq(old, new)) {
+        field!(settings_page, "settingsPage");
+    }
     field!(approval, "approval");
     field!(session_id, "sessionId");
+    field!(collab_session_id, "collabSessionId");
+    field!(collab_mind, "collabMind");
     field!(startup_draft_key, "startupDraftKey");
     field!(history_loading, "historyLoading");
     field!(show_thinking, "showThinking");

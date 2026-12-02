@@ -2,15 +2,18 @@
 //!
 //! One pump thread folds engine updates into each tab's [`Model`] and publishes a fresh
 //! [`Snapshot`] of the tab on screen as the `snapshot` event (coalesced to about one per frame
-//! while text streams). The switchable model list goes out as the `models` event when it changes,
-//! and short-lived messages as `toast` events. The UI sends requests back through the commands
-//! below; none of them talks to an engine directly.
+//! while text streams) and short-lived messages as `toast` events. The UI sends requests back
+//! through the commands below; none of them talks to an engine directly.
 //!
 //! Each project keeps its own session tabs; only the selected project's snapshot is published.
 
+pub(crate) mod collab;
 mod commands_workspace;
 mod pump;
+mod session_host;
 mod watch;
+#[cfg(test)]
+mod session_tests;
 mod window;
 
 use crate::attachments::{self, ImageFile};
@@ -22,13 +25,14 @@ use crate::launcher::{self, Recents};
 use crate::model::{Answer, Model, Reply};
 use crate::notifications::{self, Notifications};
 use crate::preview;
-use crate::settings::{self, SettingsView};
+use crate::settings::SettingsView;
 use crate::tabs::{Route, Tab, Tabs};
 use crate::terminal::{self, Terminals};
 use crate::time;
 use crate::updates;
-use crate::view::{EntryViews, ModelOptionView, Published, Snapshot, SnapshotAt, Workspace};
+use crate::view::{EntryViews, Published, Snapshot, SnapshotAt, Workspace};
 use dial_client::{Diagnostics, Launch};
+use session_host::{RestartDecision, SessionHost};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -104,11 +108,7 @@ impl SelectedEngine {
 }
 
 struct Inner {
-    tabs: Tabs,
-    /// Hidden projects retain their selected tab and live engines until the window closes.
-    parked: std::collections::HashMap<String, Tabs>,
-    /// `None` until a folder is chosen.
-    workspace: Option<Workspace>,
+    sessions: SessionHost,
     recents: Recents,
     /// The on-screen tab's transcript rows, reused by the next snapshot where unchanged.
     entry_views: EntryViews,
@@ -119,6 +119,7 @@ struct Inner {
     last_ui_focus: Option<UiFocus>,
     /// Most recent active Identity id from the main webview, reused for hands-free voice turns.
     last_identity_id: Option<String>,
+    collab_chats: std::collections::HashMap<String, collab::Chat>,
 }
 
 /// State shared by the pump thread and the commands.
@@ -152,15 +153,14 @@ struct Shared {
 mod project_tests {
     use super::*;
 
-    fn test_shared(source: Source) -> Shared {
+    pub(super) fn test_shared(source: Source) -> Shared {
         Shared {
             inner: Mutex::new(Inner {
-                tabs: Tabs::new(Tab::new(Model::default(), None)),
-                parked: Default::default(),
-                workspace: None, recents: Recents::load(None), entry_views: EntryViews::default(),
+                sessions: SessionHost::default(), recents: Recents::load(None), entry_views: EntryViews::default(),
                 previews: Default::default(), preview_views: EntryViews::default(),
                 last_ui_focus: None,
                 last_identity_id: None,
+                collab_chats: Default::default(),
             }),
             service_starts: Default::default(),
             source, home: None,
@@ -170,6 +170,20 @@ mod project_tests {
             relay: Default::default(),
             git_syncs: Default::default(),
         }
+    }
+
+    #[test]
+    fn collab_image_request_rejects_another_project_and_an_unshown_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(Source::Preview(Preview::Empty));
+        shared.open(dir.path()).unwrap();
+        let root = shared.root().unwrap();
+        let root = root.to_str().unwrap();
+        let uri = format!("artifact://{}", "a".repeat(64));
+        let error = |root, uri| collab::image_request(&shared, root, uri).err().unwrap();
+
+        assert_eq!(error("/different/project", &uri), "The project changed");
+        assert_eq!(error(root, &uri), "That image is no longer shown by Collab");
     }
 
     #[cfg(unix)]
@@ -203,18 +217,18 @@ mod project_tests {
         let shared = test_shared(Source::Preview(Preview::Empty));
         shared.open(Path::new("/projects/first")).unwrap();
         let mut inner = shared.lock();
-        let root = inner.workspace.as_ref().unwrap().root.clone();
+        let root = inner.sessions.workspace().unwrap().root.clone();
         inner.previews = crate::session_preview::Previews::new(Some(dir.path().to_owned()));
         let messages = [serde_json::json!({"role":"user","content":"hi"}), serde_json::json!({"role":"assistant","content":"hello"})];
         inner.previews.update(&root, "s1", &messages);
         inner.previews.begin(&root, "s1");
-        inner.tabs.active_mut().opening = Some(("s1".into(), None));
+        inner.sessions.tabs_mut().active_mut().opening = Some(("s1".into(), None));
         let shown = snapshot_of(&mut inner);
         assert_eq!(shown.entries.len(), 2);
         assert_eq!(shown.session_id.as_deref(), Some("s1"));
         assert!(shown.history_loading && !shown.can_send && shown.startup_draft_key.is_none());
         // Resume acknowledges the id before the separate recovery RPC brings its rows.
-        let tab = inner.tabs.active_mut();
+        let tab = inner.sessions.tabs_mut().active_mut();
         tab.opening = None;
         tab.model.conversation.load_history(Some("s1"), &[]);
         tab.model.recovering = true;
@@ -222,7 +236,7 @@ mod project_tests {
         assert_eq!(recovering.entries, shown.entries, "resume ack must not blank the preview");
         assert!(recovering.history_loading && !recovering.can_send);
         // Even an authoritative empty history replaces a stale, nonempty preview.
-        inner.tabs.active_mut().model.recovering = false;
+        inner.sessions.tabs_mut().active_mut().model.recovering = false;
         assert!(snapshot_of(&mut inner).entries.is_empty());
     }
 
@@ -232,14 +246,14 @@ mod project_tests {
         let a = Path::new("/projects/first");
         let b = Path::new("/projects/second");
         shared.open(a).unwrap();
-        shared.lock().tabs.active_mut().model.conversation.push_user("still working", 0);
+        shared.lock().sessions.tabs_mut().active_mut().model.conversation.push_user("still working", 0);
         shared.open(b).unwrap();
         assert_eq!(shared.root().unwrap(), b);
-        assert!(!shared.lock().tabs.active().model.conversation.turn_running());
+        assert!(!shared.lock().sessions.tabs().active().model.conversation.turn_running());
         shared.open(a).unwrap();
         assert_eq!(shared.root().unwrap(), a);
         let inner = shared.lock();
-        let conversation = &inner.tabs.active().model.conversation;
+        let conversation = &inner.sessions.tabs().active().model.conversation;
         assert!(conversation.turn_running());
         assert!(matches!(conversation.entries().last(), Some(dial_client::Entry::User(u)) if u.text == "still working"));
     }
@@ -301,7 +315,7 @@ esac
 pub(crate) fn starting_service(app: &AppHandle) -> Result<impl Drop + '_, String> {
     let shared = app.state::<Shared>().inner();
     let guard = shared.service_starts.read().unwrap_or_else(PoisonError::into_inner);
-    shared.lock().tabs.allow_work()?;
+    shared.lock().sessions.allow_work()?;
     Ok(guard)
 }
 
@@ -316,9 +330,7 @@ impl Shared {
 
     /// The open workspace's folder.
     fn root(&self) -> Result<PathBuf, String> {
-        self.lock()
-            .workspace
-            .as_ref()
+        self.lock().sessions.workspace()
             .map(|w| PathBuf::from(&w.root))
             .ok_or_else(|| "Open a folder first".to_owned())
     }
@@ -333,40 +345,35 @@ impl Shared {
     fn open(&self, path: &Path) -> Result<bool, String> {
         let workspace = self.workspace(path);
         let mut inner = self.lock();
-        inner.tabs.allow_work()?;
-        if inner.workspace.as_ref().is_some_and(|w| w.root == workspace.root) { return Ok(false); }
-        let mut tabs = inner.parked.remove(&workspace.root).unwrap_or_else(|| {
-            let tab = match &self.source {
-                Source::Preview(kind) => Tab::new(preview::model(*kind, &workspace.root), None),
-                Source::Engine { .. } => Tab::new(Model::starting(), self.spawn(path)),
-            };
-            Tabs::new(tab)
+        let root = workspace.root.clone();
+        if !inner.sessions.select(workspace, || match &self.source {
+            Source::Preview(kind) => Tab::new(preview::model(*kind, &root), None),
+            Source::Engine { .. } => Tab::new(Model::starting(), self.spawn(path)),
+        })? {
+            return Ok(false);
+        }
+        inner.collab_chats.entry(root.clone()).or_insert_with(|| {
+            collab::Chat::load(self.home.as_deref().map(Path::new), &root)
         });
-        tabs.active_mut().model.models_changed = true;
-        tabs.active_mut().model.settings_changed = true;
         inner.recents.touch(path);
-        let previous = std::mem::replace(&mut inner.tabs, tabs);
-        if let Some(old) = inner.workspace.replace(workspace) { inner.parked.insert(old.root, previous); }
         inner.entry_views = EntryViews::default();
         drop(inner);
         self.poke();
         Ok(true)
     }
 
-    fn reconnect(&self, expected: Option<(&str, &SessionScope)>) -> Result<(), String> {
+    fn reconnect(&self, expected: Option<(&str, &SessionScope)>) -> Result<Option<mpsc::Receiver<Result<(), String>>>, String> {
         let mut inner = self.lock();
-        inner.tabs.allow_work()?;
+        inner.sessions.allow_work()?;
         if let Some((root, scope)) = expected {
             check_scope(&inner, root, scope)
                 .map_err(|_| "The active session changed; restart from that session".to_owned())?;
         }
-        let root = inner
-            .workspace
-            .as_ref()
+        let root = inner.sessions.workspace()
             .ok_or("Open a folder first")?
             .root
             .clone();
-        let active = inner.tabs.active_mut();
+        let active = inner.sessions.tabs_mut().active_mut();
         if active.protects_work() {
             return Err("Wait for the current session to finish before reconnecting".into());
         }
@@ -376,6 +383,7 @@ impl Shared {
             .spawn_after(Path::new(&root), previous)
             .ok_or(PREVIEW_NOTICE)?;
         let mut tab = Tab::new(Model::starting(), Some(engine));
+        let reply = expected.is_some().then(|| tab.confirm_reconnect());
         tab.model.sessions = active.model.sessions.clone();
         if let Some(id) = target.clone() {
             tab.restore_on_connect(id)?;
@@ -389,7 +397,7 @@ impl Shared {
         drop(inner);
         retire(vec![old]);
         self.poke();
-        Ok(())
+        Ok(reply)
     }
 
     /// The engine binary in use; `None` in the design preview.
@@ -415,9 +423,12 @@ impl Shared {
             .interactive(true);
         Some(move || {
             // Older engines refuse the flag; don't pass it unless the probe succeeds.
-            match style.guidance().filter(|_| support.accepts(&program)) {
-                Some(text) => launch.arg(crate::answer_style::FLAG).arg(text),
-                None => launch,
+            if support.accepts(&program) {
+                let action = crate::answer_style::CHAT_MOVE;
+                let text = style.guidance().map_or_else(|| action.to_owned(), |style| format!("{style}\n\n{action}"));
+                launch.arg(crate::answer_style::FLAG).arg(text)
+            } else {
+                launch
             }
         })
     }
@@ -444,20 +455,13 @@ impl Shared {
         Some(Engine::spawn_with(launch, waker, previous))
     }
 
-    /// Show a new engine for the open workspace that runs `first`; the busy tab keeps going.
-    fn open_tab(&self, inner: &mut Inner, first: Option<Command>) -> Result<(), String> {
-        let root = inner
-            .workspace
-            .as_ref()
+    /// Show a fresh worker in the open project; the busy tab keeps going.
+    fn open_tab(&self, inner: &mut Inner, resume: Option<String>) -> Result<(), String> {
+        inner.sessions.allow_work()?;
+        let root = inner.sessions.workspace()
             .map(|w| PathBuf::from(&w.root))
             .ok_or("Open a folder first")?;
-        let engine = self.spawn(&root).ok_or(PREVIEW_NOTICE)?;
-        let mut tab = Tab::new(Model::starting(), Some(engine));
-        if let Some(command) = first {
-            tab.enqueue(command)?;
-        }
-        inner.tabs.open(tab);
-        Ok(())
+        open_worker(inner.sessions.tabs_mut(), &|| self.spawn(&root), resume)
     }
 
     /// Republish now.
@@ -484,10 +488,6 @@ fn toast(app: &AppHandle, message: &str) {
     let _ = app.emit("toast", message);
 }
 
-fn model_options(model: &Model) -> Vec<ModelOptionView> {
-    model.models.iter().map(ModelOptionView::from).collect()
-}
-
 /// Shut closed tabs' engines down gracefully (bounded) off the UI path.
 fn retire(tabs: Vec<Tab>) {
     if !tabs.is_empty() {
@@ -498,19 +498,22 @@ fn retire(tabs: Vec<Tab>) {
 /// The tab on screen, with what the other tabs are doing marked in its sidebar.
 fn snapshot_of(inner: &mut Inner) -> Snapshot {
     let mut snapshot = Snapshot::reusing(
-        &inner.tabs.active().model,
-        inner.workspace.as_ref(),
+        &inner.sessions.tabs().active().model,
+        inner.sessions.workspace(),
         time::now(),
         &mut inner.entry_views,
     );
-    snapshot.engine_id = Some(inner.tabs.active().id);
-    snapshot.history_loading |= inner.tabs.active().opening_session();
-    snapshot.startup_draft_key = inner.tabs.active().startup_draft_key().map(str::to_owned);
+    snapshot.engine_id = Some(inner.sessions.tabs().active().id);
+    snapshot.history_loading |= inner.sessions.tabs().active().opening_session();
+    if snapshot.history_loading {
+        snapshot.settings_page = None;
+    }
+    snapshot.startup_draft_key = inner.sessions.tabs().active().startup_draft_key().map(str::to_owned);
     // Resume and history recovery are separate RPCs. Keep a matching preview until the
     // authoritative conversation is ready, never across a different session (including a fork).
-    let tab = inner.tabs.active();
+    let tab = inner.sessions.tabs().active();
     let preview_id = tab.opening_id().or_else(|| snapshot.session_id.as_deref().filter(|_| tab.model.recovering));
-    if let Some(w) = inner.workspace.as_ref()
+    if let Some(w) = inner.sessions.workspace()
         && let Some(shown) = inner.previews.shown(&w.root, preview_id)
     {
         snapshot.entries = inner.preview_views.build(&shown.model, w);
@@ -527,10 +530,36 @@ fn snapshot_of(inner: &mut Inner) -> Snapshot {
         snapshot.question = None;
         snapshot.can_send = false;
     }
-    snapshot.loading_local_model = inner.tabs.active().loading_local_model().map(str::to_owned);
-    snapshot.local_load_failure = inner.tabs.active().local_load_failure().cloned();
-    snapshot.can_send &= !inner.tabs.active().transitioning();
-    snapshot.show_activity(&inner.tabs.activity());
+    snapshot.loading_local_model = inner.sessions.tabs().active().loading_local_model().map(str::to_owned);
+    snapshot.local_load_failure = inner.sessions.tabs().active().local_load_failure().cloned();
+    snapshot.can_send &= !inner.sessions.tabs().active().transitioning();
+    snapshot.show_activity(&inner.sessions.tabs().activity());
+    if let Some(chat) = inner.sessions.workspace().and_then(|w| inner.collab_chats.get(&w.root))
+        && let Some(id) = chat.session.as_ref()
+    {
+        snapshot.collab_session_id = Some(id.clone());
+        if snapshot.session_id.as_ref() == Some(id) {
+            snapshot.title = "Collab chat".into();
+            snapshot.collab_mind = chat.last_mind_view();
+            for entry in &mut snapshot.entries {
+                if let crate::view::EntryView::Assistant { text, reasoning, streaming, abandoned } = entry.as_ref() {
+                    let clean = if *streaming {
+                        dial_collab::mind::visible_partial(text).to_owned()
+                    } else {
+                        dial_collab::mind::split_plan(text).0
+                    };
+                    if clean != *text {
+                        *entry = Arc::new(crate::view::EntryView::Assistant {
+                            text: clean,
+                            reasoning: reasoning.clone(),
+                            streaming: *streaming,
+                            abandoned: *abandoned,
+                        });
+                    }
+                }
+            }
+        }
+    }
     snapshot
 }
 
@@ -543,18 +572,37 @@ fn take_reads(tabs: &mut Tabs, root: &str, previews: &mut crate::session_preview
     }
 }
 
+fn open_worker(
+    tabs: &mut Tabs,
+    spawn: &dyn Fn() -> Option<Engine>,
+    resume: Option<String>,
+) -> Result<(), String> {
+    let engine = spawn().ok_or(PREVIEW_NOTICE)?;
+    let mut tab = Tab::new(Model::starting(), Some(engine));
+    if let Some(id) = resume {
+        tab.enqueue_resume_fallback(id)?;
+    }
+    tabs.open(tab);
+    Ok(())
+}
+
 /// Run the same reducer and follow-up commands for visible and hidden projects.
 fn drain_project(
-    app: &AppHandle,
+    host: &collab::Host<'_>,
     tabs: &mut Tabs,
     ui_focus: Option<&UiFocus>,
     browser_state: Option<&crate::browser::BrowserState>,
     identity: &dyn Fn() -> Option<crate::engine::IdentityContext>,
-) -> (Vec<String>, Vec<Tab>, Vec<crate::tabs::SessionNotice>) {
+    mut collab_chat: Option<&mut collab::Chat>,
+) -> (Vec<String>, Vec<Tab>, Vec<crate::tabs::SessionNotice>, Option<collab::Update>) {
     let before = tabs.busy_states();
     let mut messages = Vec::new();
+    let live_summary = collab_chat.as_deref().and_then(|chat| chat.live_sessions_summary(tabs));
     for tab in tabs.iter_mut() {
         for update in tab.engine.as_ref().map(Engine::drain).unwrap_or_default() {
+            if let Some(chat) = collab_chat.as_deref_mut() {
+                chat.speech_update(tab, &update);
+            }
             let mut follow = tab.apply(update);
             if let Some(browser) = browser_state {
                 attach_turn_contexts(
@@ -566,28 +614,119 @@ fn drain_project(
                     identity,
                 );
             }
-            dispatch(app, tab.engine.as_ref(), follow);
+            if let Some(chat) = collab_chat.as_deref_mut()
+                && chat.matches(tab)
+            {
+                for command in &mut follow {
+                    collab::attach_context(command, tab.model.client_context_supported);
+                    let (told, reported) = chat.attach_identity(
+                        command,
+                        tab.model.identity_context_supported,
+                        live_summary.clone(),
+                    );
+                    chat.mark_delivered(&told, &reported);
+                }
+            }
+            for command in follow {
+                if matches!(command, Command::SetModel { .. } | Command::SetThinking { .. }) {
+                    if let Err(error) = tab.dispatch_model_edit(command) {
+                        messages.push(error);
+                    }
+                } else if let Some(engine) = &tab.engine {
+                    engine.send(command);
+                } else {
+                    messages.push(PREVIEW_NOTICE.into());
+                }
+            }
         }
         messages.extend(tab.model.toast.take());
     }
+    let reply = collab_chat.as_deref_mut().and_then(|chat| {
+        match chat.observe(tabs, host) {
+            Ok(reply) => reply,
+            Err(error) => { messages.push(error); None }
+        }
+    });
     tabs.sync_deletions();
     messages.extend(tabs.background_news(&before));
     let notices = tabs.session_notices();
-    let closed = tabs.close_idle();
-    if !closed.is_empty() {
-        dispatch(app, tabs.active().engine.as_ref(), vec![Command::ListSessions]);
+    let retained = collab_chat.map(|chat| chat.retained_tabs()).unwrap_or_default();
+    let closed = tabs.close_idle_except(&retained);
+    if !closed.is_empty()
+        && let Some(engine) = &tabs.active().engine
+    {
+        engine.send(Command::ListSessions);
     }
-    (messages, closed, notices)
+    // A project can be parked before its resume reply arrives. Retry against its own active
+    // tab, not whichever project is visible when the response is reduced. The Collab observer
+    // above has already handled refusals for its own queued prompts.
+    let refused = tabs.active_mut().take_busy_refusal();
+    for tab in tabs.iter_mut() { tab.take_busy_refusal(); }
+    if let Some(id) = refused {
+        let result = match tabs.route_resume(&id) {
+            Route::Switch(index) => { tabs.switch(index); Ok(()) }
+            Route::Here | Route::Spawn if host.allow_work => open_worker(tabs, host.spawn, Some(id)),
+            Route::Here | Route::Spawn => Err("Dial Desktop is restarting; try again after restart".into()),
+            Route::Closing | Route::Elsewhere => Err("That session is in use; try opening it again in a moment".into()),
+        };
+        if let Err(error) = result {
+            messages.push(format!("Could not open the session: {error}"));
+        }
+    }
+    (messages, closed, notices, reply)
+}
+
+type SessionDrain = (
+    Vec<String>, Vec<Tab>, Vec<(String, Vec<crate::tabs::SessionNotice>)>, Option<(String, collab::Update)>,
+);
+
+impl Shared {
+    /// Drain every project under the window lock. A restart only suspends starting Collab work;
+    /// it does not suspend worker replies or their normal reducer follow-ups.
+    fn drain_sessions(
+        &self,
+        inner: &mut Inner,
+        ui_focus: Option<&UiFocus>,
+        browser: Option<&crate::browser::BrowserState>,
+        identity: &dyn Fn() -> Option<engine::IdentityContext>,
+        wake_at: &dyn Fn(u64),
+    ) -> SessionDrain {
+        let allow_work = inner.sessions.allow_work().is_ok();
+        let root = inner.sessions.root().map(str::to_owned);
+        let spawn = || root.as_deref().and_then(|root| self.spawn(Path::new(root)));
+        let host = collab::Host { spawn: &spawn, wake_at, allow_work };
+        let chat = root.as_ref().and_then(|root| inner.collab_chats.get_mut(root));
+        let (mut messages, mut closed, alerts, reply) =
+            drain_project(&host, inner.sessions.tabs_mut(), ui_focus, browser, identity, chat);
+
+        let mut notices = Vec::new();
+        let reply = reply.zip(root.as_ref()).map(|(reply, root)| (root.clone(), reply));
+        if let Some(root) = root {
+            take_reads(inner.sessions.tabs_mut(), &root, &mut inner.previews);
+            notices.push((root, alerts));
+        }
+        for (root, tabs) in inner.sessions.parked_mut() {
+            let spawn = || self.spawn(Path::new(root));
+            let host = collab::Host { spawn: &spawn, wake_at, allow_work };
+            let (news, idle, alerts, _) = drain_project(&host, tabs, None, None, &|| None, inner.collab_chats.get_mut(root));
+            messages.extend(news.into_iter().map(|message| format!("{root}: {message}")));
+            closed.extend(idle);
+            if !alerts.is_empty() { notices.push((root.to_owned(), alerts)); }
+            take_reads(tabs, root, &mut inner.previews);
+        }
+        (messages, closed, notices, reply)
+    }
 }
 
 /// Fold queued engine updates into the models and publish the tab on screen.
 fn publish(app: &AppHandle) {
     let shared = app.state::<Shared>();
-    let (snapshot, models, settings, messages, closed, notices) = {
+    let (snapshot, messages, closed, notices, collab_reply) = {
         let mut inner = shared.lock();
         let browser_state = app.state::<crate::browser::Browser>().current();
         let identity_store = app.state::<crate::identities::Store>();
         let ui_focus = inner.last_ui_focus.clone();
+        let wake_at = |at| collab::wake_at(app, at);
         // Reading an Identity loads its files from disk. Only a follow-up `Retry` or
         // `LiveListen` uses it, so load it when one is queued, not on every published frame.
         let identity_id = inner.last_identity_id.clone();
@@ -601,46 +740,9 @@ fn publish(app: &AppHandle) {
                 })
                 .clone()
         };
-        let (mut messages, mut closed, active_notices) = drain_project(
-            app,
-            &mut inner.tabs,
-            ui_focus.as_ref(),
-            Some(&browser_state),
-            &active_identity,
+        let (messages, closed, notices, collab_reply) = shared.drain_sessions(
+            &mut inner, ui_focus.as_ref(), Some(&browser_state), &active_identity, &wake_at,
         );
-        // session in a second engine, as for a turn Desktop already knows is running.
-        let refused: Vec<(bool, String)> = {
-            let active = inner.tabs.active_index();
-            inner.tabs.iter_mut().enumerate()
-                .filter_map(|(index, tab)| tab.take_busy_refusal().map(|id| (index == active, id)))
-                .collect()
-        };
-        for (shown, id) in refused {
-            if shown
-                && matches!(inner.tabs.route_resume(&id), Route::Here | Route::Spawn)
-                && let Err(error) = shared.open_tab(&mut inner, Some(Command::Resume(id)))
-            {
-                messages.push(format!("Could not open the session: {error}"));
-            }
-        }
-        let mut notices = Vec::new();
-        if let Some(w) = &inner.workspace { notices.push((w.root.clone(), active_notices)); }
-        {
-            let Inner { tabs, parked, workspace, previews, .. } = &mut *inner;
-            if let Some(w) = workspace { take_reads(tabs, &w.root, previews); }
-            for (root, tabs) in parked.iter_mut() {
-                let (news, idle, alerts) = drain_project(app, tabs, None, None, &|| None);
-                for tab in tabs.iter_mut() {
-                    if tab.take_busy_refusal().is_some() {
-                        messages.push(format!("{root}: Could not open the session: Dial is still working; stop the turn first"));
-                    }
-                }
-                messages.extend(news.into_iter().map(|message| format!("{root}: {message}")));
-                closed.extend(idle);
-                if !alerts.is_empty() { notices.push((root.clone(), alerts)); }
-                take_reads(tabs, root, previews);
-            }
-        }
         // Setup owns a separate RPC connection. Its prompts never enter a chat transcript.
         if let Some(setup) = shared.provider_setup.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             for update in setup.engine.drain() {
@@ -655,31 +757,20 @@ fn publish(app: &AppHandle) {
                 let _ = setup.output.send(event);
             }
         }
-        let active = inner.tabs.active_mut();
+        let active = inner.sessions.tabs_mut().active_mut();
         if let Some(scan) = active.model.discover_if_due(Instant::now(), Duration::from_secs(300)) {
             dispatch(app, active.engine.as_ref(), vec![scan]);
         }
-        let models =
-            std::mem::take(&mut active.model.models_changed).then(|| model_options(&active.model));
-        let settings = std::mem::take(&mut active.model.settings_changed)
-            .then(|| settings_of(&active.model))
-            .flatten();
         (
             snapshot_of(&mut inner),
-            models,
-            settings,
             messages,
             closed,
             notices,
+            collab_reply,
         )
     };
+    collab::deliver(app, collab_reply);
     retire(closed);
-    if let Some(models) = models {
-        let _ = app.emit("models", models);
-    }
-    if let Some(settings) = settings {
-        let _ = app.emit("settings", settings);
-    }
     for (root, alerts) in notices {
         notifications::publish(app, &root, alerts);
     }
@@ -703,7 +794,7 @@ fn pump(app: &AppHandle, wake: &Receiver<()>) {
 /// Queue one request for the engine on screen.
 fn request(app: &AppHandle, shared: &Shared, command: Command) {
     let inner = shared.lock();
-    dispatch(app, inner.tabs.active().engine.as_ref(), vec![command]);
+    dispatch(app, inner.sessions.tabs().active().engine.as_ref(), vec![command]);
 }
 
 #[tauri::command]
@@ -715,127 +806,137 @@ fn snapshot(shared: State<'_, Shared>) -> SnapshotAt {
         .current(|| snapshot_of(&mut shared.lock()))
 }
 
+/// Await this particular saved-value read. The reply carries its wire revision; the page
+/// still arrives only through the snapshot stream, never through the command response.
 #[tauri::command]
-fn models(shared: State<'_, Shared>) -> Vec<ModelOptionView> {
-    model_options(&shared.lock().tabs.active().model)
+async fn refresh_settings(
+    shared: State<'_, Shared>,
+    workspace_root: String,
+    expect_session: SessionScope,
+) -> Result<serde_json::Value, engine::RpcFailure> {
+    let reply = {
+        let inner = shared.lock();
+        check_settings_destination(&inner, &workspace_root, &expect_session)?;
+        request_settings(inner.sessions.tabs().active())?
+    };
+    rpc_reply_coded(reply, Some(Duration::from_secs(5))).await
 }
 
-/// The settings page, once the engine sent both the reference and the saved values.
-fn settings_of(model: &Model) -> Option<SettingsView> {
-    let mut view = settings::view(model.settings_schema.as_deref()?, model.settings.as_ref()?);
-    if let Some(rows) = &model.image_models {
-        settings::offer_image_models(&mut view, rows);
-    }
-    Some(view)
-}
-
-/// The settings page as far as loaded; (re)loads it from the engine on screen, and the fresh
-/// page follows as the `settings` event.
-#[tauri::command]
-fn settings(shared: State<'_, Shared>) -> Option<SettingsView> {
-    load_settings(&shared)
-}
-
-fn load_settings(shared: &Shared) -> Option<SettingsView> {
-    let inner = shared.lock();
-    let model = &inner.tabs.active().model;
-    let mut load = vec![Command::GetSettings];
-    if model.settings_schema.is_none() {
-        load.insert(0, Command::SettingsSchema);
+fn request_settings(tab: &Tab) -> Result<engine::RpcReply, engine::RpcFailure> {
+    let Some(engine) = &tab.engine else {
+        return Err("Dial is not connected".into());
+    };
+    if tab.model.settings_schema.is_none() {
+        engine.enqueue(Command::SettingsSchema)?;
     }
     // Asked each time the page opens: a `/models` refresh or a download can add image models.
-    load.push(Command::ListImageModels);
-    if let Some(engine) = inner.tabs.active().engine.as_ref() {
-        for command in load {
-            engine.send(command);
-        }
-    }
-    settings_of(model)
+    engine.enqueue(Command::ListImageModels)?;
+    Ok(engine.submit(Command::GetSettings)?)
 }
 
-/// The settings page for the agent's `desktop_settings`: loaded as the page does, waiting up to
-/// `timeout` for the engine's first answer.
-pub(crate) fn agent_settings(app: &AppHandle, timeout: Duration) -> Result<SettingsView, String> {
+/// The agent reads the selected tab's settings, never another tab's page after a switch.
+pub(crate) fn agent_settings(app: &AppHandle, timeout: Duration) -> Result<(SettingsView, String, SessionScope), String> {
     let shared = app.state::<Shared>();
-    if let Some(view) = load_settings(&shared) {
-        return Ok(view);
-    }
+    let (root, session, mut view) = {
+        let inner = shared.lock();
+        let root = inner.sessions.workspace().ok_or("Open a folder first")?.root.clone();
+        let tab = inner.sessions.tabs().active();
+        let session = SessionScope { session_id: tab.session().map(str::to_owned), engine_id: Some(tab.id) };
+        check_scope(&inner, &root, &session).map_err(|e| e.to_string())?;
+        let _ = request_settings(tab).map_err(|e| e.to_string())?;
+        (root, session, tab.model.settings_view.clone())
+    };
     let start = Instant::now();
-    while start.elapsed() < timeout {
-        thread::sleep(Duration::from_millis(150));
-        if let Some(view) = settings_of(&shared.lock().tabs.active().model) {
-            return Ok(view);
+    loop {
+        if let Some(view) = view {
+            return Ok((view.as_ref().clone(), root, session));
         }
+        if start.elapsed() >= timeout {
+            return Err("The engine has not sent its settings; is it connected?".into());
+        }
+        thread::sleep(Duration::from_millis(150));
+        let inner = shared.lock();
+        check_scope(&inner, &root, &session).map_err(|e| e.to_string())?;
+        view = inner.sessions.tabs().active().model.settings_view.clone();
     }
-    Err("The engine has not sent its settings; is it connected?".into())
 }
 
-/// Save (`Some`) or reset (`None`) one setting for the agent's `desktop_set_setting`; the caller
-/// has already refused protected keys.
+/// Save or reset for the Desktop tool, which runs off the UI thread. The engine can serve
+/// settings writes during a turn; applying them waits for that turn to end.
 pub(crate) fn agent_save_setting(
     app: &AppHandle,
     key: &str,
     value: Option<serde_json::Value>,
-    scope: &str,
+    scope: engine::SettingScope,
+    workspace_root: &str,
+    session: &SessionScope,
 ) -> Result<(), String> {
-    let shared = app.state::<Shared>();
-    let command = match value {
-        Some(value) => Model::save_setting(key, value, scope)?,
-        None => Model::reset_setting(key, scope)?,
+    let reply = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.lock();
+        check_settings_destination(&inner, workspace_root, session).map_err(|e| e.to_string())?;
+        let write = match value {
+            Some(value) => engine::SettingsWrite::Set { key: key.into(), value, linked: Default::default() },
+            None => engine::SettingsWrite::Reset { key: key.into() },
+        };
+        inner.sessions.tabs_mut().active_mut().write_settings(write, scope)?
     };
-    request(app, &shared, command);
-    Ok(())
+    setting_write_reply(reply).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Save one setting in `scope` (`global` or `project`); applied to the session once saved.
-#[tauri::command]
-fn save_setting(
-    app: AppHandle,
-    shared: State<'_, Shared>,
-    key: String,
-    value: serde_json::Value,
-    scope: String,
-) -> Result<(), String> {
-    request(&app, &shared, Model::save_setting(&key, value, &scope)?);
-    Ok(())
+fn setting_write_reply(reply: engine::RpcReply) -> Result<serde_json::Value, engine::RpcFailure> {
+    reply.recv_timeout(Duration::from_secs(30)).map_err(|_| engine::unconfirmed_settings_write())?
 }
 
-/// Remove one setting from `scope`, restoring the default; applied once removed.
+fn check_settings_destination(inner: &Inner, root: &str, session: &SessionScope) -> Result<(), engine::RpcFailure> {
+    inner.sessions.allow_work()?;
+    check_worker_scope(inner, root, session)
+}
+
+/// Await persistence, not the independent runtime reload that may have to wait for the turn.
 #[tauri::command]
-fn reset_setting(
-    app: AppHandle,
+async fn write_setting(
     shared: State<'_, Shared>,
-    key: String,
-    scope: String,
-) -> Result<(), String> {
-    request(&app, &shared, Model::reset_setting(&key, &scope)?);
-    Ok(())
+    write: engine::SettingsWrite,
+    scope: engine::SettingScope,
+    workspace_root: String,
+    expect_session: SessionScope,
+) -> Result<serde_json::Value, engine::RpcFailure> {
+    let reply = {
+        let mut inner = shared.lock();
+        check_settings_destination(&inner, &workspace_root, &expect_session)?;
+        inner.sessions.tabs_mut().active_mut().write_settings(write, scope)?
+    };
+    tauri::async_runtime::spawn_blocking(move || setting_write_reply(reply))
+        .await.map_err(|_| engine::unconfirmed_settings_write())?
 }
 
 /// Re-read the saved settings and apply them to the session, after several `set_setting` writes
 /// made through `engine_call` (roles, presets) so the session rebuilds once.
 #[tauri::command]
 fn apply_saved_settings(
-    app: AppHandle,
     shared: State<'_, Shared>,
     workspace_root: Option<String>,
     expect_session: Option<SessionScope>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut inner = shared.lock();
+    inner.sessions.allow_work()?;
     if let Some(scope) = &expect_session {
         let root = workspace_root.as_deref()
             .ok_or("A scoped settings apply must name its workspace")?;
-        check_scope(&inner, root, scope).map_err(|e| e.to_string())?;
+        check_settings_destination(&inner, root, scope).map_err(|e| e.to_string())?;
     }
     if let Some(root) = workspace_root
-        && inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root.as_str())
+        && inner.sessions.root() != Some(root.as_str())
     {
         return Err("The open workspace changed before settings could be applied".into());
     }
-    let tab = inner.tabs.active_mut();
-    let commands = tab.saved_settings();
-    dispatch(&app, tab.engine.as_ref(), commands);
-    Ok(())
+    let tab = inner.sessions.tabs_mut().active_mut();
+    if !matches!(tab.model.connection(), crate::model::Connection::Live { .. }) {
+        return Err("Dial is not connected".into());
+    }
+    tab.enqueue_saved_settings()?;
+    Ok(true)
 }
 
 /// Apply the preset on the selected tab's worker and wait for the engine's result.
@@ -843,19 +944,17 @@ fn apply_saved_settings(
 async fn apply_model_preset(
     shared: State<'_, Shared>,
     workspace_root: String,
-    session_id: String,
+    expect_session: SessionScope,
     roles: serde_json::Value,
     main: Option<engine::PresetModel>,
 ) -> Result<(), String> {
     let reply = {
-        let inner = shared.lock();
-        check_session(&inner, &workspace_root, Some(&session_id))?;
-        let tab = inner.tabs.active();
-        if tab.transitioning() || tab.model.conversation.turn_running() {
-            return Err("Wait for the session to settle before applying a preset".into());
-        }
-        tab.engine.as_ref().ok_or(PREVIEW_NOTICE)?.apply_preset(session_id, roles, main)?
+        let mut inner = shared.lock();
+        check_settings_destination(&inner, &workspace_root, &expect_session).map_err(|e| e.to_string())?;
+        let session_id = expect_session.session_id.ok_or("Open a session before applying a preset")?;
+        inner.sessions.tabs_mut().active_mut().apply_preset(session_id, roles, main)?
     };
+    shared.poke();
     rpc_reply(reply, None).await.map(|_| ())
 }
 
@@ -863,7 +962,7 @@ async fn apply_model_preset(
 fn recent_workspaces(shared: State<'_, Shared>) -> Vec<Workspace> {
     let mut inner = shared.lock();
     inner.recents.refresh();
-    let current = inner.workspace.as_ref().map(|w| w.root.as_str());
+    let current = inner.sessions.root();
     inner
         .recents
         .paths
@@ -894,6 +993,7 @@ fn open_workspace(
     }
     let previous = shared.root().ok();
     if shared.open(&path)? {
+        collab::stop(&app);
         if let Some(root) = previous { app.state::<crate::app_runner::AppRunner>().revoke_vm_launch(&root.to_string_lossy()); }
         crate::types::follow_project(&app, &store, &path);
         app.state::<crate::watcher::WorkspaceWatcher>().watch(&path);
@@ -903,12 +1003,17 @@ fn open_workspace(
 }
 
 #[tauri::command]
-fn reconnect(shared: State<'_, Shared>, workspace_root: Option<String>, expect_session: Option<SessionScope>) -> Result<(), String> {
-    match (workspace_root.as_deref(), expect_session.as_ref()) {
-        (None, None) => shared.reconnect(None),
-        (Some(root), Some(scope)) => shared.reconnect(Some((root, scope))),
-        _ => Err("A scoped reconnect must name its workspace and session".into()),
-    }
+async fn reconnect(shared: State<'_, Shared>, workspace_root: Option<String>, expect_session: Option<SessionScope>) -> Result<(), String> {
+    let reply = match (workspace_root.as_deref(), expect_session.as_ref()) {
+        (None, None) => shared.reconnect(None)?,
+        (Some(root), Some(scope)) => shared.reconnect(Some((root, scope)))?,
+        _ => return Err("A scoped reconnect must name its workspace and session".into()),
+    };
+    let Some(reply) = reply else { return Ok(()) };
+    tauri::async_runtime::spawn_blocking(move || {
+        reply.recv_timeout(Duration::from_secs(120))
+            .map_err(|_| "Dial did not confirm that the session restarted".to_owned())?
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// The Appearance switches changed (or the window reports them at startup). Engines started from
@@ -931,7 +1036,7 @@ fn set_answer_style(shared: State<'_, Shared>, cards: bool, diagrams: bool) -> R
     }
     let has_engine = {
         let mut inner = shared.lock();
-        inner.workspace.is_some() && inner.tabs.active_mut().engine.is_some()
+        inner.sessions.workspace().is_some() && inner.sessions.tabs_mut().active_mut().engine.is_some()
     };
     if has_engine {
         // A running turn keeps its engine; the next one started picks the switches up.
@@ -1056,7 +1161,7 @@ async fn try_active_rpc(
 ) -> Result<Option<serde_json::Value>, String> {
     let reply = {
         let inner = shared.lock();
-        match inner.tabs.active().engine.as_ref() {
+        match inner.sessions.tabs().active().engine.as_ref() {
             Some(engine) => match engine.rpc(method, params) {
                 Ok(reply) => reply,
                 Err(_) => return Ok(None),
@@ -1319,23 +1424,20 @@ fn app_try_reserve_restart(
     webview: tauri::Webview,
     shared: State<'_, Shared>,
     confirmed: Vec<u32>,
-) -> Result<crate::tabs::RestartDecision, String> {
+) -> Result<RestartDecision, String> {
     if webview.label() != "main" {
         return Err("Only the app UI can reserve a restart".into());
     }
     let _starts = match shared.service_starts.try_write() {
         Ok(guard) => guard,
-        Err(std::sync::TryLockError::WouldBlock) => return Ok(crate::tabs::RestartDecision::Busy),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(RestartDecision::Busy),
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
     };
     window::Inventory::services(webview.app_handle()).allow_update()?;
     let mut inner = shared.lock();
-    if inner.parked.values().any(|tabs| tabs.active_session_count() != 0) {
-        return Ok(crate::tabs::RestartDecision::Busy);
-    }
     let mut terminals = shared.terminals();
-    let decision = inner.tabs.reserve_restart(terminals.open_ids(), &confirmed)?;
-    if decision == crate::tabs::RestartDecision::Reserved {
+    let decision = inner.sessions.reserve_restart(terminals.open_ids(), &confirmed)?;
+    if decision == RestartDecision::Reserved {
         terminals.close_all();
     }
     Ok(decision)
@@ -1346,7 +1448,8 @@ fn app_release_restart(webview: tauri::Webview, shared: State<'_, Shared>) -> Re
     if webview.label() != "main" {
         return Err("Only the app UI can release a restart".into());
     }
-    shared.lock().tabs.release_restart();
+    shared.lock().sessions.release_restart();
+    shared.poke();
     Ok(())
 }
 
@@ -1355,33 +1458,43 @@ fn check_session(
     workspace_root: &str,
     session_id: Option<&str>,
 ) -> Result<(), String> {
-    if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root)
-        || inner.tabs.active().model.conversation.session_id() != session_id
+    if inner.sessions.root() != Some(workspace_root)
+        || inner.sessions.tabs().active().model.conversation.session_id() != session_id
     {
         return Err("The active session changed; try again from that session".into());
     }
     Ok(())
 }
 
-/// The session a call was made for. The UI sends it only with calls that must not reach another
-/// session (side questions); the call is refused unless that session is still the one shown.
+/// The workspace is passed alongside this scope. Mutations tied to a worker also require its ID
+/// so a replacement that opens the same journal cannot receive a stale request.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionScope {
+pub(crate) struct SessionScope {
     session_id: Option<String>,
     engine_id: Option<u64>,
 }
 
 /// Refuses unless `scope`'s session is the one shown in `workspace_root`, with no switch queued.
 fn check_scope(inner: &Inner, workspace_root: &str, scope: &SessionScope) -> Result<(), engine::RpcFailure> {
-    let scoped = if inner.workspace.as_ref().map(|w| w.root.as_str()) == Some(workspace_root)
-        && scope.engine_id.is_none_or(|id| id == inner.tabs.active().id)
-    {
-        inner.tabs.active().check_scope(scope.session_id.as_deref())
-    } else {
-        Err(crate::tabs::SCOPE_CHANGED.into())
-    };
-    scoped.map_err(|message| engine::RpcFailure::Coded { code: "scope_changed".into(), message })
+    inner.sessions.check_scope(workspace_root, scope.engine_id, scope.session_id.as_deref()).map_err(|message| engine::RpcFailure::Coded { code: "scope_changed".into(), message })
+}
+
+fn check_worker_scope(inner: &Inner, root: &str, scope: &SessionScope) -> Result<(), engine::RpcFailure> {
+    if scope.engine_id != Some(inner.sessions.tabs().active().id) {
+        return Err(engine::RpcFailure::Coded { code: "scope_changed".into(), message: crate::tabs::SCOPE_CHANGED.into() });
+    }
+    check_scope(inner, root, scope)
+}
+
+fn submit_control(shared: &Shared, root: &str, scope: &SessionScope, command: Command) -> Result<engine::RpcReply, String> {
+    let inner = shared.lock();
+    check_worker_scope(&inner, root, scope).map_err(|error| error.to_string())?;
+    inner.sessions.tabs().active().engine.as_ref().ok_or("Dial is not connected")?.submit(command)
+}
+
+async fn control_reply(reply: engine::RpcReply) -> Result<(), String> {
+    rpc_reply(reply, Some(Duration::from_secs(15))).await.map(|_| ())
 }
 
 async fn rpc_reply(
@@ -1426,13 +1539,17 @@ fn workspace_rpc_scoped(
     params: serde_json::Value,
 ) -> Result<engine::RpcReply, engine::RpcFailure> {
     let inner = shared.lock();
-    inner.tabs.allow_work()?;
+    inner.sessions.allow_work()?;
     if let Some(scope) = scope {
-        check_scope(&inner, root, scope)?;
-    } else if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root) {
+        if matches!(method, "undo" | "export" | "branch_session") {
+            check_worker_scope(&inner, root, scope)?;
+        } else {
+            check_scope(&inner, root, scope)?;
+        }
+    } else if inner.sessions.root() != Some(root) {
         return Err("The project changed. Try again from the current project.".into());
     }
-    let tab = inner.tabs.active();
+    let tab = inner.sessions.tabs().active();
     tab.engine
         .as_ref()
         .ok_or("Dial is not connected")?
@@ -1470,6 +1587,7 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("checkpoint_files", 20),
     ("checkpoint_diff", 20),
     ("restore_checkpoint_files", 60),
+    ("restore_checkpoint_hunk", 60),
     ("label_session", 20),
     ("restart_model", 60),
     ("warm_local_model", 180),
@@ -1481,6 +1599,7 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("reset_setting", 20),
     ("extension_action", 180),
     ("list_models", 60),
+    ("verify_model_role", 300),
     ("set_role_model", 20),
     ("image_settings", 20),
     // Slash commands typed with their arguments (see `src/commandRunner.ts`).
@@ -1491,7 +1610,6 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("export", 60),
     ("session_diagnostic", 120),
     ("changelog", 20),
-    ("compact", 600),
     ("undo", 120),
     ("goal", 600),
     ("side_thread", 120),
@@ -1502,7 +1620,7 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
     ("archive", 60),
     ("pack_session", 120),
     ("branch_session", 60),
-    ("move_session", 300),
+    ("move_saved_session", 300),
     ("evidence", 60),
     ("evidence_correct", 30),
     ("evidence_compare", 300),
@@ -1547,7 +1665,7 @@ const ENGINE_CALLS: &[(&str, u64)] = &[
 fn engine_call_policy(method: &str, scoped: bool) -> Result<(&'static str, u64), String> {
     let &(method, secs) = ENGINE_CALLS.iter().find(|(name, _)| *name == method)
         .ok_or_else(|| format!("Dial Desktop does not call `{method}`"))?;
-    if matches!(method, "side_thread" | "runtime_update" | "set_role_model") && !scoped {
+    if matches!(method, "side_thread" | "runtime_update" | "set_role_model" | "verify_model_role" | "move_saved_session" | "undo" | "export" | "branch_session") && !scoped {
         return Err(format!("`{method}` must name the session it was requested in"));
     }
     Ok((method, secs))
@@ -1563,6 +1681,20 @@ mod engine_call_tests {
         assert!(engine_call_policy("set_role_model", false).is_err());
         assert!(engine_call_policy("auth_code", true).is_err());
     }
+
+    #[test]
+    fn model_role_verification_requires_the_originating_session_scope() {
+        assert!(engine_call_policy("verify_model_role", true).is_ok());
+        assert!(engine_call_policy("verify_model_role", false).is_err());
+    }
+
+    #[test]
+    fn typed_session_actions_require_scope() {
+        for method in ["undo", "export", "branch_session"] {
+            assert!(engine_call_policy(method, false).is_err());
+            assert!(engine_call_policy(method, true).is_ok());
+        }
+    }
 }
 
 /// Call one allowed engine method in the open project and return its result. `expect_session` names
@@ -1577,8 +1709,11 @@ async fn engine_call(
 ) -> Result<serde_json::Value, engine::RpcFailure> {
     let (method, secs) = engine_call_policy(&method, expect_session.is_some())?;
     let params = params.unwrap_or_else(|| serde_json::json!({}));
+    if method == "move_saved_session" && !params["session_id"].as_str().is_some_and(|id| !id.is_empty()) {
+        return Err("Moving a chat must name its exact session ID".into());
+    }
     let reply = workspace_rpc_scoped(&shared, &workspace_root, expect_session.as_ref(), method, params)?;
-    let result = if matches!(method, "runtime_update" | "set_role_model") {
+    let result = if matches!(method, "runtime_update" | "set_role_model" | "move_saved_session" | "set_setting" | "reset_setting" | "apply_settings") {
         // These writes stay in the scope chosen at dispatch. Switching tabs cannot redirect
         // them or obscure their outcome; a later settings apply has its own scope check.
         rpc_reply_coded(reply, Some(Duration::from_secs(secs))).await?
@@ -1592,8 +1727,8 @@ async fn engine_call(
     };
     if matches!(method, "restart_model" | "warm_local_model") {
         let inner = shared.lock();
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) == Some(workspace_root.as_str())
-            && let Some(engine) = &inner.tabs.active().engine
+        if inner.sessions.root() == Some(workspace_root.as_str())
+            && let Some(engine) = &inner.sessions.tabs().active().engine
         {
             engine.send(Command::State);
         }
@@ -1633,10 +1768,10 @@ async fn local_model_removal(
 ) -> Result<serde_json::Value, String> {
     let reply = {
         let inner = shared.lock();
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+        if inner.sessions.root() != Some(workspace_root.as_str()) {
             return Err("The project changed. Reopen the model picker and try again.".into());
         }
-        let tab = inner.tabs.active();
+        let tab = inner.sessions.tabs().active();
         if !tab
             .model
             .models
@@ -1648,8 +1783,7 @@ async fn local_model_removal(
             );
         }
         if !dry_run {
-            inner.tabs.check_model_removal(&model)?;
-            for tabs in inner.parked.values() { tabs.check_model_removal(&model)?; }
+            inner.sessions.check_model_removal(&model)?;
         }
         tab.engine.as_ref().ok_or("Dial is not connected")?.rpc(
             "delete_local_model",
@@ -1684,30 +1818,13 @@ fn attach_turn_contexts(
     identity: &dyn Fn() -> Option<crate::engine::IdentityContext>,
 ) {
     for command in commands {
-        match command {
-            Command::LiveListen {
-                client_context,
-                identity_context,
-            } => {
-                if client_supported && client_context.is_none() {
-                    *client_context = build_client_context(true, ui_focus.cloned(), browser.clone());
-                }
-                if identity_supported && identity_context.is_none() {
-                    *identity_context = identity();
-                }
+        if let Command::LiveListen { client_context, identity_context } = command {
+            if client_supported && client_context.is_none() {
+                *client_context = build_client_context(true, ui_focus.cloned(), browser.clone());
             }
-            Command::Retry {
-                client_context,
-                identity_context,
-            } => {
-                if client_supported && client_context.is_none() {
-                    *client_context = build_client_context(false, ui_focus.cloned(), browser.clone());
-                }
-                if identity_supported && identity_context.is_none() {
-                    *identity_context = identity();
-                }
+            if identity_supported && identity_context.is_none() {
+                *identity_context = identity();
             }
-            _ => {}
         }
     }
 }
@@ -1758,6 +1875,7 @@ fn build_client_context(
     };
     let ctx = crate::engine::ClientContext {
         voice_mode: voice_active,
+        collab_mode: false,
         active_panel,
         active_file,
         browser: browser_focus,
@@ -1767,14 +1885,14 @@ fn build_client_context(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn send_prompt(
-    webview: tauri::Webview,
+async fn send_prompt<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     shared: State<'_, Shared>,
     store: State<'_, crate::types::Store>,
     identities: State<'_, crate::identities::Store>,
     browser: State<'_, crate::browser::Browser>,
     workspace_root: String,
-    session_id: Option<String>,
+    expect_session: SessionScope,
     text: String,
     images: Vec<String>,
     inline_images: Vec<String>,
@@ -1797,8 +1915,8 @@ async fn send_prompt(
     if text.is_empty() && images.is_empty() && inline_images.is_empty() && documents.is_empty() {
         return Err("The prompt is empty".into());
     }
-    check_session(&shared.lock(), &workspace_root, session_id.as_deref())?;
-    attachments::check(&images, &inline_images)?;
+    check_worker_scope(&shared.lock(), &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+    attachments::check_paths(&images, inline_images.len())?;
     // Pasted images go by path like chosen files: inline base64 pushed the request past the
     // engine's 1 MiB RPC limit.
     let mut images = images;
@@ -1821,14 +1939,12 @@ async fn send_prompt(
     };
     let (reply, displayed) = {
         let mut inner = shared.lock();
-        inner.tabs.allow_work()?;
-        check_session(&inner, &workspace_root, session_id.as_deref())?;
+        inner.sessions.allow_work()?;
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
         inner.last_ui_focus = ui_focus.clone();
         inner.last_identity_id = identity_id.clone();
-        let tab = inner.tabs.active_mut();
-        if tab.transitioning() || !tab.model.can_send() {
-            return Err("Dial is not ready to accept a prompt".into());
-        }
+        let collab_mode = collab::is_active(&inner);
+        let tab = inner.sessions.tabs_mut().active_mut();
         let type_context = crate::types::type_scope(
             &store,
             type_id.as_deref(),
@@ -1849,7 +1965,7 @@ async fn send_prompt(
         // File staging can change the displayed prompt. Return that exact text so Desktop can
         // associate the original attachments with the live transcript row, not a replay.
         let displayed = (!images.is_empty() || staged.is_some()).then(|| text.clone());
-        let reply = tab.submit_prompt(Command::Send {
+        let mut command = Command::Send {
             text,
             images,
             inline_images: Vec::new(),
@@ -1857,7 +1973,14 @@ async fn send_prompt(
             type_context,
             client_context,
             identity_context,
-        })?;
+        };
+        let (told, reported) = if collab_mode {
+            collab::prepare_active_commands(&mut inner, std::slice::from_mut(&mut command), true)
+        } else {
+            (vec![], vec![])
+        };
+        let reply = inner.sessions.tabs_mut().active_mut().submit_prompt(command)?;
+        collab::mark_active_delivered(&mut inner, &told, &reported);
         (reply, displayed)
     };
     // Once submitted, keep the copies for tool reads, including later turns and resumed sessions.
@@ -1893,13 +2016,13 @@ fn send_background(
         identity_context: None,
     };
     let mut inner = shared.lock();
-    inner.tabs.allow_work()?;
-    if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+    inner.sessions.allow_work()?;
+    if inner.sessions.root() != Some(workspace_root.as_str()) {
         return Err("The project changed".into());
     }
-    match inner.tabs.route_resume(&session_id) {
+    match inner.sessions.tabs().route_resume(&session_id) {
         Route::Switch(index) => {
-            let tab = inner.tabs.get_mut(index).ok_or("That session closed")?;
+            let tab = inner.sessions.tabs_mut().get_mut(index).ok_or("That session closed")?;
             if tab.protects_work() || !tab.model.can_send() {
                 return Err("Dial is still working on the last one; try again when it finishes".into());
             }
@@ -1915,7 +2038,7 @@ fn send_background(
             let mut tab = Tab::new(Model::starting(), Some(engine));
             tab.enqueue(Command::Resume(session_id))?;
             tab.enqueue(build(false))?;
-            inner.tabs.add_background(tab);
+            inner.sessions.tabs_mut().add_background(tab);
         }
     }
     drop(inner);
@@ -1952,11 +2075,11 @@ async fn send_to_worker(
     }
     {
         let inner = shared.lock();
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+        if inner.sessions.root() != Some(workspace_root.as_str()) {
             return Err("The project changed".into());
         }
     }
-    attachments::check(&images, &inline_images)?;
+    attachments::check_paths(&images, inline_images.len())?;
     let mut images = images;
     images.extend(save_pasted_images(&inline_images)?);
     let (text, staged) = if documents.is_empty() {
@@ -1977,8 +2100,8 @@ async fn send_to_worker(
     };
     {
         let mut inner = shared.lock();
-        inner.tabs.allow_work()?;
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+        inner.sessions.allow_work()?;
+        if inner.sessions.root() != Some(workspace_root.as_str()) {
             return Err("The project changed".into());
         }
         let engine = shared
@@ -1994,7 +2117,7 @@ async fn send_to_worker(
             client_context: None,
             identity_context: None,
         })?;
-        inner.tabs.add_background(tab);
+        inner.sessions.tabs_mut().add_background(tab);
     }
     if let Some(folder) = staged {
         let _ = folder.keep();
@@ -2070,16 +2193,17 @@ async fn read_transcript_image(
         return Err("Transcript images are only available in the app UI".into());
     }
     if path.starts_with("artifact://") {
-        let reply = workspace_rpc(&shared, &workspace_root, "read_image_artifact", serde_json::json!({"uri":path}))?;
-        let result = rpc_reply(reply, Some(Duration::from_secs(20))).await?;
-        let mime = result["media_type"].as_str().ok_or("Missing image type")?;
-        let extension = match mime { "image/png" => "png", "image/jpeg" => "jpg", "image/webp" => "webp", "image/gif" => "gif", _ => return Err("Unsupported image type".into()) };
-        let data = result["data"].as_str().ok_or("Missing image bytes")?;
-        return Ok(ImageFile { name: format!("Tool image.{extension}"), url: format!("data:{mime};base64,{data}"), path });
+        let reply = workspace_rpc(
+            &shared,
+            &workspace_root,
+            "read_image_artifact",
+            serde_json::json!({"uri":path}),
+        )?;
+        return read_image_reply(reply, path).await;
     }
     {
         let inner = shared.lock();
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+        if inner.sessions.root() != Some(workspace_root.as_str()) {
             return Err("The project changed".into());
         }
     }
@@ -2089,6 +2213,24 @@ async fn read_transcript_image(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+async fn read_image_reply(reply: engine::RpcReply, path: String) -> Result<ImageFile, String> {
+    let result = rpc_reply(reply, Some(Duration::from_secs(20))).await?;
+    let mime = result["media_type"].as_str().ok_or("Missing image type")?;
+    let extension = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => return Err("Unsupported image type".into()),
+    };
+    let data = result["data"].as_str().ok_or("Missing image bytes")?;
+    Ok(ImageFile {
+        name: format!("Tool image.{extension}"),
+        url: format!("data:{mime};base64,{data}"),
+        path,
+    })
 }
 
 /// Open an image from the conversation's project in the system's default viewer (Preview on a
@@ -2105,7 +2247,7 @@ async fn open_transcript_image(
     }
     {
         let inner = shared.lock();
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+        if inner.sessions.root() != Some(workspace_root.as_str()) {
             return Err("The project changed".into());
         }
     }
@@ -2122,43 +2264,39 @@ async fn open_transcript_image(
 }
 
 #[tauri::command]
-fn approve(
-    app: AppHandle,
+async fn approve(
     shared: State<'_, Shared>,
+    workspace_root: String,
+    expect_session: SessionScope,
     approval_id: String,
     decision: String,
 ) -> Result<(), String> {
     let decision = engine::parse_decision(&decision)
         .ok_or_else(|| format!("Unknown approval decision `{decision}`"))?;
-    request(
-        &app,
-        &shared,
-        Command::Approve {
-            approval_id,
-            decision,
-        },
-    );
-    Ok(())
+    control_reply(submit_control(&shared, &workspace_root, &expect_session, Command::Approve { approval_id, decision })?).await
 }
 
 #[tauri::command]
-fn abort(app: AppHandle, shared: State<'_, Shared>) {
-    request(&app, &shared, Command::Abort);
+async fn abort(shared: State<'_, Shared>, workspace_root: String, expect_session: SessionScope) -> Result<(), String> {
+    control_reply(submit_control(&shared, &workspace_root, &expect_session, Command::Abort)?).await
 }
 
 /// A fresh session; while the one on screen works, in a new engine beside it.
 #[tauri::command]
-fn new_session(shared: State<'_, Shared>, workspace_root: String, session_id: Option<String>) -> Result<(), String> {
+fn new_session(shared: State<'_, Shared>, workspace_root: String, session_id: Option<String>, only_if_idle: Option<bool>) -> Result<(), String> {
     let mut inner = shared.lock();
-    inner.tabs.allow_work()?;
+    inner.sessions.allow_work()?;
     check_session(&inner, &workspace_root, session_id.as_deref())?;
-    if inner.tabs.active().opening_session() {
+    if only_if_idle.unwrap_or(false) && inner.sessions.tabs().active().protects_work() {
+        return Err("Finish the chat’s current work before moving it".into());
+    }
+    if inner.sessions.tabs().active().opening_session() {
         return Err("Wait for the conversation to open".into());
     }
-    match inner.tabs.route_new() {
+    match inner.sessions.tabs().route_new() {
         Route::Spawn => shared.open_tab(&mut inner, None)?,
         Route::Here | Route::Switch(_) | Route::Closing | Route::Elsewhere => {
-            inner.tabs.active_mut().enqueue(Command::NewSession)?;
+            inner.sessions.tabs_mut().active_mut().enqueue(Command::NewSession)?;
         }
     }
     drop(inner);
@@ -2198,42 +2336,41 @@ fn resume_once(
     workspace_root: Option<&str>,
 ) -> Result<bool, String> {
     let mut inner = shared.lock();
+    inner.sessions.allow_work()?;
     if let Some(root) = workspace_root
-        && inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(root)
+        && inner.sessions.root() != Some(root)
     {
         return Err("That search result belongs to a different project".into());
     }
-    let route = inner.tabs.route_resume(session_id);
+    let route = inner.sessions.tabs().route_resume(session_id);
     if matches!(route, Route::Spawn | Route::Here)
-        && let Some(root) = inner.workspace.as_ref().map(|w| w.root.clone())
+        && let Some(root) = inner.sessions.workspace().map(|w| w.root.clone())
     {
         // Show the saved conversation at once: the kept copy now, the engine's read when it comes.
         let cached = inner.previews.begin(&root, session_id);
-        let tab = inner.tabs.active();
+        let tab = inner.sessions.tabs().active();
         if !cached && tab.model.session_messages_supported && matches!(tab.model.connection(), crate::model::Connection::Live { .. }) {
             dispatch(app, tab.engine.as_ref(), vec![Command::SessionMessages(session_id.to_owned())]);
         }
     }
     match route {
         Route::Switch(index) => {
-            if index != inner.tabs.active_index() {
-                inner.tabs.switch(index);
-                dispatch(app, inner.tabs.active().engine.as_ref(), vec![Command::ListSessions]);
+            if index != inner.sessions.tabs().active_index() {
+                inner.sessions.tabs_mut().switch(index);
+                dispatch(app, inner.sessions.tabs().active().engine.as_ref(), vec![Command::ListSessions]);
             }
         }
         Route::Spawn => {
-            shared.open_tab(&mut inner, Some(Command::Resume(session_id.to_owned())))?
+            shared.open_tab(&mut inner, Some(session_id.to_owned()))?
         }
-        Route::Here => inner
-            .tabs
-            .active_mut()
+        Route::Here => inner.sessions.tabs_mut().active_mut()
             .enqueue(Command::Resume(session_id.to_owned()))?,
         Route::Closing => return Ok(false),
         Route::Elsewhere => {
             // Refresh the sidebar so a session released meanwhile opens on the next click.
-            let tab = inner.tabs.active();
+            let tab = inner.sessions.tabs().active();
             dispatch(app, tab.engine.as_ref(), vec![Command::ListSessions]);
-            let root = inner.workspace.as_ref().ok_or("Open a project first")?.root.clone();
+            let root = inner.sessions.workspace().ok_or("Open a project first")?.root.clone();
             drop(inner);
             app.emit_to("main", "attach-session", serde_json::json!({"root":root,"session":session_id})).map_err(|error| error.to_string())?;
             return Ok(true);
@@ -2258,13 +2395,13 @@ async fn delete_sessions(
     }
     let replies = {
         let mut inner = shared.lock();
-        if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root.as_str()) {
+        if inner.sessions.root() != Some(workspace_root.as_str()) {
             return Err("The project changed. Reopen the original project.".into());
         }
-        if let Some(reason) = inner.tabs.delete_refusal(&session_ids) {
+        if let Some(reason) = inner.sessions.tabs().delete_refusal(&session_ids) {
             return Err(reason);
         }
-        let tab = inner.tabs.active_mut();
+        let tab = inner.sessions.tabs_mut().active_mut();
         // Recently Deleted must not forget a recoverable item on dispatch alone. For a
         // trashed session that was reopened elsewhere, don't redirect or switch it here.
         if confirm_removal == Some(true) && tab.model.conversation.session_id().is_some_and(|id| session_ids.iter().any(|s| s == id)) {
@@ -2294,7 +2431,7 @@ fn rename_session(
     title: String,
 ) -> Result<(), String> {
     let mut inner = shared.lock();
-    let tabs = &mut inner.tabs;
+    let tabs = inner.sessions.tabs_mut();
     let index = match tabs.route_resume(&session_id) {
         Route::Switch(index) => index,
         Route::Here | Route::Spawn => tabs.active_index(),
@@ -2330,7 +2467,7 @@ async fn fork_before(
     let launch = {
         let inner = shared.lock();
         check_session(&inner, &workspace_root, Some(&session_id))?;
-        if inner.tabs.active().model.conversation.turn_running() {
+        if inner.sessions.tabs().active().model.conversation.turn_running() {
             return Err("Wait for the turn to finish".into());
         }
         shared
@@ -2385,7 +2522,7 @@ fn fork_session(
     session_id: String,
 ) -> Result<(), String> {
     let inner = shared.lock();
-    let tab = inner.tabs.active();
+    let tab = inner.sessions.tabs().active();
     if tab.model.conversation.turn_running() {
         return Err("Stop the running turn (Esc) before duplicating".into());
     }
@@ -2400,13 +2537,10 @@ fn fork_session(
 /// Export the session on screen to `path`, which must lie in the project folder: Markdown, or a
 /// standalone page when the name ends in `.html`.
 #[tauri::command]
-fn export_session(app: AppHandle, shared: State<'_, Shared>, path: String) -> Result<(), String> {
+fn export_session(shared: State<'_, Shared>, workspace_root: String, expect_session: SessionScope, path: String) -> Result<(), String> {
     let inner = shared.lock();
-    let root = inner
-        .workspace
-        .as_ref()
-        .map(|w| PathBuf::from(&w.root))
-        .ok_or("Open a folder first")?;
+    check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+    let root = PathBuf::from(workspace_root);
     // The dialog may report the folder through a symlink (`/var` and `/private/var` on macOS).
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let chosen = Path::new(&path);
@@ -2420,12 +2554,7 @@ fn export_session(app: AppHandle, shared: State<'_, Shared>, path: String) -> Re
     if relative.is_empty() {
         return Err("Choose a file name".into());
     }
-    dispatch(
-        &app,
-        inner.tabs.active().engine.as_ref(),
-        vec![Command::Export(relative)],
-    );
-    Ok(())
+    inner.sessions.tabs().active().engine.as_ref().ok_or("Dial is not connected")?.enqueue(Command::Export(relative))
 }
 
 /// Undo the last turn of the session on screen, files included. Refusals before the request are
@@ -2435,12 +2564,12 @@ fn export_session(app: AppHandle, shared: State<'_, Shared>, path: String) -> Re
 async fn undo_turn(
     shared: State<'_, Shared>,
     workspace_root: String,
-    session_id: Option<String>,
+    expect_session: SessionScope,
 ) -> Result<serde_json::Value, String> {
     let reply = {
         let inner = shared.lock();
-        check_session(&inner, &workspace_root, session_id.as_deref())?;
-        let tab = inner.tabs.active();
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+        let tab = inner.sessions.tabs().active();
         tab.engine
             .as_ref()
             .ok_or("Dial is not connected")?
@@ -2455,14 +2584,14 @@ async fn steer(
     shared: State<'_, Shared>,
     store: State<'_, crate::types::Store>,
     workspace_root: String,
-    session_id: Option<String>,
+    expect_session: SessionScope,
     text: String,
     type_id: Option<String>,
 ) -> Result<(), String> {
     let reply = {
         let inner = shared.lock();
-        check_session(&inner, &workspace_root, session_id.as_deref())?;
-        let tab = inner.tabs.active();
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+        let tab = inner.sessions.tabs().active();
         let scope = crate::types::type_scope(&store, type_id.as_deref(), tab.model.type_context_supported);
         let command = tab.model.steer(&text, scope)?;
         tab.engine
@@ -2477,49 +2606,60 @@ async fn steer(
 
 /// Send the last unanswered prompt of the session on screen again.
 #[tauri::command]
-fn retry_turn(
+async fn retry_turn(
     shared: State<'_, Shared>,
     identities: State<'_, crate::identities::Store>,
     browser: State<'_, crate::browser::Browser>,
+    workspace_root: String,
+    expect_session: SessionScope,
     identity_id: Option<String>,
     ui_focus: Option<UiFocus>,
 ) -> Result<(), String> {
-    let mut inner = shared.lock();
-    inner.tabs.allow_work()?;
-    inner.last_ui_focus = ui_focus.clone();
-    inner.last_identity_id = identity_id.clone();
-    let tab = inner.tabs.active_mut();
-    if tab.transitioning() {
-        return Err("Wait for the session to finish opening or sending".into());
-    }
-    let mut command = tab.model.retry()?;
-    if let Command::Retry {
-        client_context,
-        identity_context,
-    } = &mut command
-    {
-        if tab.model.client_context_supported {
-            *client_context =
-                build_client_context(tab.model.voice.active(), ui_focus, browser.current());
+    let reply = {
+        let mut inner = shared.lock();
+        inner.sessions.allow_work()?;
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+        let collab_mode = collab::is_active(&inner);
+        let tab = inner.sessions.tabs().active();
+        let mut command = tab.model.retry()?;
+        if let Command::Retry { client_context, identity_context } = &mut command {
+            if tab.model.client_context_supported {
+                *client_context = build_client_context(tab.model.voice.active(), ui_focus.clone(), browser.current());
+            }
+            if tab.model.identity_context_supported {
+                *identity_context = identity_id.as_deref().and_then(|id| identities.build_rpc_context(id));
+            }
         }
-        if tab.model.identity_context_supported {
-            *identity_context = identity_id
-                .as_deref()
-                .and_then(|id| identities.build_rpc_context(id));
-        }
-    }
-    tab.enqueue(command)
+        let (told, reported) = if collab_mode {
+            collab::prepare_active_commands(&mut inner, std::slice::from_mut(&mut command), true)
+        } else {
+            (vec![], vec![])
+        };
+        let reply = inner.sessions.tabs_mut().active_mut().submit_prompt(command)?;
+        inner.last_ui_focus = ui_focus;
+        inner.last_identity_id = identity_id;
+        collab::mark_active_delivered(&mut inner, &told, &reported);
+        reply
+    };
+    rpc_reply(reply, None).await.map(|_| ())
 }
 
 /// Summarize the conversation on screen to free context.
 #[tauri::command]
-fn compact_session(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
-    let inner = shared.lock();
-    inner.tabs.allow_work()?;
-    let tab = inner.tabs.active();
-    let command = tab.model.compact()?;
-    dispatch(&app, tab.engine.as_ref(), vec![command]);
-    Ok(())
+async fn compact_session(
+    shared: State<'_, Shared>,
+    workspace_root: String,
+    expect_session: SessionScope,
+    method: Option<String>,
+    instructions: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let reply = {
+        let mut inner = shared.lock();
+        inner.sessions.allow_work()?;
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+        inner.sessions.tabs_mut().active_mut().submit_compact(method, instructions)?
+    };
+    rpc_reply(reply, Some(Duration::from_secs(600))).await
 }
 
 /// Start voice mode in the session on screen, or talk again while it waits.
@@ -2533,10 +2673,11 @@ fn voice_start(
     ui_focus: Option<UiFocus>,
 ) -> Result<(), String> {
     let mut inner = shared.lock();
-    inner.tabs.allow_work()?;
+    inner.sessions.allow_work()?;
     inner.last_ui_focus = ui_focus.clone();
     inner.last_identity_id = identity_id.clone();
-    let tab = inner.tabs.active_mut();
+    let collab_mode = collab::is_active(&inner);
+    let tab = inner.sessions.tabs_mut().active_mut();
     if tab.transitioning() {
         return Err("Wait for the session to finish opening".into());
     }
@@ -2554,7 +2695,13 @@ fn voice_start(
         tab.model.identity_context_supported,
         &active_identity,
     );
-    dispatch(&app, tab.engine.as_ref(), commands);
+    let (told, reported) = if collab_mode {
+        collab::prepare_active_commands(&mut inner, &mut commands, true)
+    } else {
+        (vec![], vec![])
+    };
+    dispatch(&app, inner.sessions.tabs().active().engine.as_ref(), commands);
+    collab::mark_active_delivered(&mut inner, &told, &reported);
     Ok(())
 }
 
@@ -2571,7 +2718,8 @@ fn voice_tap(
     let mut inner = shared.lock();
     inner.last_ui_focus = ui_focus.clone();
     inner.last_identity_id = identity_id.clone();
-    let tab = inner.tabs.active_mut();
+    let collab_mode = collab::is_active(&inner);
+    let tab = inner.sessions.tabs_mut().active_mut();
     let mut commands: Vec<Command> = tab.model.voice_tap().into_iter().collect();
     let active_identity = || {
         identity_id
@@ -2586,14 +2734,20 @@ fn voice_tap(
         tab.model.identity_context_supported,
         &active_identity,
     );
-    dispatch(&app, tab.engine.as_ref(), commands);
+    let (told, reported) = if collab_mode {
+        collab::prepare_active_commands(&mut inner, &mut commands, false)
+    } else {
+        (vec![], vec![])
+    };
+    dispatch(&app, inner.sessions.tabs().active().engine.as_ref(), commands);
+    collab::mark_active_delivered(&mut inner, &told, &reported);
 }
 
 /// Stop the turn voice mode started, because Dial misheard.
 #[tauri::command]
 fn voice_cancel(app: AppHandle, shared: State<'_, Shared>) {
     let mut inner = shared.lock();
-    let tab = inner.tabs.active_mut();
+    let tab = inner.sessions.tabs_mut().active_mut();
     let command = tab.model.voice_cancel();
     dispatch(&app, tab.engine.as_ref(), command.into_iter().collect());
 }
@@ -2601,7 +2755,7 @@ fn voice_cancel(app: AppHandle, shared: State<'_, Shared>) {
 #[tauri::command]
 fn voice_mute(app: AppHandle, shared: State<'_, Shared>, muted: bool) {
     let mut inner = shared.lock();
-    let tab = inner.tabs.active_mut();
+    let tab = inner.sessions.tabs_mut().active_mut();
     let command = tab.model.voice.mute(muted);
     dispatch(&app, tab.engine.as_ref(), command.into_iter().collect());
 }
@@ -2610,7 +2764,7 @@ fn voice_mute(app: AppHandle, shared: State<'_, Shared>, muted: bool) {
 #[tauri::command]
 fn voice_stop(app: AppHandle, shared: State<'_, Shared>) {
     let mut inner = shared.lock();
-    let tab = inner.tabs.active_mut();
+    let tab = inner.sessions.tabs_mut().active_mut();
     let commands = tab.model.voice.stop();
     dispatch(&app, tab.engine.as_ref(), commands);
 }
@@ -2623,7 +2777,7 @@ fn read_aloud(
     text: Option<String>,
 ) -> Result<(), String> {
     let mut inner = shared.lock();
-    let tab = inner.tabs.active_mut();
+    let tab = inner.sessions.tabs_mut().active_mut();
     let command = tab.model.read_aloud(text)?;
     dispatch(&app, tab.engine.as_ref(), vec![command]);
     Ok(())
@@ -2635,60 +2789,86 @@ fn refresh_sessions(app: AppHandle, shared: State<'_, Shared>) {
 }
 
 #[tauri::command]
-fn discover_models(app: AppHandle, shared: State<'_, Shared>, force: Option<bool>) {
+fn discover_models(app: AppHandle, shared: State<'_, Shared>, force: Option<bool>, workspace_root: Option<String>, expect_session: Option<SessionScope>) -> Result<(), engine::RpcFailure> {
     let mut inner = shared.lock();
-    let tab = inner.tabs.active_mut();
+    if let Some(scope) = expect_session {
+        let root = workspace_root.as_deref().ok_or("Model discovery must name its workspace")?;
+        check_settings_destination(&inner, root, &scope)?;
+    }
+    let tab = inner.sessions.tabs_mut().active_mut();
     let interval = if force.unwrap_or(false) { Duration::ZERO } else { Duration::from_secs(60) };
     if let Some(scan) = tab.model.discover_if_due(Instant::now(), interval) {
         dispatch(&app, tab.engine.as_ref(), vec![scan]);
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn set_model(app: AppHandle, shared: State<'_, Shared>, workspace_root: String, session_id: String, provider: String, model_id: String) -> Result<(), String> {
-    select_model_setting(&app, &shared, &workspace_root, &session_id, Command::SetModel { session_id: session_id.clone(), provider, model_id })
+async fn set_model(shared: State<'_, Shared>, workspace_root: String, expect_session: SessionScope, provider: String, model_id: String, inventory: bool) -> Result<bool, String> {
+    select_model_setting(&shared, &workspace_root, &expect_session, |session_id| Command::SetModel {
+        session_id, provider, model_id, inventory,
+    })?.recv().await.unwrap_or_else(model_edit_unconfirmed)
 }
 
 #[tauri::command]
-fn set_thinking(app: AppHandle, shared: State<'_, Shared>, workspace_root: String, session_id: String, level: String) -> Result<(), String> {
-    select_model_setting(&app, &shared, &workspace_root, &session_id, Command::SetThinking { session_id: session_id.clone(), level })
+async fn set_thinking(shared: State<'_, Shared>, workspace_root: String, expect_session: SessionScope, level: String) -> Result<bool, String> {
+    select_model_setting(&shared, &workspace_root, &expect_session, |session_id| Command::SetThinking { session_id, level })?
+        .recv().await.unwrap_or_else(model_edit_unconfirmed)
 }
 
-fn select_model_setting(app: &AppHandle, shared: &Shared, root: &str, session: &str, command: Command) -> Result<(), String> {
+fn model_edit_unconfirmed() -> Result<bool, String> {
+    Err("Dial disconnected before confirming the model setting".into())
+}
+
+fn select_model_setting(shared: &Shared, root: &str, scope: &SessionScope, build: impl FnOnce(String) -> Command) -> Result<crate::tabs::EditReceipt, String> {
     let mut inner = shared.lock();
-    check_session(&inner, root, Some(session))?;
-    let tab = inner.tabs.active_mut();
+    inner.sessions.allow_work()?;
+    let session_id = scope.session_id.clone().filter(|_| scope.engine_id.is_some())
+        .ok_or("Wait for the conversation to open")?;
+    check_scope(&inner, root, scope).map_err(|error| error.to_string())?;
+    let command = build(session_id);
+    let tab = inner.sessions.tabs_mut().active_mut();
     if tab.engine.is_none() { return Err("Dial is not connected".into()); }
-    if let Some(command) = tab.select_model_setting(command)? {
-        dispatch(app, tab.engine.as_ref(), vec![command]);
+    let (next, receipt) = tab.select_model_setting(command)?;
+    if let Some(command) = next {
+        let _ = tab.dispatch_model_edit(command); // Failure is sent to the waiting caller.
     }
     drop(inner);
     shared.poke();
-    Ok(())
+    Ok(receipt)
 }
 
 #[tauri::command]
-fn set_approval(app: AppHandle, shared: State<'_, Shared>, mode: String) -> Result<(), String> {
+async fn set_approval(shared: State<'_, Shared>, workspace_root: String, expect_session: SessionScope, mode: String) -> Result<(), String> {
     if !APPROVAL_MODES.contains(&mode.as_str()) {
         return Err(format!("Unknown approval mode `{mode}`"));
     }
-    request(&app, &shared, Command::SetApproval(mode));
-    Ok(())
+    control_reply(submit_control(&shared, &workspace_root, &expect_session, Command::SetApproval(mode))?).await
 }
 
-/// The UI shows the open question; acknowledged once, which starts its answer timeout.
+/// Wait for the engine to acknowledge presentation, which starts the answer timeout.
 #[tauri::command]
-fn question_presented(shared: State<'_, Shared>, question_id: String) {
-    let mut inner = shared.lock();
-    let tab = inner.tabs.active_mut();
-    let command = tab.model.present_question(&question_id);
-    // In the preview the acknowledgement has nowhere to go and is not worth a toast.
-    if let (Some(engine), Some(command)) = (tab.engine.as_ref(), command) {
-        engine.send(command);
+async fn question_presented(shared: State<'_, Shared>, workspace_root: String, expect_session: SessionScope, question_id: String) -> Result<(), String> {
+    let receipt = {
+        let mut inner = shared.lock();
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+        let tab = inner.sessions.tabs_mut().active_mut();
+        if matches!(tab.model.connection(), crate::model::Connection::Preview) { return Ok(()); }
+        let question = tab.open_question().filter(|q| q.question_id == question_id).ok_or("That question is no longer open")?;
+        tab.present_question(&question)?
+    };
+    question_presentation_reply(receipt).await
+}
+
+async fn question_presentation_reply(receipt: Option<crate::tabs::PresentationReceipt>) -> Result<(), String> {
+    if let Some(mut receipt) = receipt {
+        receipt.recv().await.ok_or("Dial closed before confirming question presentation")?
+    } else {
+        Ok(())
     }
 }
 
-/// Save pasted (base64, already checked) images as private files and return their paths.
+/// Validate pasted images and save them as private files.
 fn save_pasted_images(inline_images: &[String]) -> Result<Vec<String>, String> {
     if inline_images.is_empty() {
         return Ok(Vec::new());
@@ -2701,28 +2881,31 @@ fn save_pasted_images(inline_images: &[String]) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-fn answer_question(
-    webview: tauri::Webview,
-    app: AppHandle,
+async fn answer_question<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     shared: State<'_, Shared>,
+    workspace_root: String,
+    expect_session: SessionScope,
     question_id: String,
     reply: Reply,
     mut answers: Vec<Answer>,
 ) -> Result<(), String> {
-    if answers.iter().any(|a| !a.images.is_empty() || !a.inline_images.is_empty()) {
-        main_only(&webview, "attach images")?;
+    if webview.label() != "main" && answers.iter().any(|a| !a.images.is_empty() || !a.inline_images.is_empty()) {
+        return Err("Only the app UI can attach images".into());
     }
     // Pasted images go by path, like a prompt's: the engine opens only human-supplied files.
     for answer in &mut answers {
-        attachments::check(&answer.images, &answer.inline_images)?;
+        attachments::check_paths(&answer.images, answer.inline_images.len())?;
         let inline = std::mem::take(&mut answer.inline_images);
         answer.images.extend(save_pasted_images(&inline)?);
     }
-    let inner = shared.lock();
-    let tab = inner.tabs.active();
-    let command = tab.model.answer_question(&question_id, reply, &answers)?;
-    dispatch(&app, tab.engine.as_ref(), vec![command]);
-    Ok(())
+    let receipt = {
+        let inner = shared.lock();
+        check_worker_scope(&inner, &workspace_root, &expect_session).map_err(|error| error.to_string())?;
+        let tab = inner.sessions.tabs().active();
+        tab.submit_answer(tab.model.answer_question(&question_id, reply, &answers)?)?
+    };
+    control_reply(receipt).await
 }
 
 /// `dial share <session>`: an encrypted link to the session's active branch. App UI only.
@@ -2792,7 +2975,7 @@ async fn reload_session(
     let reply = {
         let inner = shared.lock();
         check_session(&inner, &workspace_root, session_id.as_deref())?;
-        let tab = inner.tabs.active();
+        let tab = inner.sessions.tabs().active();
         tab.engine
             .as_ref()
             .ok_or("Dial is not connected")?
@@ -2897,8 +3080,8 @@ async fn terminal_open(
         }).await.map_err(|error| error.to_string())??
     } else { terminal::login_shell(&root) };
     let inner = shared.lock();
-    inner.tabs.allow_work()?;
-    if inner.workspace.as_ref().map(|w| w.root.as_str()) != Some(&workspace_root) {
+    inner.sessions.allow_work()?;
+    if inner.sessions.root() != Some(&workspace_root) {
         return Err("The project changed before the terminal could open".into());
     }
     shared.terminals().open(child, cols, rows, move |event| {
@@ -2925,7 +3108,7 @@ fn terminal_close(shared: State<'_, Shared>, id: u32) {
 fn scheduler_project_opened(app: &AppHandle) {
     let Ok(_start) = starting_service(app) else { return };
     let shared = app.state::<Shared>();
-    let root = shared.lock().workspace.as_ref().map(|w| w.root.clone());
+    let root = shared.lock().sessions.workspace().map(|w| w.root.clone());
     // A registered OS service already holds this project's lease; never start a second one.
     if let Some(root) = root.filter(|root| !crate::scheduler::service::installed(root)) {
         app.state::<crate::scheduler::Scheduler>()
@@ -2970,7 +3153,7 @@ async fn scheduler_service_set(
 }
 
 fn scheduler_root(shared: &Shared, workspace_root: &str) -> Result<(), String> {
-    if shared.lock().workspace.as_ref().map(|w| w.root.as_str()) != Some(workspace_root) {
+    if shared.lock().sessions.root() != Some(workspace_root) {
         return Err("The project changed; open it again to manage its schedules".into());
     }
     Ok(())
@@ -3057,7 +3240,33 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             let store = ctx.app_handle().state::<crate::types::Store>();
             crate::types::custom_page(&store, request.uri().path())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(collab::web::restrict(tauri::generate_handler![
+            collab::collab_status,
+            collab::collab_set,
+            collab::collab_open_chat,
+            collab::collab_reset,
+            collab::collab_remove_note,
+            collab::collab_set_autonomy,
+            collab::collab_research,
+            collab::web::collab_widget_subscribe,
+            collab::web::collab_widget_image,
+            collab::web::collab_widget_drag,
+            collab::web::collab_widget_send,
+            collab::web::collab_widget_expand,
+            collab::web::collab_widget_abort,
+            collab::web::collab_widget_approve,
+            collab::web::collab_widget_answer,
+            collab::web::collab_widget_autonomy,
+            collab::web::collab_widget_research,
+            collab::web::collab_widget_open,
+            collab::web::collab_widget_close,
+            collab::web::collab_widget_voice,
+            collab::web::collab_widget_models,
+            collab::web::collab_widget_choose_model,
+            collab::web::collab_widget_prefs,
+            collab::web::collab_widget_open_url,
+            collab::web::collab_widget_capture,
+            collab::web::collab_widget_cancel_capture,
             crate::boards::board_ports,
             crate::boards::usb::board_usb_devices,
             crate::boards::android::board_android_battery,
@@ -3093,7 +3302,6 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             crate::types::types_remove_item,
             crate::types::types_move_item,
             crate::types::types_set_state,
-            crate::types::types_import_image,
             crate::types::types_import_image_data,
             crate::types::types_open_asset,
             crate::identities::identities_list,
@@ -3120,10 +3328,8 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             crate::identities::identities_remove_doc,
             snapshot,
             set_answer_style,
-            models,
-            settings,
-            save_setting,
-            reset_setting,
+            refresh_settings,
+            write_setting,
             apply_saved_settings,
             apply_model_preset,
             recent_workspaces,
@@ -3283,7 +3489,7 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             scheduler_stop,
             scheduler_service_status,
             scheduler_service_set
-        ])
+        ]))
         .setup(move |app| {
             let (wake_tx, wake_rx) = mpsc::channel();
             app.manage(Notifications::default());
@@ -3304,15 +3510,14 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
                 .map(|dir| dir.join("background-schedules.json"));
             app.manage(Shared {
                 inner: Mutex::new(Inner {
-                    tabs: Tabs::new(Tab::new(Model::default(), None)),
-                    parked: Default::default(),
-                    workspace: None,
+                    sessions: SessionHost::default(),
                     recents,
                     entry_views: EntryViews::default(),
                     previews: crate::session_preview::Previews::new(launcher::app_dir(home.as_deref().map(Path::new))),
                     preview_views: EntryViews::default(),
                     last_ui_focus: None,
                     last_identity_id: None,
+                    collab_chats: Default::default(),
                 }),
                 service_starts: Default::default(),
                 source,
@@ -3388,6 +3593,9 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             if let Some(window) = app.get_window("main") {
                 initial_placement.restore(&window);
             }
+            if let Err(error) = collab::web::install(app) {
+                eprintln!("Could not initialize the Collab widget: {error}");
+            }
             webview.show()?;
             Ok(())
         })
@@ -3396,6 +3604,10 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
         match &event {
             RunEvent::WindowEvent { label, event, .. } if label == "main" => {
                 use tauri::WindowEvent;
+                if matches!(event, WindowEvent::Destroyed) {
+                    collab::stop(app);
+                    collab::web::destroy(app);
+                }
                 if let Some(w) = app.get_window(label) {
                     match event {
                         WindowEvent::CloseRequested { api, .. } => {
@@ -3405,6 +3617,9 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
                         _ => {}
                     }
                 }
+            }
+            RunEvent::WindowEvent { label, event, .. } if label == collab::web::LABEL => {
+                collab::web::window_event(app, event);
             }
             RunEvent::ExitRequested { code, api, .. } => {
                 if let Some(w) = app.get_window("main") {
@@ -3418,6 +3633,7 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
             && let Some(shared) = app.try_state::<Shared>()
         {
             placement.save(placement_file.as_deref());
+            collab::stop(app);
             app.state::<crate::app_runner::AppRunner>().stop_all();
             app.state::<crate::scheduler::Scheduler>().stop_all(true);
             shared.terminals().close_all();
@@ -3428,11 +3644,7 @@ pub fn run(source: Source, workspace: Option<PathBuf>, recents: Recents) -> taur
                 crate::agent_browser::remove_endpoint(file);
             }
             // Shut every engine down gracefully (bounded, in parallel) before the process ends.
-            let empty = Tabs::new(Tab::new(Model::default(), None));
-            let mut inner = shared.lock();
-            let mut tabs = std::mem::replace(&mut inner.tabs, empty).into_tabs();
-            for (_, parked) in inner.parked.drain() { tabs.extend(parked.into_tabs()); }
-            drop(inner);
+            let tabs = shared.lock().sessions.take_workers();
             let closing: Vec<_> = tabs.into_iter()
                 .map(|tab| thread::spawn(move || drop(tab)))
                 .collect();

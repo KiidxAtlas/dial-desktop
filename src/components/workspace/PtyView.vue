@@ -7,7 +7,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { openExternal, showToast, terminalApi, type TerminalTask } from "../../bridge";
-import { appearance } from "../../appearance";
+import { resolvedTheme } from "../../appearance";
 import { terminalPrefs } from "../../terminalPrefs";
 import { addToPrompt, showFile } from "../../workspace";
 import { paneErrorText } from "../../paneErrors";
@@ -138,7 +138,7 @@ function find(backwards = false) {
   notFound.value = !found;
 }
 watch(() => props.active, async active => { if (active) { await nextTick(); resize(); term?.focus(); } });
-watch(() => appearance.theme, () => { if (term) term.options.theme = theme(); });
+watch(resolvedTheme, () => { if (term) term.options.theme = theme(); });
 // Settings › Appearance › Terminal applies to open terminals at once.
 watch(() => terminalPrefs.fontSize, (size) => { if (term) { term.options.fontSize = size; resize(); } });
 watch(() => terminalPrefs.scrollback, (lines) => { if (term) term.options.scrollback = lines; });

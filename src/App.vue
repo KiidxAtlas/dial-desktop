@@ -11,7 +11,7 @@ import { followAgentApp, followAgentBoards, followAgentBrowser, inspectorFloats,
 import { zoomBy } from "./appearance";
 import { startNewSession } from "./commands";
 import { background, hasBackground, restoreImage } from "./backgrounds";
-import { markTurnAborted, syncQueue } from "./queue";
+import { stopTurn, syncQueue } from "./queue";
 import type { OpenSnapshot } from "./types";
 import { sidebarView, type SidebarView } from "./sidebarView";
 import Sidebar from "./components/Sidebar.vue";
@@ -32,6 +32,7 @@ import Palette from "./components/Palette.vue";
 import Shortcuts from "./components/Shortcuts.vue";
 import ImageViewer from "./components/ImageViewer.vue";
 import UpdateBanner from "./components/UpdateBanner.vue";
+import CollabMindStrip from "./components/CollabMindStrip.vue";
 import { startUpdateChecks } from "./updates";
 import TypeView from "./components/types/TypeView.vue";
 import Icon from "./components/Icon.vue";
@@ -396,8 +397,7 @@ function onKey(event: KeyboardEvent) {
     escapeStopsTurn(event.target, !!ui.menu || ui.paletteOpen || ui.shortcutsOpen)
   ) {
     event.preventDefault();
-    markTurnAborted(s);
-    engine.abort();
+    void stopTurn(s);
   }
 }
 
@@ -465,6 +465,12 @@ onBeforeUnmount(() => {
       <Backdrop v-if="showBackdrop" :dimmed="!empty" />
       <TopBar :snap="viewed" />
       <UpdateBanner />
+      <CollabMindStrip
+        v-if="!showingType && viewed.collabSessionId && viewed.sessionId === viewed.collabSessionId && viewed.collabMind"
+        :workspace-root="viewed.workspace.root"
+        :mind="viewed.collabMind"
+        :sessions="viewed.sessions"
+      />
       <div v-if="disconnect" class="disconnect" role="alert">
         <Icon name="shield" :size="15" />
         <span class="disconnect-text">

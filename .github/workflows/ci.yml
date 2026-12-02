@@ -22,17 +22,43 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev xvfb xauth dbus
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri -> target
       - run: npm ci
+      - name: Check compatibility matrix inventory
+        run: node --test scripts/compatibility.test.mjs
       - run: npm run build:web
       - name: Run full JS test suite
         shell: bash
         run: node --test src/*.test.mjs packaging/runtime/*.test.mjs
+      - name: Lint Desktop and its native workspace
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Run full Rust test suite
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --lib
+      - name: Install Chromium for rendered UI tests
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            npx --no-install playwright install --with-deps chromium
+          else
+            npx --no-install playwright install chromium
+          fi
+      - name: Run rendered Desktop UI journeys
+        run: npm run test:ui
+      - name: Run the same journeys in WebKit
+        if: runner.os == 'macOS'
+        env:
+          DIAL_UI_BROWSER: webkit
+        run: |
+          npx --no-install playwright install webkit
+          node --test scripts/ui-regressions.test.mjs
+      - name: Check the release engine contract and archive reader
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --test settings
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} packaging/engine/fetch.test.py
       - name: Check workspace file selection, engine recovery and update guards
         shell: bash
         run: |
@@ -53,12 +79,16 @@ jobs:
             cargo test --locked --manifest-path src-tauri/Cargo.toml --lib "$filter" | tee "$RUNNER_TEMP/dial-test.txt"
             grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/dial-test.txt"
           done
-      - name: Capture the Windows Browser panel through the MCP bridge
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Drive the real Browser panel through MCP
+        shell: bash
         env:
           CARGO_TARGET_DIR: src-tauri/target
         run: |
+          set -euo pipefail
           cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/windows-browser-smoke.py src-tauri/target/debug/dial-desktop.exe
+          case "$RUNNER_OS" in
+            Windows) python scripts/browser-panel-smoke.py src-tauri/target/debug/dial-desktop.exe ;;
+            Linux) xvfb-run -a dbus-run-session -- python3 scripts/browser-panel-smoke.py src-tauri/target/debug/dial-desktop ;;
+            macOS) python3 scripts/browser-panel-smoke.py src-tauri/target/debug/dial-desktop ;;
+            *) echo "Unrecognized runner OS: $RUNNER_OS" >&2; exit 1 ;;
+          esac

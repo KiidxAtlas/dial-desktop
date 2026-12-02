@@ -15,7 +15,7 @@ const usable = computed(() => props.snap.connection.state === "live" || props.sn
 defineExpose({ show: () => { if (usable.value && current.value) open.value = true; } });
 
 function pick(mode: ApprovalMode) {
-  if (mode !== props.snap.approval) engine.setApproval(mode);
+  void engine.setApproval(props.snap, mode);
   open.value = false;
 }
 

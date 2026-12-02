@@ -1,12 +1,11 @@
 // State only the interface owns.
 
 import { reactive, watch } from "vue";
+import { devicePreference } from './devicePreference.ts';
 
 const INSPECTOR_TABS = ["plan", "changes", "activity", "workers", "peers", "files", "terminal", "browser", "app", "boards"] as const;
 export type InspectorTab = (typeof INSPECTOR_TABS)[number];
 export interface LineRange { start: number; end: number }
-
-const LAYOUT_KEY = "dial.layout";
 
 /** The panels' open state that survives a restart. */
 export interface Layout {
@@ -32,14 +31,8 @@ export function parseLayout(raw: string | null): Layout {
   return layout;
 }
 
-function storedLayout(): Layout {
-  try {
-    return parseLayout(localStorage.getItem(LAYOUT_KEY));
-  } catch {
-    return parseLayout(null);
-  }
-}
-const layout = storedLayout();
+const preference = devicePreference('dial.layout', parseLayout);
+const layout = preference.read();
 
 /** Settings pages the desktop draws itself; `""` opens the usual first one. */
 export type SettingsTab =
@@ -118,14 +111,8 @@ export const ui = reactive({
 });
 
 watch(
-  () => [ui.sidebarOpen, ui.inspectorOpen || ui.inspectorParked, ui.inspectorTab, ui.terminalDocked] as const,
-  ([sidebarOpen, inspectorOpen, inspectorTab, terminalDocked]) => {
-    try {
-      localStorage.setItem(LAYOUT_KEY, JSON.stringify({ sidebarOpen, inspectorOpen, inspectorTab, terminalDocked }));
-    } catch {
-      // Storage may be unavailable; the layout still holds for this run.
-    }
-  },
+  () => ({ sidebarOpen: ui.sidebarOpen, inspectorOpen: ui.inspectorOpen || ui.inspectorParked, inspectorTab: ui.inspectorTab, terminalDocked: ui.terminalDocked }),
+  preference.write,
 );
 
 export type MenuItem =
@@ -136,9 +123,10 @@ export type MenuItem =
       hint?: string;
       danger?: boolean;
       disabled?: boolean;
-    } & ({ run: () => void; prompt?: never } | {
+    } & ({ run: () => void; prompt?: never; submenu?: never } | {
       prompt: { label: string; placeholder: string; maxLength: number; confirm: string; submit: (value: string) => void };
-    }))
+      submenu?: never;
+    } | { submenu: MenuItem[]; prompt?: never; run?: never }))
   | { divider: true };
 
 /** Open a menu at the pointer (a right-click) or under `anchor` (a "…" button). */

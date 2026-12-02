@@ -285,6 +285,9 @@ fn rows_report_the_layer_that_sets_them() {
     assert_eq!(row("ui.theme").source.as_deref(), Some("project"));
     // A table is set for the project when any of its leaves is.
     assert_eq!(row("providers").source.as_deref(), Some("project"));
+    assert_eq!(serde_json::to_value(row("providers")).unwrap()["memberSources"], json!({
+        "openai": "global", "local": "project"
+    }));
     // Unset rows, and every row from an engine without layers, have no source.
     assert_eq!(row("ssh").source, None);
     let json = serde_json::to_value(row("ssh")).unwrap();

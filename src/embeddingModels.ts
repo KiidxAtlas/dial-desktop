@@ -2,6 +2,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import { setupApi, snapshot } from "./bridge";
 import { applySaved, engineCall, readable } from "./engineTools";
 import type { RoleModel } from "./imageModels";
+import { inventoryRows, legacyInventoryNotice, requestInventory } from "./roleInventory";
 
 // Mirrors the suggested Ollama models in dial-tools' setup/embeddings.rs. The engine
 // owns the actual installation, endpoint resolution and configuration write.
@@ -16,10 +17,16 @@ export const embeddingCatalog = [
 
 export interface EmbeddingModel extends RoleModel { sources?: string[] }
 
-export async function listEmbeddingModels(refresh = false, root?: string): Promise<EmbeddingModel[]> {
-  const { models } = await engineCall<{ models: EmbeddingModel[] }>(
+export async function discoverEmbeddingModels(refresh = false, root?: string) {
+  const reply = await requestInventory<EmbeddingModel>(root, "embedding", refresh);
+  if (reply?.inventory_version === 1) return { rows: inventoryRows(reply.models, "embedding"), notice: "" };
+  return { rows: await listLegacyEmbeddingModels(refresh, root, reply?.models), notice: legacyInventoryNotice };
+}
+
+export async function listLegacyEmbeddingModels(refresh = false, root?: string, cached?: EmbeddingModel[]): Promise<EmbeddingModel[]> {
+  const models = cached ?? (await engineCall<{ models: EmbeddingModel[] }>(
     "list_models", { purpose: "embedding", ...(refresh ? { refresh: true } : {}) }, root,
-  );
+  )).models;
   // Older engines ignore purpose and send their chat catalog instead.
   if (models.some((m) => typeof m.provider_label !== "string")) {
     throw new Error("Update the Dial engine to discover embedding models.");

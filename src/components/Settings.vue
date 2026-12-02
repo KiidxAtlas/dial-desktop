@@ -4,10 +4,10 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { ask } from "@tauri-apps/plugin-dialog";
 import type { OpenSnapshot, Setting, SettingScope, Snapshot } from "../types";
-import { engine, resetSettingRow, saveSettingRow, settings, settingsPage } from "../bridge";
+import { resetSettingRow, restartForSettings, settings, settingsPage } from "../bridge";
 import { appearance, type Theme } from "../appearance";
 import { notifications, setNotifications } from "../notifications";
-import { restartDone, settingFeedback } from "../settingsFeedback";
+import { settingFeedback, settingOwner } from "../settingsFeedback";
 import { changedCounts, changedTitle, hasSources, resetScope, saveScope } from "../settingScope";
 import { settingMatches } from "../settingSearch";
 import { engineMenu, menuEntry, pairTabs, pairedTab } from "../settingsNav";
@@ -53,8 +53,8 @@ interface PageInfo {
   words?: string;
 }
 
-const PROJECT_ICONS: Record<ProjectTab, IconName> = {
-  usage: "activity",
+type ProjectPage = Exclude<ProjectTab, "usage">;
+const PROJECT_ICONS: Record<ProjectPage, IconName> = {
   memory: "pin",
   skills: "sparkle",
   extensions: "chip",
@@ -67,7 +67,10 @@ const PROJECT_ICONS: Record<ProjectTab, IconName> = {
 const DESKTOP: { title: string; pages: PageInfo[] }[] = [
   {
     title: "",
-    pages: [{ id: "overview", label: "Overview", icon: "gear", about: "The settings most people change, in one place." }],
+    pages: [
+      { id: "overview", label: "Overview", icon: "gear", about: "The settings most people change, in one place." },
+      { id: "usage", label: "Usage & stats", icon: "activity", about: "Plan limits, tokens and cost.", words: "subscription rate limits spending" },
+    ],
   },
   {
     title: "App",
@@ -92,8 +95,8 @@ const DESKTOP: { title: string; pages: PageInfo[] }[] = [
   },
   {
     title: "This project",
-    // Extra folders are shown on the Permissions page: both say what Dial may reach.
-    pages: PROJECT_TABS.filter((t) => t.id !== "folders").map((t) => ({ id: t.id, label: t.label, icon: PROJECT_ICONS[t.id], about: "" })),
+    // Usage has its own entry above; extra folders are shown on the Permissions page.
+    pages: PROJECT_TABS.flatMap((t) => t.id === "usage" || t.id === "folders" ? [] : [{ id: t.id, label: t.label, icon: PROJECT_ICONS[t.id], about: "" }]),
   },
   {
     title: "Connections",
@@ -120,8 +123,7 @@ const ENGINE: Record<string, { label: string; icon: IconName; about: string }> =
 const ENGINE_ORDER = ["Common", "Model", "Safety", "Tools", "Memory", "Learning", "Connections", "Appearance", "Keys", "Advanced", "Experimental"];
 const engineInfo = (tab: string) => ENGINE[tab] ?? { label: tab, icon: "gear" as IconName, about: "" };
 
-const PROJECT_ABOUT: Record<ProjectTab, string> = {
-  usage: "Plan limits, tokens and cost.",
+const PROJECT_ABOUT: Record<ProjectPage, string> = {
   memory: "Facts Dial remembers for this project and for you.",
   skills: "Reusable procedures for bigger tasks.",
   extensions: "MCP servers and other add-ons.",
@@ -130,7 +132,7 @@ const PROJECT_ABOUT: Record<ProjectTab, string> = {
   schedules: "Prompts that run on a timer or on file changes.",
   permissions: "What Dial may do without asking, what it must never do, and folders outside the project it may use.",
 };
-for (const p of DESKTOP[3].pages) p.about = PROJECT_ABOUT[p.id as ProjectTab];
+for (const p of DESKTOP[3].pages) p.about = PROJECT_ABOUT[p.id as ProjectPage];
 
 /** The pages under the one "Models" entry, shown as tabs. */
 const MODEL_PAGES = DESKTOP[2].pages;
@@ -141,7 +143,7 @@ const isModelPage = (id: PageId) => MODEL_PAGES.some((p) => p.id === id);
 const props = defineProps<{ snap: Snapshot }>();
 const project = computed(() => (props.snap.workspace ? (props.snap as OpenSnapshot) : null));
 /** Pages that work without a project. */
-const NO_PROJECT = new Set<PageId>(["overview", "appearance", "notifications", "updates", "health", "providers", "library"]);
+const NO_PROJECT = new Set<PageId>(["overview", "usage", "appearance", "notifications", "updates", "health", "providers", "library"]);
 const groupsShown = computed(() =>
   project.value ? DESKTOP : DESKTOP.map((g) => ({ ...g, pages: g.pages.filter((p) => NO_PROJECT.has(p.id)) })).filter((g) => g.pages.length),
 );
@@ -197,7 +199,6 @@ watch(() => ui.settingsTab, (t) => {
 });
 
 onMounted(() => {
-  if (project.value) settings.load();
   // The page gets focus, not the search box (no ring on open); typing anywhere goes to search.
   sheet.value?.focus();
   ui.settingsTab = "";
@@ -210,8 +211,9 @@ function typeToSearch(event: KeyboardEvent) {
   if (t?.closest("input, textarea, select, [contenteditable='true'], [role='textbox']")) return;
   search.value?.focus();
 }
-// A reconnected engine has a fresh copy.
-watch(live, (now) => now && project.value && settings.load());
+// A different worker may already be live, but its page still needs loading.
+watch([() => project.value?.workspace.root, () => project.value?.engineId, () => project.value?.sessionId, live, () => props.snap.historyLoading],
+  () => { if (project.value && live.value && !props.snap.historyLoading) void settings.load(project.value); }, { immediate: true });
 
 const engineTabs = computed(() => {
   const tabs = page.value?.tabs ?? [];
@@ -351,19 +353,13 @@ const setup = computed(() => {
   };
 });
 
-/** Save one setting, and whatever its chosen option brings along (an image model's endpoint). */
-async function save(s: Setting, value: unknown, where: SettingScope = scope.value, linked?: Record<string, unknown>) {
-  return saveSettingRow(s, value, where, props.snap.turnRunning, linked);
-}
-/** Reset the layer that set the value when the engine says which; else the picked scope. */
-async function reset(s: Setting, where: SettingScope = resetScope(s.source, scope.value)) {
-  return resetSettingRow(s, where, props.snap.turnRunning);
-}
-
 /** The changed list: put every row shown back to its default, after asking. */
 const shownChanged = computed(() => groups.value.flatMap((g) => g.items).filter((s) => (listing.value === "project" ? s.source === "project" : s.modified) && !s.redacted));
 async function resetShown() {
   const list = shownChanged.value;
+  const destination = project.value;
+  if (!destination) return;
+  const resets = list.map(s => ({ s, where: resetScope(s.source, scope.value) }));
   if (!list.length) return;
   const names = list.slice(0, 8).map((s) => `• ${s.label}`).join("\n") + (list.length > 8 ? `\n…and ${list.length - 8} more` : "");
   const where = sourced.value
@@ -373,20 +369,21 @@ async function resetShown() {
     `Reset ${list.length} setting${list.length === 1 ? "" : "s"}?\n\n${names}\n\n${where}`,
     { title: "Reset settings?", kind: "warning", okLabel: "Reset all", cancelLabel: "Cancel" },
   ).catch(() => false);
-  if (ok) for (const s of list) await reset(s);
+  if (ok) for (const { s, where } of resets) {
+    if (!await resetSettingRow(destination, s, where)) break;
+  }
 }
 
 // ── Restart ──────────────────────────────────────────────────────────────────
 
 const restarting = ref(false);
-/** Restart-tagged settings changed since the engine started apply once it restarts. */
+const restartLabels = computed(() => project.value ? [...settingFeedback.restart.get(settingOwner(project.value))?.values() ?? []] : []);
+/** Restart-tagged settings changed since this worker started. */
 async function restartEngine() {
+  if (!project.value) return;
   restarting.value = true;
-  try {
-    if (await engine.reconnect()) restartDone();
-  } finally {
-    restarting.value = false;
-  }
+  try { await restartForSettings(project.value); }
+  finally { restarting.value = false; }
 }
 </script>
 
@@ -486,10 +483,10 @@ async function restartEngine() {
 
       <div ref="body" class="body">
         <!-- Restart-tagged settings changed: they apply once the engine restarts. -->
-        <div v-if="settingFeedback.restart.length && live" class="restart-wrap">
+        <div v-if="restartLabels.length && live" class="restart-wrap">
           <div class="s-banner" role="status">
             <span>
-              {{ settingFeedback.restart.length === 1 ? `“${settingFeedback.restart[0]}” applies` : `${settingFeedback.restart.length} changed settings apply` }}
+              {{ restartLabels.length === 1 ? `“${restartLabels[0]}” applies` : `${restartLabels.length} changed settings apply` }}
               after the engine restarts.<template v-if="snap.turnRunning"> Wait for the running turn to finish.</template>
             </span>
             <button class="btn btn-primary" :disabled="snap.turnRunning || restarting" @click="restartEngine">
@@ -560,9 +557,9 @@ async function restartEngine() {
               v-for="s in g.items"
               :key="`${snap.workspace?.root}:${scope}:${s.key}`"
               :setting="s"
+              v-if="project"
+              :snap="project"
               :page-scope="scope"
-              @save="(value, linked) => save(s, value, scope, linked)"
-              @reset="reset(s)"
             />
           </SGroup>
           <p v-if="!computerHit && !pageHits.length && !groups.length" class="nothing">Nothing matches. Try a shorter word.</p>
@@ -594,9 +591,9 @@ async function restartEngine() {
             <template v-for="s in quick" :key="`${snap.workspace?.root}:${scope}:${s.key}`">
               <SettingRow
                 :setting="s"
+                v-if="project"
+                :snap="project"
                 :page-scope="saveScope(s.source, scope)"
-                @save="(value, linked) => save(s, value, saveScope(s.source, scope), linked)"
-                @reset="reset(s)"
               />
               <SDefaultThinking v-if="s.key === 'model' && live && project"
                 :key="`${s.value}:${all.find(row => row.key === 'provider')?.value}:${s.source}`"
@@ -628,16 +625,19 @@ async function restartEngine() {
               <button v-if="changedTotal" class="btn btn-secondary" @click="toggleListing('changed')">Review</button>
             </SRow>
           </SGroup>
-          <SettingsTransfer v-if="project && page" :snap="project" :rows="all" />
+          <SettingsTransfer v-if="project && page" :key="settingOwner(project)" :snap="project" :rows="all" />
           <p v-if="!project" class="s-note">Engine settings live with a project’s engine. Sign in to a provider, download local models, and check your setup here; open a project to change the rest.</p>
           <p v-else-if="!attention.length" class="s-note overview-end">Nothing needs your attention. Every other setting is in the list on the left.</p>
         </SPage>
 
         <!-- Project pages drawn on SPage themselves. -->
+        <SPage v-else-if="!project && current === 'usage' && desktopPage" :title="desktopPage.label" :description="desktopPage.about">
+          <SGroup><div class="s-empty">Open a project to view plan limits, session tokens, and recorded usage.</div></SGroup>
+        </SPage>
         <RolesPresets v-else-if="project && current === 'roles'" :snap="project" />
         <LoraTraining v-else-if="project && current === 'training'" :key="JSON.stringify([project.workspace.root, project.sessionId, project.connection.state])" :snap="project" @library="go('library')" @settings="go('engine:Learning')" />
         <template v-else-if="project && PROJECT_TABS.some((t) => t.id === current)">
-          <ProjectTools :key="current" :which="current as ProjectTab" :snap="project" />
+          <ProjectTools :key="current" :which="current as ProjectTab" :snap="project" @providers="go('providers')" />
           <ProjectTools v-if="current === 'permissions'" key="folders" which="folders" :snap="project" embedded />
         </template>
 
@@ -702,9 +702,9 @@ async function restartEngine() {
               v-for="s in g.items"
               :key="`${snap.workspace?.root}:${scope}:${s.key}`"
               :setting="s"
+              v-if="project"
+              :snap="project"
               :page-scope="scope"
-              @save="(value, linked) => save(s, value, scope, linked)"
-              @reset="reset(s)"
             />
           </SGroup>
           <p v-if="!groups.length && !rawTables.length" class="nothing">This page has no settings.</p>
@@ -716,9 +716,9 @@ async function restartEngine() {
                 v-for="s in rawTables"
                 :key="`${snap.workspace?.root}:${scope}:${s.key}`"
                 :setting="s"
+                v-if="project"
+                :snap="project"
                 :page-scope="scope"
-                @save="(value, linked) => save(s, value, scope, linked)"
-                @reset="reset(s)"
               />
             </div>
           </details>
@@ -753,8 +753,8 @@ h1 {
 .close {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: var(--control-height);
+  height: var(--control-height);
   border-radius: var(--radius-sm);
   color: var(--text-muted);
 }
@@ -786,7 +786,7 @@ h1 {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 30px;
+  height: var(--control-height);
   margin-bottom: 8px;
   padding: 0 8px 0 10px;
   border-radius: var(--radius-sm);
@@ -856,7 +856,7 @@ h1 {
   display: flex;
   align-items: center;
   gap: 9px;
-  height: 30px;
+  height: var(--control-height);
   padding: 0 10px;
   border-radius: var(--radius-sm);
   font-size: var(--text-base);

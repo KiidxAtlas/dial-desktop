@@ -82,20 +82,17 @@ fn saving_an_image_writes_its_bytes_under_a_matching_name() {
 }
 
 #[test]
-fn attachments_are_checked_before_sending() {
-    assert!(check(&[], &[]).is_ok());
+fn image_paths_and_combined_count_are_checked_before_sending() {
+    assert!(check_paths(&[], 0).is_ok());
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("b.png");
     std::fs::write(&image, b"\x89PNG").unwrap();
     let images = [image.to_string_lossy().into_owned()];
-    assert!(check(&images, &["iVBORw==".into()]).is_ok());
+    assert!(check_paths(&images, MAX_IMAGES - 1).is_ok());
+    assert!(check_paths(&images, MAX_IMAGES).unwrap_err().contains("at most"));
     std::fs::remove_file(&image).unwrap();
-    assert!(check(&images, &[]).is_err());
-    assert!(check(&["/a/b.pdf".into()], &[]).is_err());
-    assert!(check(&[], &["not base64!".into()]).is_err());
-    assert!(check(&[], &[String::new()]).is_err());
-    let many = vec!["x.png".to_owned(); MAX_IMAGES + 1];
-    assert!(check(&many, &[]).unwrap_err().contains("at most"));
+    assert!(check_paths(&images, 0).is_err());
+    assert!(check_paths(&["/a/b.pdf".into()], 0).is_err());
 }
 
 #[test]
@@ -111,13 +108,18 @@ fn desktop_accepts_the_engine_source_size_boundary() {
 }
 
 #[test]
-fn inline_images_have_the_same_size_limit_as_files() {
-    let too_large = STANDARD.encode(vec![0; MAX_IMAGE_BYTES as usize + 1]);
-    assert!(
-        check(&[], &[too_large])
-            .unwrap_err()
-            .contains("at most 64 MiB")
-    );
+fn inline_image_staging_enforces_the_engine_source_size_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("pasted-images");
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(MAX_IMAGE_BYTES as usize + 1, 0);
+    let result = save_pasted(&target, &[STANDARD.encode(&png)]);
+    assert!(matches!(result, Err(ref error) if error.contains("at most 64 MiB")));
+    assert!(!target.exists() || std::fs::read_dir(&target).unwrap().next().is_none());
+
+    png.pop();
+    let paths = save_pasted(&target, &[STANDARD.encode(&png)]).unwrap();
+    assert_eq!(std::fs::metadata(&paths[0]).unwrap().len(), MAX_IMAGE_BYTES);
 }
 
 #[test]
@@ -154,13 +156,17 @@ fn a_large_pasted_image_becomes_a_private_file_with_the_same_bytes() {
 }
 
 #[test]
-fn pasting_nothing_writes_nothing_and_unknown_bytes_are_refused() {
+fn invalid_pasted_batches_leave_no_partial_attachments() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("pasted-images");
     assert!(save_pasted(&target, &[]).unwrap().is_empty());
     assert!(!target.exists());
-    let error = save_pasted(&target, &[STANDARD.encode(b"%PDF-1.7")]).unwrap_err();
+    let png = STANDARD.encode(b"\x89PNG\r\n\x1a\nrest");
+    let error = save_pasted(&target, &[png, STANDARD.encode(b"%PDF-1.7")]).unwrap_err();
     assert!(error.contains("not a PNG"));
+    assert!(save_pasted(&target, &["not base64!".into()]).is_err());
+    assert!(save_pasted(&target, &[String::new()]).is_err());
+    assert!(std::fs::read_dir(&target).unwrap().next().is_none());
 }
 
 #[test]

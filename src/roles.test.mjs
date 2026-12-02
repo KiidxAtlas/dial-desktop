@@ -38,7 +38,8 @@ test('Roles reads embedding and decision choices from the completed shared provi
         if (args.method === 'image_settings') return { ok: false };
         assert.equal(args.method, 'list_models');
         if (refresh) {
-          assert.equal(purpose, 'image');
+          assert.equal(purpose, undefined);
+          assert.equal(args.params.inventory, true);
           scans++;
           await new Promise(resolve => setImmediate(resolve));
           scanned = true;
@@ -56,12 +57,80 @@ test('Roles reads embedding and decision choices from the completed shared provi
       const models = await loadRoleModels(true, root);
       assert.deepEqual(models.listed, [talker]);
       assert.deepEqual(models.forRole, { embedding: expected, image: [painter] });
-      assert.deepEqual(models.decision, { rows: [laya], error: '', notice: '' });
+      assert.deepEqual(models.decision.rows, [laya]);
+      assert.equal(models.decision.error, '');
+      assert.match(models.notice, /legacy model choices/);
       if (error) assert.match(models.embeddingError, error);
       else assert.equal(models.embeddingError, '');
       assert.equal(scans, 1);
     });
   }
+});
+
+test('one versioned inventory projects independent role states, including blocked routes', async t => {
+  const server = await roleFixture(t);
+  const { loadRoleModels, assignListedRole } = await server.ssrLoadModule('/src/roles.ts');
+  const { roleSelectable } = await server.ssrLoadModule('/src/roleInventory.ts');
+  const root = '/fixture/project';
+  const chat = { provider: 'custom', model_id: 'hybrid', label: 'Hybrid', role_readiness: {
+    chat: { state: 'ready' }, decision: { state: 'unverified' },
+  } };
+  const local = { provider: 'mlx', model_id: 'cached.gguf', label: 'Local', role_readiness: {
+    embedding: { state: 'needs_setup' },
+  } };
+  const calls = [];
+  fakeIpc(t, async (command, args) => {
+    assert.equal(command, 'engine_call');
+    calls.push(args);
+    return { inventory_version: 1, models: [chat, local] };
+  });
+  const result = await loadRoleModels(true, root);
+  assert.deepEqual(calls, [{ method: 'list_models', workspaceRoot: root, params: { inventory: true, refresh: true } }]);
+  assert.deepEqual(result.listed, [chat]);
+  assert.deepEqual(result.decision.rows, [chat]);
+  assert.deepEqual(result.forRole, { embedding: [local], image: [] });
+  assert.equal(result.notice, '');
+  assert.equal(roleSelectable(chat, 'chat'), true);
+  assert.equal(roleSelectable(chat, 'decision'), false);
+  assert.equal(roleSelectable(chat, 'embedding'), false);
+  assert.equal(await assignListedRole('embedding', local, root), false);
+  assert.equal(calls.length, 1);
+});
+
+test('Verify confirms the exact route and never assigns; a later opt-in selection is separate', async t => {
+  const server = await roleFixture(t);
+  const { assignListedRole } = await server.ssrLoadModule('/src/roles.ts');
+  const { verifyModelRole, withReadiness } = await server.ssrLoadModule('/src/roleInventory.ts');
+  const { snapshot } = await server.ssrLoadModule('/src/bridge.ts');
+  const root = '/fixture/project';
+  const scope = { sessionId: 'original', engineId: 17 };
+  const row = { provider: 'served', model_id: 'shared', label: 'Shared', role_readiness: { image: { state: 'unverified' }, embedding: { state: 'unverified' } } };
+  const sibling = { ...row, provider: 'other' };
+  t.after(() => { snapshot.value = null; });
+  for (const accept of [false, true]) await t.test(accept ? 'accept' : 'cancel', async s => {
+    snapshot.value = { workspace: { root }, ...scope, connection: { state: 'live' } };
+    const calls = [];
+    const readiness = { state: 'ready', evidence: 'probe', capabilities: { dimension: 768 } };
+    fakeIpc(s, async (command, args) => {
+      calls.push([command, args]);
+      if (command === 'plugin:dialog|message') return accept ? 'Verify' : 'Cancel';
+      if (args.method === 'verify_model_role') return { role: 'embedding', readiness };
+      if (args.method === 'set_role_model') snapshot.value = { ...snapshot.value, engineId: 18 };
+    });
+    const result = await verifyModelRole('embedding', row, root);
+    assert.deepEqual(result, accept ? readiness : null);
+    assert.equal(calls[0][0], 'plugin:dialog|message');
+    assert.match(calls[0][1].message, /compute or provider credits/);
+    assert.deepEqual(calls.slice(1), accept ? [['engine_call', { workspaceRoot: root, expectSession: scope,
+      method: 'verify_model_role', params: { role: 'embedding', provider: 'served', model_id: 'shared' } }]] : []);
+    if (!result) return;
+    const [updated, untouched] = withReadiness([row, sibling], row, 'embedding', result);
+    assert.equal(updated.role_readiness.image, row.role_readiness.image);
+    assert.equal(untouched, sibling);
+    assert.equal(await assignListedRole('embedding', updated, root), true);
+    assert.deepEqual(calls[2], ['engine_call', { workspaceRoot: root, expectSession: scope, method: 'set_role_model',
+      params: { role: 'embedding', provider: 'served', model_id: 'shared', thinking: null, inventory: true } }]);
+  });
 });
 
 test('selecting a served embedding sends only its identity and scopes reload to the original session', async t => {
@@ -107,7 +176,8 @@ test('Unassigned clears the effective scope only and reloads the originating ses
     ['project override over a global role', 'project', true, false, true],
     ['cancelled project clear', 'project', false, false, false],
     ['already changed global assignment', 'global', false, false, false],
-    ['unknown layer', undefined, false, false, false],
+    ['older engine without scope', undefined, true, false, true],
+    ['cancelled clear on an older engine', undefined, false, false, false],
   ]) await t.test(name, async s => {
     const calls = [];
     snapshot.value = { workspace: { root }, ...session };
@@ -120,7 +190,7 @@ test('Unassigned clears the effective scope only and reloads the originating ses
       assert.deepEqual(args.expectSession, session);
       if (command === 'apply_saved_settings') {
         calls.push(['apply']);
-        return;
+        return true;
       }
       assert.equal(command, 'engine_call');
       calls.push([args.method, args.params]);
@@ -132,8 +202,8 @@ test('Unassigned clears the effective scope only and reloads the originating ses
     assert.equal(await unassignRole('embedding', root), saved);
     assert.deepEqual(calls, [
       ['get_settings', { key }],
-      ...(scope === 'project' ? [['confirm']] : []),
-      ...(scope === 'project' && accept ? [['set_setting', { key, scope, value: { provider: 'inherit', model: '' } }]] : []),
+      ...(scope !== 'global' ? [['confirm']] : []),
+      ...(scope !== 'global' && accept ? [['set_setting', { key, scope: 'project', value: { provider: 'inherit', model: '' } }]] : []),
       ...(scope === 'global' ? [['reset_setting', { key, scope }]] : []),
       ...(saved ? [['apply']] : []),
     ]);
@@ -170,8 +240,8 @@ test('older decision listings mark the configured chat fallback without adopting
       assert.match(notice, /Update the Dial engine/);
     }
     assert.deepEqual(calls.filter(([method, params]) => method === 'list_models' && params.refresh), [
-      ['list_models', { purpose: 'decision', refresh: true }],
-      ...(scenario === 'rejected purpose' ? [['list_models', { refresh: true }]] : []),
+      ['list_models', { inventory: true, purpose: 'decision', refresh: true }],
+      ...(scenario === 'rejected purpose' ? [['list_models', { purpose: 'decision', refresh: true }], ['list_models', { refresh: true }]] : []),
     ]);
   });
 });
@@ -191,7 +261,7 @@ test('decision assignment sends a thinking level only for a chat model', async t
     snapshot.value = { workspace: { root }, ...scope };
     fakeIpc(s, async (command, args) => {
       calls.push([command, args]);
-      if (command === 'apply_saved_settings') snapshot.value = null;
+      if (command === 'apply_saved_settings') { snapshot.value = null; return true; }
     });
     const row = { provider, model_id: model, decision_service: service, enabled };
     assert.equal(await assignDecisionModel(row, 'low', root), enabled);

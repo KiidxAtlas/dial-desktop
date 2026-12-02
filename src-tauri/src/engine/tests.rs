@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn settings_replies_only_schedule_apply_for_confirmed_changes() {
+    assert_eq!(settings_change("set_setting", &json!({"saved": true})), Ok(true));
+    assert_eq!(settings_change("set_settings", &json!({"saved": true})), Ok(true));
+    assert_eq!(settings_change("reset_setting", &json!({"removed": true})), Ok(true));
+    assert_eq!(settings_change("reset_setting", &json!({"removed": false})), Ok(false));
+    assert_eq!(settings_change("reset_setting", &json!({"removed": "false"})), Err(unconfirmed_settings_write()));
+    assert_eq!(settings_change("set_setting", &Value::Null), Err(unconfirmed_settings_write()));
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_settings_receipts_follow_the_exact_wire_reply() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("dial");
+    fs::write(&script, r##"#!/bin/sh
+printf '%s\n' '{"event":"ready","session_id":"s1","model":"fixture","supported_protocol_versions":[1],"methods":["get_settings","shutdown"]}'
+IFS= read -r first && IFS= read -r second || exit 1
+printf '%s\n' '{"id":2,"result":{"settings":[]}}' '{"id":1,"result":{"settings":[{"key":"missing_value"}]}}'
+IFS= read -r third || exit 1
+printf '%s\n' '{"id":3,"error":{"code":"busy","message":"Settings unavailable"}}'
+IFS= read -r shutdown
+printf '%s\n' '{"id":4,"result":{}}'
+"##).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut engine = Engine::spawn(Launch::new(&script), Arc::new(|| {}));
+    let wait = Duration::from_secs(5);
+    let older = engine.submit(Command::GetSettings).unwrap();
+    let newer = engine.submit(Command::GetSettings).unwrap();
+    assert_eq!(newer.recv_timeout(wait).unwrap(), Ok(json!(2)));
+    assert_eq!(older.recv_timeout(wait).unwrap(), Err("Dial did not return saved settings".into()));
+    let refused = engine.submit(Command::GetSettings).unwrap().recv_timeout(wait).unwrap();
+    assert_eq!(refused, Err(RpcFailure::Coded { code: "busy".into(), message: "Settings unavailable".into() }));
+    engine.shutdown();
+}
+
+#[test]
 fn commands_map_to_documented_wire_requests() {
     let (purpose, method, params) = Command::Send {
         type_context: None,
@@ -82,8 +119,12 @@ fn commands_map_to_documented_wire_requests() {
         (Purpose::Turn, "retry", json!({}))
     );
     assert_eq!(
-        Command::Compact.request(),
+        Command::Compact { method: None, instructions: None }.request(),
         (Purpose::Compact, "compact", json!({"reason": "manual"}))
+    );
+    assert_eq!(
+        Command::Compact { method: Some("handoff".into()), instructions: Some("Keep decisions".into()) }.request(),
+        (Purpose::Compact, "compact", json!({"reason": "manual", "method": "handoff", "require_method": true, "instructions": "Keep decisions"}))
     );
 
     // The file name picks the export format; the path goes through unchanged.
@@ -173,24 +214,34 @@ fn a_missing_engine_reports_connect_failure_and_wakes_the_ui() {
 }
 
 #[test]
-fn presets_do_not_write_to_a_changed_session_or_continue_after_model_failure() {
-    let main = || Some(PresetModel { provider: "p".into(), model: "m".into(), thinking: Some("high".into()) });
+fn presets_do_not_write_to_a_changed_session_or_split_the_model_and_thinking() {
+    let main = || Some(PresetModel { provider: "mlx".into(), model: "m".into(), thinking: Some("high".into()) });
+    let roles = json!({});
+    let unsupported = apply_preset(&mut |_, _| panic!("no RPC on an unsupported engine"), "target", roles.clone(), main(), false, true);
+    assert!(unsupported.unwrap_err().contains("cannot change"));
+
     let mut calls = Vec::new();
     let changed = apply_preset(&mut |method, _| {
         calls.push(method.to_owned());
         Ok(json!({"session_id":"other"}))
-    }, "target", json!({}), main());
+    }, "target", roles.clone(), main(), true, true);
     assert!(changed.is_err());
     assert_eq!(calls, ["get_session_stats"]);
 
-    calls.clear();
-    let rejected = apply_preset(&mut |method, _| {
-        calls.push(method.to_owned());
-        if method == "set_model" { Err("Unknown model".into()) }
-        else { Ok(json!({"session_id":"target"})) }
-    }, "target", json!({}), main());
-    assert_eq!(rejected, Err("Unknown model".into()));
-    assert_eq!(calls, ["get_session_stats", "set_setting", "apply_settings", "set_model"]);
+    for (main, supported, prepare, expected) in [
+        (main(), true, true, Some(json!({"session_id":"target", "provider":"mlx", "model_id":"m", "level":"high", "prepare_local_model":true}))),
+        (Some(PresetModel { provider: "mlx".into(), model: "m".into(), thinking: None }), true, false,
+            Some(json!({"session_id":"target", "provider":"mlx", "model_id":"m", "level":"default"}))),
+        (None, false, false, None),
+    ] {
+        calls.clear();
+        let next = apply_preset(&mut |method, _| {
+            calls.push(method.to_owned());
+            Ok(json!({"session_id":"target"}))
+        }, "target", roles.clone(), main, supported, prepare).unwrap();
+        assert_eq!(next, expected);
+        assert_eq!(calls, ["get_session_stats", "set_setting", "apply_settings"]);
+    }
 }
 
 #[test]
@@ -292,6 +343,7 @@ fn client_context_serializes_when_present_and_is_omitted_when_empty() {
         type_context: None,
         client_context: Some(ClientContext {
             voice_mode: true,
+            collab_mode: true,
             active_panel: Some("files".into()),
             active_file: Some(ClientFileFocus {
                 path: "src/main.rs".into(),
@@ -312,6 +364,7 @@ fn client_context_serializes_when_present_and_is_omitted_when_empty() {
         params["client_context"],
         json!({
             "voice_mode": true,
+            "collab_mode": true,
             "active_panel": "files",
             "active_file": {
                 "path": "src/main.rs",
@@ -328,6 +381,7 @@ fn client_context_serializes_when_present_and_is_omitted_when_empty() {
     let (_, _, listen_params) = Command::LiveListen {
         client_context: Some(ClientContext {
             voice_mode: true,
+            collab_mode: true,
             active_panel: Some("browser".into()),
             active_file: None,
             browser: Some(ClientBrowserFocus {
@@ -343,6 +397,7 @@ fn client_context_serializes_when_present_and_is_omitted_when_empty() {
         listen_params["client_context"],
         json!({
             "voice_mode": true,
+            "collab_mode": true,
             "active_panel": "browser",
             "browser": {
                 "url": "http://localhost:1420",
@@ -353,6 +408,7 @@ fn client_context_serializes_when_present_and_is_omitted_when_empty() {
     let (_, _, retry_params) = Command::Retry {
         client_context: Some(ClientContext {
             voice_mode: false,
+            collab_mode: false,
             active_panel: Some("changes".into()),
             active_file: None,
             browser: None,
@@ -652,4 +708,110 @@ done
     );
     assert!(state.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
     assert_eq!(tabs.close_idle().len(), 1, "the installer has answered, so the old tab can close");
+}
+
+#[cfg(unix)]
+#[test]
+fn preset_worker_keeps_its_session_until_the_confirmed_model_is_projected() {
+    use crate::{model::Model, tabs::{Route, Tab, Tabs}};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    for outcome in ["success", "rejected", "disconnect"] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("dial");
+        fs::write(&script, r##"#!/bin/sh
+printf '%s\n' '{"event":"ready","session_id":"s1","model":"old","supported_protocol_versions":[1],"methods":["get_session_stats","set_setting","apply_settings","get_settings","set_model_selection","state","shutdown"],"features":{"prepare_local_model":true}}'
+n=0
+model=old
+level=low
+wait_for() {
+  touch "$0.$1"
+  i=0
+  while [ ! -e "$0.$1.go" ] && [ "$i" -lt 500 ]; do sleep .01; i=$((i+1)); done
+}
+while IFS= read -r line; do
+  n=$((n+1))
+  case "$line" in
+    *'"method":"get_session_stats"'*) printf '{"id":%s,"result":{"session_id":"s1"}}\n' "$n" ;;
+    *'"method":"set_setting"'*) printf '{"id":%s,"result":{"saved":true}}\n' "$n" ;;
+    *'"method":"apply_settings"'*) printf '{"id":%s,"result":{}}\n' "$n" ;;
+    *'"method":"get_settings"'*) printf '{"id":%s,"result":{"settings":[]}}\n' "$n" ;;
+    *'"method":"set_model_selection"'*)
+      wait_for preparing
+      case "$(cat "$0.outcome")" in
+        success) model=new; level=high ;;
+        rejected) printf '{"id":%s,"error":{"message":"cannot load new model"}}\n' "$n"; continue ;;
+        disconnect) exit 0 ;;
+      esac
+      printf '{"id":%s,"result":{"provider":"mlx","model_id":"%s","thinking":{"level":"%s"},"local_ready":true}}\n' "$n" "$model" "$level" ;;
+    *'"method":"state"'*)
+      wait_for projecting
+      printf '{"id":%s,"result":{"session_id":"s1","current_model":{"provider":"mlx","model_id":"%s","thinking":{"level":"%s"}}}}\n' "$n" "$model" "$level" ;;
+    *'"method":"shutdown"'*) printf '{"id":%s,"result":{}}\n' "$n"; exit 0 ;;
+  esac
+done
+"##).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(script.with_extension("outcome"), outcome).unwrap();
+        let engine = Engine::spawn(Launch::new(&script), Arc::new(|| {}));
+        let ready = engine.updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(ready, Update::Connected(_)), "{ready:?}");
+        let mut owner = Tab::new(Model::starting(), Some(engine));
+        owner.apply(ready);
+        let reply = owner.apply_preset("s1".into(), json!({}), Some(PresetModel {
+            provider: "mlx".into(), model: "new".into(), thinking: Some("high".into()),
+        })).unwrap();
+        let mut tabs = Tabs::new(owner);
+
+        let await_marker = |marker| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !script.with_extension(marker).exists() {
+                assert!(std::time::Instant::now() < deadline, "missing marker {marker}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        await_marker("preparing");
+        assert!(tabs.active_mut().submit_prompt(Command::Retry { client_context: None, identity_context: None }).is_err());
+        assert!(tabs.active().transitioning());
+        assert_eq!(tabs.route_new(), Route::Spawn);
+        let edit_refused = tabs.active_mut().select_model_setting(Command::SetThinking {
+            session_id: "s1".into(), level: "low".into(),
+        }).is_err();
+        fs::write(script.with_extension("preparing.go"), "").unwrap();
+        assert!(edit_refused, "an independent reasoning edit must not overtake a preset");
+        tabs.open(Tab::new(Model::starting(), None));
+
+        if outcome != "disconnect" {
+            await_marker("projecting");
+            let still_waiting = matches!(reply.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+            let retained = tabs.close_idle().is_empty();
+            fs::write(script.with_extension("projecting.go"), "").unwrap();
+            assert!(still_waiting, "preset replied before its model projection");
+            assert!(retained);
+        }
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let old = tabs.get_mut(0).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let update = old.engine.as_ref().unwrap().updates.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            old.apply(update);
+            if !old.transitioning() && (old.model.current_model.is_some() || outcome == "disconnect") { break; }
+        }
+        let result = reply.recv_timeout(Duration::from_secs(5));
+        match outcome {
+            "success" => assert!(result.unwrap().is_ok()),
+            "rejected" => {
+                let error = result.unwrap().unwrap_err().to_string();
+                assert!(error.contains("Role defaults were saved") && error.contains("cannot load new model"), "{error}");
+            }
+            _ => assert_eq!(result, Err(mpsc::RecvTimeoutError::Disconnected)),
+        }
+        if outcome != "disconnect" {
+            let current = old.model.current_model.as_ref().unwrap();
+            let expected = if outcome == "success" { ("new", Some("high")) } else { ("old", Some("low")) };
+            assert_eq!((current.model_id.as_str(), current.thinking.as_deref()), expected);
+        }
+        assert!(tabs.active().model.current_model.is_none());
+        assert_eq!(tabs.close_idle().len(), 1);
+    }
 }

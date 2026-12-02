@@ -8,8 +8,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { applySaved, engineCall, engineTooOld, readable, type SessionScope } from "./engineTools";
 import { engine, showToast, snapshot } from "./bridge";
-import { listEmbeddingModels } from "./embeddingModels";
+import { listLegacyEmbeddingModels } from "./embeddingModels";
 import { imageChoices, type ImageRoute, type RoleModel } from "./imageModels";
+import { inventoryRows, legacyInventoryNotice, requestInventory, roleSelectable, type ModelRole } from "./roleInventory";
 
 export const ROLES: { id: string; label: string; detail: string; chat: boolean }[] = [
   { id: "small", label: "Small", detail: "Fast background work: compaction, commit messages, scouts", chat: true },
@@ -29,18 +30,19 @@ export interface ListedRoleModel extends RoleModel { thinking_levels: string[]; 
 
 export interface DecisionModel extends ListedRoleModel {
   decision_service?: boolean;
-  setup_hint?: string;
 }
 
 const legacyDecisionNotice = "Update the Dial engine to discover dedicated decision services. Compatible chat models are still listed.";
 
 /** Older engines only expose the canonical chat list; never infer a dedicated backend from it. */
 export async function listDecisionModels(refresh: boolean, root: string, legacyRows?: ListedRoleModel[]): Promise<{ rows: DecisionModel[]; notice: string }> {
+  const inventory = legacyRows === undefined ? await requestInventory<DecisionModel>(root, "decision", refresh) : null;
+  if (inventory?.inventory_version === 1) return { rows: inventoryRows(inventory.models, "decision"), notice: "" };
   const params = refresh ? { refresh: true } : {};
   let ignoredPurpose: ListedRoleModel[] | undefined;
   try {
-    const { models } = await engineCall<{ models: DecisionModel[] }>("list_models", { purpose: "decision", ...params }, root);
-    if (models.every(m => typeof m.provider_label === "string")) return { rows: models, notice: "" };
+    const { models } = inventory ?? await engineCall<{ models: DecisionModel[] }>("list_models", { purpose: "decision", ...params }, root);
+    if (models.every(m => typeof m.provider_label === "string")) return { rows: models, notice: legacyInventoryNotice };
     // Some engines ignore unknown purposes and instead return the chat picker rows.
     ignoredPurpose = models;
   } catch (e) {
@@ -69,13 +71,14 @@ export function assignListedRole(role: "embedding" | "image", model: RoleModel, 
   return saveListedRole(role, model, null, root);
 }
 
-async function saveListedRole(role: "image" | "embedding" | "decision", model: RoleModel, thinking: string | null, root: string) {
-  if (model.enabled === false) return false;
+async function saveListedRole(role: string, model: RoleModel, thinking: string | null, root: string) {
+  if (!roleSelectable(model, readinessRole(role))) return false;
   const snap = snapshot.value;
   if (!snap || snap.workspace?.root !== root) return false;
   const scope = { sessionId: snap.sessionId, engineId: snap.engineId };
   try {
-    await engineCall("set_role_model", { role, provider: model.provider, model_id: model.model_id, thinking }, root, scope);
+    await engineCall("set_role_model", { role, provider: model.provider, model_id: model.model_id, thinking,
+      ...(model.role_readiness !== undefined && { inventory: true }) }, root, scope);
   } catch (error) {
     showToast(engineTooOld(readable(error)) ? "Update the Dial engine to assign discovered role models." : `Could not assign the role: ${readable(error)}`);
     return false;
@@ -93,15 +96,35 @@ async function applyRoleSaved(root: string, scope: SessionScope, snap: NonNullab
   }
 }
 
-/** Refresh providers once (also rechecking image capability), then reuse the scan for other purposes. */
+export function readinessRole(role: string): ModelRole {
+  return role === "image" || role === "embedding" || role === "decision" ? role : "chat";
+}
+
+export async function assignChatRole(role: string, model: ListedRoleModel, thinking: string | null, root: string) {
+  if (!roleSelectable(model, "chat")) return false;
+  return model.role_readiness === undefined
+    ? assignRole(role, model.provider, model.model_id, thinking, root)
+    : saveListedRole(role, model, thinking, root);
+}
+
+/** One provider scan for all roles. Older engines still use their purpose-specific cached listings. */
 export async function loadRoleModels(refresh: boolean, root: string) {
+  const reply = await requestInventory<DecisionModel>(root, undefined, refresh);
+  const inventory = reply?.inventory_version === 1 ? reply.models : null;
+  if (inventory !== null) return {
+    listed: inventory.filter(row => !!row.role_readiness?.chat),
+    decision: { rows: inventory.filter(row => !!row.role_readiness?.decision), notice: "", error: "" },
+    embeddingError: "",
+    forRole: { embedding: inventory.filter(row => !!row.role_readiness?.embedding), image: inventory.filter(row => !!row.role_readiness?.image) },
+    notice: "",
+  };
   const image = (params: Record<string, unknown>) => engineCall<{ models: RoleModel[] }>("list_models", { purpose: "image", ...params }, root);
   const cachedImages = () => image({}).catch(() => ({ models: [] }));
-  const images = refresh ? await image({ refresh: true }).catch(cachedImages) : cachedImages();
+  const images = refresh && !reply ? await image({ refresh: true }).catch(cachedImages) : cachedImages();
   const [imageReply, models, embedding, route] = await Promise.all([
     images,
-    engineCall<{ models: ListedRoleModel[] }>("list_models", undefined, root),
-    listEmbeddingModels(false, root).then(rows => ({ rows, error: "" }), e => ({ rows: [], error: readable(e) })),
+    reply ?? engineCall<{ models: ListedRoleModel[] }>("list_models", undefined, root),
+    listLegacyEmbeddingModels(false, root).then(rows => ({ rows, error: "" }), e => ({ rows: [], error: readable(e) })),
     engineCall<ImageRoute>("image_settings", undefined, root).catch(() => undefined),
   ]);
   const listed = models.models ?? [];
@@ -114,6 +137,7 @@ export async function loadRoleModels(refresh: boolean, root: string) {
     decision,
     embeddingError: embedding.error,
     forRole: { embedding: embedding.rows, image: imageChoices(imageReply.models ?? [], listed, route) },
+    notice: legacyInventoryNotice,
   };
 }
 type Flat = Map<string, unknown>;
@@ -212,10 +236,11 @@ export async function unassignRole(role: string, root = snapshot.value?.workspac
   const key = `model_roles.${role}`;
   try {
     const { scope } = await engineCall<{ scope?: "project" | "global" }>("get_settings", { key }, root, session);
-    if (scope === "project") {
+    if (scope === "project" || scope === undefined) {
+      // Older engines don't report the layer. Never assume global and delete settings for all projects.
       if (!(await ask("Unassign this role in the current project? Its global assignment, if any, will stay in effect in other projects.", { title: "Clear project role", okLabel: "Unassign here" }))) return false;
       // Replace the whole table: inherit masks any global role without leaving old route fields.
-      await engineCall("set_setting", { key, scope, value: { provider: "inherit", model: "" } }, root, session);
+      await engineCall("set_setting", { key, scope: "project", value: { provider: "inherit", model: "" } }, root, session);
     } else if (scope === "global") {
       const { removed } = await engineCall<{ removed: boolean }>("reset_setting", { key, scope }, root, session);
       if (!removed) throw new Error("No global assignment was removed. Check the role and try again.");
@@ -249,9 +274,9 @@ export function renamePreset(preset: Preset, to: string) {
 }
 
 /** Use a preset: its roles everywhere, and its conversation model and level in this session. */
-export async function applyPreset(preset: Preset, workspaceRoot: string, sessionId: string) {
+export async function applyPreset(preset: Preset, workspaceRoot: string, sessionId: string, engineId: number) {
   try {
-    await invoke("apply_model_preset", { workspaceRoot, sessionId, roles: preset.roles, main: preset.main });
+    await invoke("apply_model_preset", { workspaceRoot, expectSession: { sessionId, engineId }, roles: preset.roles, main: preset.main });
     void engine.refreshModels();
     showToast(`Using preset ${preset.name}`);
     return true;

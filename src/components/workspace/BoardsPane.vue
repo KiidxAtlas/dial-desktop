@@ -11,7 +11,7 @@ import '@xterm/xterm/css/xterm.css';
 import { boardSignals, compareCaptures } from '../../boardSignals';
 import { compareUsb, batteryText, filterUsb, usbReport, type UsbItem, type Battery } from '../../usbInventory';
 import { boardDetails, boardName, cleanLog, ENDINGS, hexRows, parseHex, type Board, type Ending } from '../../boardConsole';
-import { appearance } from '../../appearance';
+import { resolvedTheme } from '../../appearance';
 import { terminalPrefs } from '../../terminalPrefs';
 import { addToPrompt } from '../../workspace';
 import Icon from '../Icon.vue';
@@ -201,7 +201,7 @@ function openTerm() {
   fitTerm();
   for (const bytes of early.splice(0)) show(bytes);
 }
-watch(() => appearance.theme, () => { if (term) term.options.theme = theme(); });
+watch(resolvedTheme, () => { if (term) term.options.theme = theme(); });
 watch(() => terminalPrefs.fontSize, size => { if (term) { term.options.fontSize = size; fitTerm(); } });
 function note(text: string) { term?.write(`\r\n\x1b[2m[${text}]\x1b[0m\r\n`); }
 

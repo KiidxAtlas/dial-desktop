@@ -59,6 +59,7 @@ export default defineConfig({
   build: {
     // The UI runs in the OS webview, not a bundled Chromium. Also lower dependency syntax.
     target: ["safari13.1", "es2020"],
+    rollupOptions: { input: { main: "index.html", collab: "collab.html" } },
     chunkSizeWarningLimit: 1500,
   },
 });

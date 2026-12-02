@@ -29,8 +29,7 @@ pub fn model(kind: Preview, workspace: &str) -> Model {
         thinking_settable: true,
         ..CurrentModel::default()
     });
-    model.models = models();
-    model.models_changed = true;
+    model.models = models().into();
     if kind == Preview::Empty {
         model.sessions.retain(|s| s.id != SESSION);
         return model;
@@ -57,10 +56,11 @@ pub fn model(kind: Preview, workspace: &str) -> Model {
         "Now run the limiter tests and push the branch when they pass.",
         0,
     );
-    let conversation = &mut model.conversation;
     let mut feed = |body: Value| {
         let kind = body["event"].as_str().unwrap_or_default().to_owned();
-        conversation.apply_event(&Event { kind, body });
+        model.apply(crate::engine::Update::Message(dial_client::Message::Event(
+            Event { kind, body },
+        )));
     };
     second_turn(&mut feed, kind);
     model
@@ -227,7 +227,8 @@ fn second_turn(feed: &mut impl FnMut(Value), kind: Preview) {
         return;
     }
     feed(
-        json!({"event": "approval", "approval_id": "preview-approval", "tool": "bash", "summary": "git push -u origin feature/rate-limit", "call_id": "c8"}),
+        json!({"event": "approval", "approval_id": "preview-approval", "tool": "bash", "summary": "git push -u origin feature/rate-limit", "call_id": "c8",
+            "approval_preview": {"session": null, "project": null, "unavailableReason": "Destructive or privileged commands ask every time."}}),
     );
 }
 
@@ -332,6 +333,7 @@ fn models() -> Vec<ModelOption> {
         catalog_only: false,
         local_engine: None,
         memory_fit: None,
+        role_readiness: None,
     };
     vec![
         row(

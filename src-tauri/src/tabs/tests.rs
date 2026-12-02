@@ -60,15 +60,20 @@ fn busy_tab_keeps_latest_model_and_effort_until_both_settle() {
         session_id: "one".into(),
         provider: "mlx".into(),
         model_id: "new".into(),
+        inventory: false,
     };
     let thinking = |level: &str| Command::SetThinking {
         session_id: "one".into(),
         level: level.into(),
     };
     let high = thinking("high");
-    for edit in [model.clone(), thinking("low"), high.clone()] {
-        assert_eq!(tabs.active_mut().select_model_setting(edit).unwrap(), None);
-    }
+    let (next, mut model_receipt) = tabs.active_mut().select_model_setting(model.clone()).unwrap();
+    assert_eq!(next, None);
+    let (_, mut discarded) = tabs.active_mut().select_model_setting(thinking("low")).unwrap();
+    let (_, mut effort_receipt) = tabs.active_mut().select_model_setting(high.clone()).unwrap();
+    assert_eq!(discarded.try_recv().unwrap(), Ok(false));
+    assert!(model_receipt.try_recv().is_err());
+    assert!(effort_receipt.try_recv().is_err());
     tabs.open(tab("two", false));
     let reply = |method: &str, n| {
         Update::Message(Message::Response {
@@ -79,27 +84,69 @@ fn busy_tab_keeps_latest_model_and_effort_until_both_settle() {
     };
     assert!(tabs.tabs[0].apply(reply("send", 1)).contains(&model));
     assert!(tabs.close_idle().is_empty());
-    assert_eq!(tabs.tabs[0].apply(reply("set_model", 2)), [high]);
+    tabs.tabs[0].apply(Update::Requested { command: model.clone(), id: request_id(2) });
+    assert!(tabs.tabs[0].apply(reply("set_model", 42)).is_empty());
+    assert!(model_receipt.try_recv().is_err(), "same method is not the same request");
+    assert!(tabs.tabs[0].apply(reply("set_model", 2)).contains(&high));
+    assert_eq!(model_receipt.try_recv().unwrap(), Ok(true));
     assert!(tabs.tabs[0].model.toast.as_deref().unwrap().contains("first prompt"));
     assert!(tabs.active().edits.is_empty() && tabs.active().editing.is_none());
+    tabs.tabs[0].apply(Update::Requested { command: high, id: request_id(3) });
     tabs.tabs[0].apply(reply("set_thinking", 3));
+    assert_eq!(effort_receipt.try_recv().unwrap(), Ok(true));
     assert_eq!(tabs.close_idle().len(), 1);
 }
 
 #[test]
 fn failed_local_selection_can_retry_in_its_original_tab() {
     let mut tab = tab("one", false);
-    let pick = Command::SetModel { session_id: "one".into(), provider: "mlx".into(), model_id: "m.gguf".into() };
+    let pick = Command::SetModel { session_id: "one".into(), provider: "mlx".into(), model_id: "m.gguf".into(), inventory: false };
     tab.model.prepare_local_model_supported = true;
-    assert_eq!(tab.select_model_setting(pick.clone()).unwrap(), Some(pick.clone()));
+    let (next, mut receipt) = tab.select_model_setting(pick.clone()).unwrap();
+    assert_eq!(next, Some(pick.clone()));
     tab.apply(Update::RequestFailed { command: pick.clone(), error: "missing llama-server".into() });
+    assert_eq!(receipt.try_recv().unwrap(), Err("missing llama-server".into()));
     tab.model.toast.take();
     let problem = tab.local_load_failure().unwrap();
     assert_eq!((&*problem.model_id, &*problem.session_id, &*problem.error), ("m.gguf", "one", "missing llama-server"));
     assert!(!tab.transitioning());
-    assert_eq!(tab.select_model_setting(pick.clone()).unwrap(), Some(pick));
+    assert_eq!(tab.select_model_setting(pick.clone()).unwrap().0, Some(pick));
     assert!(tab.local_load_failure().is_none());
     assert_eq!(tab.loading_local_model(), Some("m.gguf"));
+}
+
+#[test]
+fn model_edits_do_not_outlive_the_worker_or_pass_effort_to_the_old_model() {
+    let pick = Command::SetModel { session_id: "one".into(), provider: "remote".into(), model_id: "new".into(), inventory: false };
+    let effort = Command::SetThinking { session_id: "one".into(), level: "high".into() };
+    let mut first = tab("one", false);
+    let (_, mut chosen) = first.select_model_setting(pick.clone()).unwrap();
+    let (next, mut waiting) = first.select_model_setting(effort.clone()).unwrap();
+    assert_eq!(next, None);
+    first.apply(Update::Requested { command: pick.clone(), id: request_id(2) });
+    assert!(!first.apply(Update::Message(Message::Response {
+        id: request_id(2), method: "set_model".into(),
+        result: Err(dial_client::RpcError { code: Some("failed".into()), message: "Model refused".into() }),
+    })).contains(&effort));
+    assert_eq!(chosen.try_recv().unwrap(), Err("Model refused".into()));
+    assert_eq!(waiting.try_recv().unwrap(), Ok(false));
+
+    let mut disconnected = tab("one", true);
+    let (_, mut receipt) = disconnected.select_model_setting(pick.clone()).unwrap();
+    disconnected.apply(Update::Message(Message::Disconnected { outstanding: vec![] }));
+    assert!(receipt.is_closed());
+    assert!(receipt.try_recv().is_err());
+    assert!(!disconnected.transitioning());
+
+    let mut vanished = tab("one", true);
+    let (_, mut receipt) = vanished.select_model_setting(pick.clone()).unwrap();
+    let follow = vanished.apply(Update::Message(Message::Response {
+        id: request_id(1), method: "send".into(), result: Ok(json!({"outcome": "completed"})),
+    }));
+    assert!(follow.contains(&pick));
+    assert!(vanished.dispatch_model_edit(pick).is_ok()); // The awaiting caller owns the error.
+    assert_eq!(receipt.try_recv().unwrap(), Err("Dial is not connected".into()));
+    assert!(!vanished.transitioning());
 }
 
 #[test]
@@ -183,15 +230,25 @@ fn a_busy_tab_keeps_working_while_another_session_opens() {
 }
 
 #[test]
+fn a_disconnected_background_turn_is_not_reported_as_finished() {
+    let mut tabs = Tabs::new(tab("s1", true));
+    tabs.open(tab("s2", false));
+    let before = tabs.busy_states();
+    tabs.get_mut(0).unwrap().apply(Update::Message(Message::Disconnected { outstanding: vec![] }));
+    let news = tabs.background_news(&before);
+    assert!(news.iter().any(|message| message.contains("lost its engine connection")), "{news:?}");
+    assert!(!news.iter().any(|message| message.contains("finished")), "{news:?}");
+    assert!(!tabs.activity()["s1"].running);
+}
+
+#[test]
 fn saved_settings_wait_for_their_own_turn_not_another_session() {
     let mut tabs = Tabs::new(tab("first", true));
-    assert_eq!(
-        tabs.active_mut().saved_settings(),
-        vec![Command::GetSettings]
-    );
+    assert!(tabs.active_mut().apply(Update::SettingsWritten { changed: false }).is_empty());
+    assert_eq!(tabs.active_mut().apply(Update::SettingsWritten { changed: true }), vec![Command::GetSettings]);
     tabs.open(tab("second", false));
     assert_eq!(
-        tabs.active_mut().saved_settings(),
+        tabs.active_mut().apply(Update::SettingsWritten { changed: true }),
         vec![Command::GetSettings, Command::ApplySettings]
     );
     let first = tabs.get_mut(0).unwrap();
@@ -201,6 +258,33 @@ fn saved_settings_wait_for_their_own_turn_not_another_session() {
         result: Ok(json!({"outcome":"completed"})),
     }));
     assert_eq!(follow, vec![Command::ListSessions, Command::ApplySettings]);
+}
+
+#[test]
+fn a_background_engine_stays_alive_for_its_settings_write_and_apply() {
+    let mut tabs = Tabs::new(tab("first", false));
+    tabs.active_mut().settings_writes = 1;
+    assert_eq!(tabs.route_new(), Route::Spawn);
+    assert_eq!(tabs.route_resume("third"), Route::Spawn);
+    tabs.open(tab("second", false));
+    assert!(tabs.close_idle().is_empty());
+    let first = tabs.get_mut(0).unwrap();
+    assert_eq!(first.apply(Update::SettingsWritten { changed: true }), vec![Command::GetSettings, Command::ApplySettings]);
+    assert!(first.protects_work());
+    first.apply(Update::RequestFailed { command: Command::ApplySettings, error: "not applied".into() });
+    assert_eq!(tabs.close_idle().len(), 1);
+    assert_eq!(tabs.route_new(), Route::Here);
+}
+
+#[test]
+fn disconnect_releases_writes_and_deferred_settings_apply() {
+    let mut tab = tab("first", true);
+    tab.settings_writes = 2;
+    assert_eq!(tab.apply(Update::SettingsWritten { changed: true }), vec![Command::GetSettings]);
+    assert!(tab.model.applying_saved_settings());
+    tab.apply(Update::Message(Message::Disconnected { outstanding: Vec::new() }));
+    assert_eq!(tab.settings_writes, 0);
+    assert!(!tab.model.applying_saved_settings());
 }
 
 #[test]
@@ -284,7 +368,6 @@ fn switching_back_leaves_the_idle_tab_to_close() {
     let mut tabs = Tabs::new(tab("s1", true));
     tabs.open(tab("s2", false));
     tabs.switch(0);
-    assert!(tabs.active().model.models_changed);
     assert_eq!(tabs.close_idle().len(), 1);
     assert_eq!(tabs.active().model.conversation.session_id(), Some("s1"));
     assert_eq!(tabs.active_index(), 0);
@@ -425,6 +508,72 @@ fn reconnect_keeps_its_target_after_a_failed_engine_start() {
 }
 
 #[test]
+fn reconnect_retries_the_interrupted_resume_not_the_previous_session() {
+    for end in [
+        Update::ConnectFailed("engine unavailable".into()),
+        Update::Message(Message::Disconnected { outstanding: vec![] }),
+    ] {
+        let mut tab = tab("previous", false);
+        tab.opening = Some(("wanted".into(), Some(request_id(2))));
+
+        tab.apply(end);
+
+        assert!(!tab.protects_work(), "a dead engine cannot finish the resume");
+        assert_eq!(tab.reconnect_target(), Some("wanted"));
+    }
+}
+
+#[test]
+fn a_scoped_reconnect_only_confirms_the_exact_replacement_session() {
+    for (reply_session, active, code) in [
+        (Some("wanted"), "wanted", None),
+        (Some("copy"), "copy", None),
+        (Some("wanted"), "blank", None),
+        (None, "blank", Some("busy")),
+    ] {
+        let wanted = "wanted";
+        let mut tabs = Tabs::new(tab("other", false));
+        let mut replacement = tab("blank", false);
+        let reply = replacement.confirm_reconnect();
+        replacement.opening = Some((wanted.into(), Some(request_id(2))));
+        tabs.add_background(replacement);
+        assert_eq!(tabs.route_resume(wanted), Route::Switch(1));
+        assert!(tabs.close_idle().is_empty());
+
+        let replacement = tabs.get_mut(1).unwrap();
+        replacement.apply(Update::Message(Message::Event(Event {
+            kind: "active_session".into(), body: json!({"session_id":active}),
+        })));
+        replacement.apply(Update::Message(Message::Response {
+            id: request_id(3), method: "resume".into(), result: Ok(json!({"session_id":wanted})),
+        }));
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+        replacement.apply(Update::Message(Message::Response {
+            id: request_id(2), method: "resume".into(),
+            result: if let Some(code) = code {
+                Err(dial_client::RpcError { code: Some(code.into()), message: "Unavailable".into() })
+            } else {
+                Ok(json!({"session_id":reply_session}))
+            },
+        }));
+        assert_eq!(reply.try_recv().unwrap().is_ok(), reply_session == Some(wanted) && active == wanted);
+        assert!(replacement.take_busy_refusal().is_none(), "do not retry a confirmed restart on a different worker");
+        assert_eq!(tabs.active().session(), Some("other"));
+    }
+}
+
+#[test]
+fn replacement_disconnect_reports_failure_without_losing_its_target() {
+    let mut replacement = tab("blank", false);
+    let reply = replacement.confirm_reconnect();
+    replacement.opening = Some(("wanted".into(), None));
+    replacement.apply(Update::Message(Message::Disconnected { outstanding: vec![] }));
+    assert!(reply.try_recv().unwrap().unwrap_err().contains("disconnected"));
+    assert!(!replacement.protects_work());
+    assert_eq!(replacement.reconnect_target(), Some("wanted"));
+}
+
+#[test]
 fn model_removal_is_refused_while_background_work_is_running() {
     let mut tabs = Tabs::new(tab("working", true));
     tabs.open(tab("foreground", false));
@@ -436,32 +585,6 @@ fn model_removal_is_refused_while_background_work_is_running() {
         ..Default::default()
     });
     assert!(tabs.check_model_removal("selected").is_err());
-}
-
-#[test]
-fn restart_reservation_rechecks_terminals_and_all_tabs_before_blocking_work() {
-    use RestartDecision::*;
-    let mut tabs = Tabs::new(tab("running", true));
-    tabs.open(tab("idle", false));
-    assert_eq!(tabs.reserve_restart(vec![], &[]), Ok(Busy));
-    finish(&mut tabs.tabs[0].model);
-    // Queued before an engine request ID (or session id in the first place) exists.
-    let mut queued = Tab::new(Model::starting(), None);
-    queued.turn_queued = true;
-    tabs.add_background(queued);
-    assert_eq!(tabs.reserve_restart(vec![], &[]), Ok(Busy));
-    tabs.tabs.last_mut().unwrap().turn_queued = false;
-    assert_eq!(tabs.reserve_restart(vec![1], &[]), Ok(ConfirmTerminals { ids: vec![1] }));
-    assert_eq!(tabs.reserve_restart(vec![2], &[1]), Ok(ConfirmTerminals { ids: vec![2] }));
-    tabs.active_mut().model.voice.start(None);
-    assert_eq!(tabs.reserve_restart(vec![2], &[2]), Ok(Busy));
-    tabs.active_mut().model.voice.stop();
-    assert_eq!(tabs.reserve_restart(vec![2], &[2]), Ok(Busy));
-    tabs.active_mut().model.voice.stopped();
-    assert_eq!(tabs.reserve_restart(vec![2], &[2]), Ok(Reserved));
-    assert!(tabs.allow_work().is_err());
-    tabs.release_restart();
-    assert!(tabs.allow_work().is_ok());
 }
 
 #[test]
@@ -480,6 +603,22 @@ fn busy_refusal_to_open_a_session_is_handed_to_a_second_engine() {
     assert!(!tab.opening_session());
     assert_eq!(tab.take_busy_refusal().as_deref(), Some("two"));
     assert_eq!(tab.take_busy_refusal(), None);
+}
+
+#[test]
+fn a_busy_fallback_explains_the_refusal_without_requesting_another_worker() {
+    let mut tab = tab("one", false);
+    tab.resume_fallback = true;
+    tab.opening = Some(("two".into(), None));
+    tab.apply(Update::Requested { command: Command::Resume("two".into()), id: request_id(7) });
+    tab.apply(Update::Message(Message::Response {
+        id: request_id(7),
+        method: "resume".into(),
+        result: Err(dial_client::RpcError { code: Some("busy".into()), message: "journal locked".into() }),
+    }));
+    assert!(!tab.opening_session());
+    assert_eq!(tab.take_busy_refusal(), None);
+    assert!(tab.model.toast.as_deref().is_some_and(|text| text.contains("journal locked")));
 }
 
 #[test]
@@ -511,5 +650,86 @@ fn a_scoped_call_reaches_only_the_session_shown_with_no_switch_queued() {
             allowed,
             "expected {expected:?}, switch queued {switch_queued}"
         );
+    }
+}
+
+fn show_question(tab: &mut Tab, seq: u64, generation: u64) -> QuestionRef {
+    tab.apply(Update::Message(Message::Event(Event {
+        kind: "question".into(),
+        body: json!({"seq": seq, "request": {
+            "question_id": "q1", "generation": generation, "session_id":"s1",
+            "questions":[{"id":"a", "question":"Remote?"}]
+        }}),
+    })));
+    tab.open_question().unwrap()
+}
+
+fn reply_to_presentation(tab: &mut Tab, id: u64, value: serde_json::Value) {
+    tab.apply(Update::Message(Message::Response {
+        id: request_id(id), method: "question_presented".into(), result: Ok(value),
+    }));
+}
+
+#[test]
+fn questions_are_acknowledged_once_then_answered() {
+    let mut tab = tab("s1", false);
+    let question = show_question(&mut tab, 2, 1);
+    let answer = || Command::AnswerQuestion { question: question.clone(), kind: "cancel".into(), results: vec![] };
+    let locked = "Dial has not acknowledged this question's presentation";
+    assert_eq!(tab.submit_answer(answer()).unwrap_err(), locked);
+    assert_eq!(tab.present_question(&question).unwrap_err(), "Dial is not connected");
+
+    let (sender, mut first) = tauri::async_runtime::channel(1);
+    tab.presentation = Some(Presentation::Pending { question: question.clone(), request: None, waiters: vec![sender] });
+    let mut second = tab.present_question(&question).unwrap().unwrap();
+    assert_eq!(tab.submit_answer(answer()).unwrap_err(), locked, "enqueue alone must not unlock answers");
+    tab.apply(Update::Requested { command: Command::QuestionPresented(question.clone()), id: request_id(10) });
+    reply_to_presentation(&mut tab, 9, json!({"presented":true}));
+    assert_eq!(tab.submit_answer(answer()).unwrap_err(), locked);
+    assert!(first.try_recv().is_err());
+    reply_to_presentation(&mut tab, 10, json!({"presented":true}));
+    assert_eq!(first.try_recv().unwrap(), Ok(()));
+    assert_eq!(second.try_recv().unwrap(), Ok(()));
+    assert!(tab.present_question(&question).unwrap().is_none());
+    assert_eq!(tab.submit_answer(answer()).unwrap_err(), "Dial is not connected", "a confirmed answer reaches submission");
+    let replacement = show_question(&mut tab, 3, 2);
+    assert!(tab.submit_answer(answer()).is_err());
+    assert_eq!(tab.submit_answer(Command::AnswerQuestion { question: replacement, kind: "cancel".into(), results: vec![] }).unwrap_err(), locked);
+}
+
+#[test]
+fn a_late_presentation_cannot_unlock_a_replacement_question() {
+    let mut tab = tab("s1", false);
+    let old = show_question(&mut tab, 2, 1);
+    let (sender, mut old_receipt) = tauri::async_runtime::channel(1);
+    tab.presentation = Some(Presentation::Pending { question: old, request: Some(request_id(3)), waiters: vec![sender] });
+    let current = show_question(&mut tab, 3, 2);
+    assert_eq!(old_receipt.try_recv().unwrap(), Err("That question is no longer open".into()));
+    let (sender, mut receipt) = tauri::async_runtime::channel(1);
+    tab.presentation = Some(Presentation::Pending { question: current, request: Some(request_id(4)), waiters: vec![sender] });
+    reply_to_presentation(&mut tab, 3, json!({"presented":true}));
+    assert!(receipt.try_recv().is_err());
+    reply_to_presentation(&mut tab, 4, json!({"presented":"true"}));
+    assert_eq!(receipt.try_recv().unwrap(), Err("Dial did not confirm question presentation".into()));
+    assert!(tab.presentation.is_none());
+}
+
+#[test]
+fn closing_or_disconnecting_settles_pending_question_presentation() {
+    for update in [
+        Update::Message(Message::Event(Event {
+            kind: "question_closed".into(), body: json!({"seq":3, "question_id":"q1", "outcome":"cancelled"}),
+        })),
+        Update::Message(Message::Disconnected { outstanding: vec![] }),
+    ] {
+        let mut tab = tab("s1", false);
+        let question = show_question(&mut tab, 2, 1);
+        let (sender, mut receipt) = tauri::async_runtime::channel(1);
+        tab.presentation = Some(Presentation::Pending { question, request: Some(request_id(4)), waiters: vec![sender] });
+        tab.apply(update);
+        assert!(receipt.try_recv().unwrap().is_err());
+        assert!(tab.presentation.is_none());
+        reply_to_presentation(&mut tab, 4, json!({"presented":true}));
+        assert!(tab.presentation.is_none());
     }
 }
