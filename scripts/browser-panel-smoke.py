@@ -1,4 +1,4 @@
-"""Open a local fixture and capture the actual WebView2 panel through Desktop's stdio MCP."""
+"""Drive the real Desktop Browser panel through stdio MCP against a local fixture."""
 
 import base64
 import functools
@@ -16,23 +16,40 @@ import time
 
 
 def smoke(exe, root):
-    project = root / 'project'
+    project = root / 'project \u65e5\u672c\u8a9e'
+    unrelated = root / 'other project'
     project.mkdir()
+    unrelated.mkdir()
     (project / 'index.html').write_text('''<!doctype html><title>Panel fixture</title>
         <form onsubmit="event.preventDefault(); window.submitted = true">
         <input id="entry" onkeydown="if(event.key==='x') event.preventDefault()">
         <select id="choice"><option>First</option><option disabled>Skip</option><option>Last</option></select>
         <button>Smoke button</button></form>''')
     (project / 'second.html').write_text('<!doctype html><title>Second fixture</title><h1>Second page</h1>')
-    env = {**os.environ, 'APPDATA': str(root / 'roaming'), 'LOCALAPPDATA': str(root / 'local'),
+    env = {**os.environ, 'HOME': str(root / 'home'), 'USERPROFILE': str(root / 'home'),
+           'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_DATA_HOME': str(root / 'data'),
+           'XDG_CACHE_HOME': str(root / 'cache'), 'DIAL_HOME': str(root / 'dial'),
+           'APPDATA': str(root / 'roaming'), 'LOCALAPPDATA': str(root / 'local'),
            'WEBVIEW2_USER_DATA_FOLDER': str(root / 'webview')}
+    Path(env['HOME']).mkdir()
 
-    def rpc(method, **params):
+    def rpc(method, *, cwd=project, **params):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
-        reply = subprocess.run([exe, '--browser-mcp'], cwd=project, env=env, text=True,
+        reply = subprocess.run([exe, '--browser-mcp'], cwd=cwd, env=env, encoding='utf-8',
                                input=json.dumps(request) + '\n', stdout=subprocess.PIPE,
                                timeout=45, check=True)
-        return json.loads(reply.stdout)['result']
+        envelope = json.loads(reply.stdout)
+        assert envelope['id'] == request['id'], envelope
+        return envelope['result']
+
+    def assert_unavailable(cwd):
+        assert rpc('tools/list', cwd=cwd)['tools'] == []
+        result = rpc('tools/call', cwd=cwd, name='browser_tab', arguments={'action': 'list'})
+        assert result['isError'], result
+        assert all(part['type'] == 'text' for part in result['content']), result
+
+    assert rpc('initialize')['serverInfo']['name'] == 'dial-desktop'
+    assert_unavailable(project)
 
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(project))
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
@@ -52,6 +69,7 @@ def smoke(exe, root):
                 time.sleep(0.5)
             else:
                 raise RuntimeError('Browser panel did not load the local fixture')
+            assert_unavailable(unrelated)
             def call(name, **args):
                 result = rpc('tools/call', name=name, arguments=args)
                 assert not result['isError'], result['content'][0]['text']
@@ -81,18 +99,25 @@ def smoke(exe, root):
             assert 'no native default' in call('browser_press', key='Escape')
             assert rpc('tools/call', name='browser_press', arguments={'key': 'Ctrl+L'})['isError']
             reply = rpc('tools/call', name='browser_screenshot', arguments={})
-            assert not reply['isError'], reply['content'][0]['text']
-            image, = [part for part in reply['content'] if part['type'] == 'image']
-            assert image['mimeType'] == 'image/png'
-            png = base64.b64decode(image['data'], validate=True)
-            assert len(png) <= 5 * 1024 * 1024
-            assert png[:16] == b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
-            assert min(struct.unpack('>II', png[16:24])) > 1
-            assert png.endswith(b'IEND\xaeB`\x82')
+            if sys.platform == 'linux':
+                assert reply['isError'], 'Linux unexpectedly reported a successful panel capture'
+                assert all(part['type'] == 'text' for part in reply['content'])
+                assert 'available on macOS and Windows' in reply['content'][0]['text'], reply
+            else:
+                assert not reply['isError'], reply['content'][0]['text']
+                image, = [part for part in reply['content'] if part['type'] == 'image']
+                assert image['mimeType'] == 'image/png'
+                png = base64.b64decode(image['data'], validate=True)
+                assert len(png) <= 5 * 1024 * 1024
+                assert png[:16] == b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+                assert min(struct.unpack('>II', png[16:24])) > 1
+                assert png.endswith(b'IEND\xaeB`\x82')
         finally:
             app.kill()
             app.wait(timeout=10)
             server.shutdown()
+    assert_unavailable(project)
+    print(f'Browser panel interaction, capture contract and workspace isolation passed on {sys.platform}')
 
 
 if __name__ == '__main__':

@@ -22,7 +22,8 @@ test('essential platform risks have entries on every applicable target', () => {
     'create-workspace': ['desktop'], 'create-artifact': ['desktop'], 'edit-review-undo': ['desktop', 'cli'],
     'settings-receipts': ['desktop'], 'question-receipts': ['desktop'], 'companion-lifecycle': ['desktop'],
     'computer-input': ['cli'], 'computer-window-capture': ['cli'], 'browser-engine': ['cli'],
-    'browser-panel-capture': ['desktop'], 'monitor-watch': ['cli'], 'monitor-pid': ['cli'],
+    'browser-panel-interaction': ['desktop'], 'browser-panel-capture': ['desktop'],
+    'monitor-watch': ['cli'], 'monitor-pid': ['cli'],
     'shell-lifecycle': ['desktop', 'cli'], 'session-recovery': ['desktop', 'cli'], 'app-guest': ['desktop'],
     'release-install-upgrade': ['desktop', 'cli'],
   })) {
