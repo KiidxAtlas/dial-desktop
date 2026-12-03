@@ -58,6 +58,8 @@ pub struct Voice {
     transcribed: bool,
     /// The reply to the current utterance finished being read aloud.
     spoke: bool,
+    /// A hands-free `live_listen` was queued after a silent pause and not yet requested.
+    relisten: bool,
 }
 
 impl Voice {
@@ -71,6 +73,25 @@ impl Voice {
 
     pub fn stopped(&mut self) {
         self.stopping = false;
+    }
+
+    /// Paused with nothing wrong but silence (or a stopped recording), so a caller that keeps
+    /// voice on hands-free may listen again. Setup and repeated-noise pauses wait for the user.
+    pub fn may_listen_again(&self) -> bool {
+        self.phase == Phase::Paused
+            && self.listen.is_none()
+            && !self.stopping
+            && !self.relisten
+            && self.problem.as_deref().is_none_or(|problem| problem == NOT_CAUGHT)
+    }
+
+    /// Listen again after a silent pause, for a caller that keeps voice on hands-free.
+    pub fn listen_again(&mut self) -> Option<Command> {
+        self.may_listen_again().then(|| {
+            self.relisten = true;
+            self.problem = None;
+            Command::LiveListen { client_context: None, identity_context: None }
+        })
     }
 
     /// Start voice mode, or talk again while paused. `instructions` go to `live_start`.
@@ -154,6 +175,7 @@ impl Voice {
     pub fn requested(&mut self, command: &Command, id: RequestId) {
         if matches!(command, Command::LiveListen { .. }) {
             self.listen = Some(id);
+            self.relisten = false;
             self.transcribed = false;
             self.spoke = false;
             if self.active() {
@@ -185,6 +207,7 @@ impl Voice {
 
     /// No request ID was assigned, so no `live_listen` response will settle the mic.
     pub fn listen_not_sent(&mut self, error: &str) {
+        self.relisten = false;
         if self.active() && self.listen.is_none() {
             self.phase = Phase::Paused;
             self.problem = Some(hint(error));
@@ -284,6 +307,8 @@ impl Voice {
     }
 }
 
+const NOT_CAUGHT: &str = "Didn't catch that. Tap to talk again";
+
 /// A recording failure as the next thing to try.
 fn hint(error: &str) -> String {
     let lower = error.to_lowercase();
@@ -293,7 +318,7 @@ fn hint(error: &str) -> String {
         || lower.contains("too short")
         || lower.contains("no text")
     {
-        "Didn't catch that. Tap to talk again".into()
+        NOT_CAUGHT.into()
     } else if lower.contains("no microphone audio") || lower.contains("permission") {
         "No microphone audio. Check the input device and Dial's microphone permission".into()
     } else if needs_setup(&lower) {

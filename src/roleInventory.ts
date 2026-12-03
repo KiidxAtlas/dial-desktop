@@ -2,6 +2,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import { snapshot } from "./bridge";
 import { engineCall, engineTooOld, readable } from "./engineTools";
 import type { ImageModelsChecked, RoleModel } from "./imageModels";
+import { modelRowName } from "./modelName.ts";
 
 export type ModelRole = "chat" | "image" | "embedding" | "decision";
 export interface Readiness {
@@ -29,11 +30,36 @@ export function inventoryRows<T extends RoleModel>(rows: T[], role: ModelRole): 
 export function roleSelectable(row: RoleModel, role: ModelRole): boolean {
   return row.role_readiness === undefined ? row.enabled !== false : row.role_readiness[role]?.state === "ready";
 }
+/**
+ * Whether a role picker offers this row: compatible with the role and reachable now (downloaded,
+ * installed, or on a configured provider). Routes that need setup stay in the model library, and
+ * rows whose purpose nobody declared are not offered as image or embedding models. Unverified
+ * rows are checked when picked.
+ */
+export function roleOffered(row: RoleModel, role: ModelRole): boolean {
+  if (row.role_readiness === undefined) return row.enabled !== false;
+  const readiness = row.role_readiness[role];
+  if (!readiness || readiness.state === "needs_setup") return false;
+  if (readiness.state === "ready" || row.current) return true;
+  // A local image checkpoint still missing components is a download, not a choice.
+  if (readiness.reason_code === "checkpoint_unavailable") return false;
+  // Unknown-kind rows qualify for every role in the engine; only declared purposes are offered.
+  if (role === "embedding") return row.kind === "embedding";
+  if (role === "image") return makesImages(row);
+  return true;
+}
+/** Any engine signal that the model generates images (not just reads them). */
+function makesImages(row: RoleModel): boolean {
+  if (row.image_api === "disabled" || row.image_capability === "incapable") return false;
+  return row.kind === "image" || row.image_output === true || typeof row.image_api === "string"
+    || row.image_capability === "capable" || row.image_capability === "candidate"
+    || !!row.output_modalities?.includes("image") || row.provider === "chatgpt";
+}
 export function readinessLabel(readiness?: Readiness): string {
   if (!readiness) return "";
   return { ready: "Ready", needs_setup: "Needs setup", unverified: "Unverified" }[readiness.state] ?? "Unverified";
 }
-export function roleOptionLabel(row: RoleModel, role: ModelRole, label = row.label || row.model_id): string {
+export function roleOptionLabel(row: RoleModel, role: ModelRole, label = modelRowName(row)): string {
   const state = readinessLabel(row.role_readiness?.[role]);
   return state ? `${label} · ${state}` : row.enabled === false ? `${label} · Needs setup` : label;
 }
@@ -78,7 +104,7 @@ export async function verifyModelRole(role: ModelRole, row: RoleModel, root: str
   const snap = snapshot.value;
   if (snap?.workspace?.root !== root || snap.connection.state !== "live") return null;
   const scope = { sessionId: snap.sessionId, engineId: snap.engineId };
-  if (!await ask(`Check ${row.label || row.model_id} for the ${role} role? Dial may start a local runtime or send a small request to ${row.provider_label ?? row.provider}. This can use compute or provider credits. It won't change your assignment.`, {
+  if (!await ask(`Check ${modelRowName(row)} for the ${role} role? Dial may start a local runtime or send a small request to ${row.provider_label ?? row.provider}. This can use compute or provider credits. It won't change your assignment.`, {
     title: "Verify for this role?", okLabel: "Verify", cancelLabel: "Cancel",
   })) return null;
   const reply = await engineCall<{ role: ModelRole; readiness: Readiness }>("verify_model_role", {

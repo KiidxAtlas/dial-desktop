@@ -5,6 +5,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { ref } from "vue";
 import { showToast, snapshot } from "./bridge";
 
+/** Desktop label for the engine's `vibe` session mode. */
+export const READ_ONLY_TOOLS_LABEL = "Read-only tools";
+
 /** The session a call was made for. Sent only with calls that must never reach another session. */
 export interface SessionScope { sessionId: string | null; engineId?: number | null }
 
@@ -78,6 +81,16 @@ export interface EngineCommand {
   description: string;
   kind: "builtin" | "custom" | "skill";
   rpc: { surface: "method"; method: string } | { surface: "client" | "terminal"; reason: string };
+}
+
+// Older engines may still advertise retired builtins. Custom commands and skills are user-owned.
+const RETIRED_BUILTINS = new Set([
+  "plan-yolo", "review-file", "rollback", "graphify",
+  "prewalk", "guided-goal", "contract", "vibe", "skillful", "ratchet", "tan", "outcome",
+]);
+
+export function isRetiredBuiltin(command: EngineCommand): boolean {
+  return command.kind === "builtin" && RETIRED_BUILTINS.has(command.name.toLowerCase());
 }
 
 /** The engine's slash commands for the open project; empty until loaded. */
@@ -168,8 +181,15 @@ export interface JobList {
   persistent_jobs?: { name: string; status: string; lifetime_secs: number | null }[];
   persistent_error?: string;
 }
-export async function listJobs(root: string) {
-  return engineCall<JobList>("list_jobs", { include_persistent: true }, root);
+export async function listJobs(root: string, scope: SessionScope): Promise<JobList> {
+  // An attached controller may browse its registry even when persistent discovery is refused.
+  const jobs = await engineCall<JobList>("list_jobs", {}, root, scope);
+  try {
+    const { persistent_jobs, persistent_error } = await engineCall<JobList>("list_jobs", { include_persistent: true }, root, scope);
+    return { ...jobs, persistent_jobs, persistent_error };
+  } catch (error) {
+    return { ...jobs, persistent_error: readable(error) };
+  }
 }
 
 // ── Checkpoints ───────────────────────────────────────────────────────────────

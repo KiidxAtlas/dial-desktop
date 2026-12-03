@@ -42,6 +42,8 @@ struct Companion {
     root: Option<String>,
     view: View,
     updates: Option<Channel<View>>,
+    /// The user folded the widget: new replies leave it folded.
+    folded: bool,
     #[cfg(target_os = "macos")]
     capture: Option<dial_collab::CaptureRequest>,
 }
@@ -68,11 +70,12 @@ impl Companion {
         };
     }
 
-    fn open(&mut self, root: &str, greeting: &str, speak_replies: bool) {
+    fn open(&mut self, root: &str, greeting: &str, prefs: super::Prefs) {
         self.reset(Some(root));
         self.view.reply = Some((self.view.revision, greeting.into()));
-        self.view.expanded = true;
-        self.view.speak_replies = speak_replies;
+        self.view.expanded = !prefs.collapsed;
+        self.folded = prefs.collapsed;
+        self.view.speak_replies = prefs.speak_replies;
     }
 
     fn owner(&self, generation: u32) -> Result<&str, String> {
@@ -259,16 +262,17 @@ pub(super) fn set(app: &AppHandle, root: &str, enabled: bool) -> Result<bool, St
         .get_webview_window(LABEL)
         .ok_or("The Collab widget could not be opened")?;
     let shared = app.state::<Shared>();
-    let speak_replies = super::load_prefs(home_of(&shared)).speak_replies;
+    let prefs = super::load_prefs(home_of(&shared));
+    let speak_replies = prefs.speak_replies;
     let (greeting, voice_active) = super::opening_greeting(&shared, root);
     let state = app.state::<Widget>();
     let mut widget = state.lock();
     if widget.root.as_deref() == Some(root) {
         return Ok(true);
     }
-    resize(&window, true).map_err(|err| err.to_string())?;
+    resize(&window, !prefs.collapsed).map_err(|err| err.to_string())?;
     window.show().map_err(|err| err.to_string())?;
-    widget.open(root, &greeting, speak_replies);
+    widget.open(root, &greeting, prefs);
     let revision = widget.view.revision;
     widget.publish();
     drop(widget);
@@ -328,6 +332,7 @@ pub(super) fn show(app: &AppHandle, root: &str, update: Update) {
     }
     let revision = widget.bump();
     let generation = widget.view.generation;
+    let folded = widget.folded;
     let speech = update.reply.as_ref()
         .filter(|_| widget.view.speak_replies && !update.voice_reads_reply)
         .cloned();
@@ -340,6 +345,7 @@ pub(super) fn show(app: &AppHandle, root: &str, update: Update) {
             view.expanded = !resize(&window, false).is_ok();
         }
     }
+    let had_prompt = view.live.approval.is_some() || view.live.question.is_some();
     if let Some(live) = update.live {
         view.live = live;
     }
@@ -359,12 +365,15 @@ pub(super) fn show(app: &AppHandle, root: &str, update: Update) {
     if let Some(mind) = update.mind {
         view.mind = Some(mind);
     }
+    // A folded widget stays folded while replies stream; the fold bar shows that one arrived.
+    // Only a new approval or question, which needs an answer, unfolds it.
+    let needs_answer = !had_prompt && (view.live.approval.is_some() || view.live.question.is_some());
     let wants_room = view.reply.is_some()
         || view.live.partial.is_some()
         || view.live.image.is_some()
         || view.live.approval.is_some()
         || view.live.question.is_some();
-    if wants_room && !view.expanded {
+    if (needs_answer || (wants_room && !folded)) && !view.expanded {
         view.expanded = resize(&window, true).is_ok();
     }
     widget.publish();
@@ -606,7 +615,9 @@ pub(in crate::app) fn collab_widget_prefs(
     speak_replies: bool,
 ) -> Result<(), String> {
     let root = owner(&webview, &app, generation)?;
-    super::save_prefs(home_of(&app.state::<Shared>()), super::Prefs { speak_replies })?;
+    let shared = app.state::<Shared>();
+    let home = home_of(&shared);
+    super::save_prefs(home, super::Prefs { speak_replies, ..super::load_prefs(home) })?;
     let state = app.try_state::<Widget>().ok_or("No Collab widget")?;
     let mut widget = state.lock();
     widget.owner(generation)?;
@@ -629,6 +640,7 @@ pub(in crate::app) fn collab_widget_expand(
     app: AppHandle,
     generation: u32,
     expanded: bool,
+    remember: Option<bool>,
 ) -> Result<(), String> {
     check_label(&webview)?;
     let state = app.try_state::<Widget>().ok_or("No Collab widget")?;
@@ -640,6 +652,19 @@ pub(in crate::app) fn collab_widget_expand(
         widget.bump();
         widget.view.expanded = expanded;
         widget.publish();
+    }
+    if remember == Some(true) {
+        widget.folded = !expanded;
+    }
+    drop(widget);
+    // Only the fold button remembers; opening a menu or attaching an image unfolds for now.
+    if remember == Some(true) {
+        let shared = app.state::<Shared>();
+        let home = home_of(&shared);
+        let prefs = super::load_prefs(home);
+        if prefs.collapsed == expanded {
+            super::save_prefs(home, super::Prefs { collapsed: !expanded, ..prefs })?;
+        }
     }
     Ok(())
 }
@@ -721,10 +746,14 @@ pub(in crate::app) fn collab_widget_cancel_capture(webview: Webview, app: AppHan
 mod tests {
     use super::*;
 
+    fn prefs(speak_replies: bool) -> super::super::Prefs {
+        super::super::Prefs { speak_replies, collapsed: false }
+    }
+
     #[test]
     fn only_the_current_unmuted_reply_can_be_routed_to_playback() {
         let mut widget = Companion::default();
-        widget.open("project", "Greeting", true);
+        widget.open("project", "Greeting", prefs(true));
         let generation = widget.view.generation.unwrap();
         assert!(widget.speech_allowed(generation, generation));
         let reply = widget.bump();
@@ -734,20 +763,20 @@ mod tests {
         widget.view.speak_replies = false;
         assert!(!widget.speech_allowed(generation, reply));
         widget.reset(None);
-        widget.open("project", "New greeting", true);
+        widget.open("project", "New greeting", prefs(true));
         assert!(!widget.speech_allowed(generation, reply));
     }
 
     #[test]
     fn reopening_replaces_the_old_reply_with_a_fresh_greeting() {
         let mut widget = Companion::default();
-        widget.open("first", "Hello", false);
+        widget.open("first", "Hello", prefs(false));
         let old = widget.view.generation.unwrap();
         assert_eq!(widget.view.reply, Some((old, "Hello".into())));
         assert_eq!(widget.owner(old).unwrap(), "first");
         widget.reset(None);
         assert!(widget.view.reply.is_none());
-        widget.open("first", "Welcome back", true);
+        widget.open("first", "Welcome back", prefs(true));
         assert!(widget.owner(old).is_err());
         let new = widget.view.generation.unwrap();
         assert_eq!(widget.view.reply, Some((new, "Welcome back".into())));
@@ -757,11 +786,11 @@ mod tests {
     #[test]
     fn image_request_generation_cannot_follow_the_widget_to_another_project() {
         let mut widget = Companion::default();
-        widget.open("first", "Hello", false);
+        widget.open("first", "Hello", prefs(false));
         let original = widget.view.generation.unwrap();
         assert_eq!(widget.owner(original).unwrap(), "first");
 
-        widget.open("second", "Hello", false);
+        widget.open("second", "Hello", prefs(false));
         assert!(widget.owner(original).is_err());
         assert_eq!(
             widget.owner(widget.view.generation.unwrap()).unwrap(),
@@ -774,13 +803,13 @@ mod tests {
     fn closing_cancels_capture_and_a_late_result_cannot_clear_a_new_picker() {
         use dial_collab::CaptureMode;
         let mut widget = Companion::default();
-        widget.open("project", "Hello", false);
+        widget.open("project", "Hello", prefs(false));
         let old = widget.view.generation.unwrap();
         let capture = widget.begin_capture(old, CaptureMode::Window).unwrap();
         assert!(widget.begin_capture(old, CaptureMode::Region).is_err());
         widget.reset(None);
         assert_eq!(capture.run(), Ok(None)); // Cancelled before touching the OS picker.
-        widget.open("project", "Hello", false);
+        widget.open("project", "Hello", prefs(false));
         let new = widget.view.generation.unwrap();
         let current = widget.begin_capture(new, CaptureMode::Region).unwrap();
         assert!(widget.finish_capture(old, &capture).is_err());
@@ -810,6 +839,7 @@ mod tests {
         assert!(permits(LABEL, "collab_widget_send"));
         assert!(permits(LABEL, "collab_widget_image"));
         assert!(!permits(LABEL, "read_transcript_image"));
+        assert!(!permits(LABEL, "read_transcript_video"));
         assert!(permits(LABEL, "collab_widget_abort"));
         assert!(permits(LABEL, "collab_widget_approve"));
         assert!(permits(LABEL, "collab_widget_research"));

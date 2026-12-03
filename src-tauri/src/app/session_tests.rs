@@ -2,6 +2,145 @@ use super::*;
 use tauri::{WebviewWindowBuilder, ipc::InvokeBody, test, webview::InvokeRequest};
 use serde_json::json;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "../../tests/fixtures/scripted_provider.rs"]
+mod provider;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+#[ignore = "requires DIAL_TEST_ENGINE pointing to a built Engine"]
+fn private_chats_send_and_reopen_the_exact_saved_journal() {
+    use std::{fs, net::TcpListener};
+
+    // Run in an isolated child rather than changing the parallel test process's environment.
+    const FIXTURE: &str = "DIAL_TEST_DESKTOP_STARTUP_FIXTURE";
+    let fixture = match std::env::var_os(FIXTURE) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::session_tests::private_chats_send_and_reopen_the_exact_saved_journal", "--ignored", "--nocapture"])
+                .env(FIXTURE, dir.path())
+                .env("DIAL_SUBSCRIPTION_AUTH_HOME", dir.path()).env("DIAL_NO_BROWSER", "1")
+                .env("NO_PROXY", "127.0.0.1").status().unwrap();
+            assert!(status.success(), "isolated Desktop backend fixture: {status}");
+            return;
+        }
+    };
+
+    const WAIT: Duration = Duration::from_secs(40);
+    let program = PathBuf::from(std::env::var_os("DIAL_TEST_ENGINE").expect("DIAL_TEST_ENGINE"));
+    let program = program.canonicalize().unwrap();
+    let project = fixture.join("project with spaces");
+    let home = fixture.join("dial home");
+    for path in [&project, &home] { fs::create_dir(path).unwrap(); }
+    let project = project.canonicalize().unwrap();
+    let root = project.to_str().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(home.join("config.toml"), format!(
+        "model = 'scripted'\napproval = 'ask'\nintegrations = []\n[assistance]\ncompact_tools = false\n[improve]\nenabled = false\n[verification]\nenabled = false\n[endpoint]\nbase_url = 'http://{}/v1'\n\
+         [model_profiles.scripted]\nprovider = 'endpoint'\nmodel = 'scripted'\nreasoning_effort = 'low'\n\
+         [model_profiles.scripted.capabilities]\nreasoning = 'openai-effort'\nreasoning_efforts = ['low','high']\n",
+        listener.local_addr().unwrap(),
+    )).unwrap();
+    let provider = thread::spawn(move || provider::scripted_provider(listener, [
+        json!({"role":"assistant","content":"Answer belonging to first chat"}),
+        json!({"role":"assistant","content":"Answer belonging to second chat"}),
+    ], None, Some("First chat prompt")));
+    let descriptor = home.join("rpc-service.json");
+    assert!(!descriptor.exists());
+    let mut shared = project_tests::test_shared(Source::Engine {
+        program: program.clone(), origin: launcher::EngineOrigin::Flag, args: vec![],
+    });
+    shared.dial_home = Some(home.clone());
+    *shared.selected.lock().unwrap() = Some(SelectedEngine { program: program.clone(), browser_warning: None });
+    let (wake, events) = mpsc::channel();
+    *shared.wake.lock().unwrap() = wake;
+    let app = test::mock_builder().build(test::mock_context(test::noop_assets())).unwrap();
+    shared.open(&project).unwrap();
+
+    let until = |check: &mut dyn FnMut(&Inner) -> bool| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (done, closed) = {
+                let mut inner = shared.lock();
+                let (_, closed, _, _) = shared.drain_sessions(&mut inner, None, None, &|| None, &|_| {});
+                (check(&inner), closed)
+            };
+            retire(closed, &shared);
+            if done { break; }
+            if events.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err()
+                || Instant::now() >= deadline
+            {
+                panic!("Desktop tab did not reach expected state: {:?}", shared.lock().sessions.tabs().active().model.connection());
+            }
+        }
+    };
+    let send = |text: &str| shared.lock().sessions.tabs_mut().active_mut().submit_prompt(Command::Send {
+        text: text.into(), images: vec![], inline_images: vec![], media: vec![],
+        type_context: None, client_context: None, identity_context: None,
+    }).unwrap();
+    let ready = |inner: &Inner| {
+        let tab = inner.sessions.tabs().active();
+        tab.model.can_send() && !tab.transitioning()
+    };
+    let answer = |tab: &Tab, expected: &str| tab.model.conversation.entries().iter().any(|entry|
+        matches!(entry, dial_client::Entry::Assistant(row) if row.text.contains(expected)));
+    until(&mut ready.clone());
+    let first = shared.lock().sessions.tabs().active().session().unwrap().to_owned();
+    send("First chat prompt");
+    until(&mut |inner| {
+        let tab = inner.sessions.tabs().active();
+        tab.model.can_send() && answer(tab, "Answer belonging to first chat")
+    });
+    start_session(&shared, root, Some(&first), false).unwrap();
+    until(&mut |inner| {
+        let tab = inner.sessions.tabs().active();
+        ready(inner) && tab.session().is_some_and(|id| id != first)
+    });
+    send("Second chat prompt");
+    until(&mut |inner| {
+        let tab = inner.sessions.tabs().active();
+        tab.model.can_send() && answer(tab, "Answer belonging to second chat")
+    });
+    provider.join().unwrap();
+
+    for tab in shared.lock().sessions.tabs_mut().iter_mut() {
+        tab.engine.as_mut().unwrap().shutdown();
+    }
+    drop(shared);
+
+    let mut shared = project_tests::test_shared(Source::Engine {
+        program: program.clone(), origin: launcher::EngineOrigin::Flag, args: vec![],
+    });
+    shared.dial_home = Some(home);
+    *shared.selected.lock().unwrap() = Some(SelectedEngine { program, browser_warning: None });
+    let (wake, events) = mpsc::channel();
+    *shared.wake.lock().unwrap() = wake;
+    shared.open(&project).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let mut requested = false;
+    loop {
+        let (connected, reopened, closed) = {
+            let mut inner = shared.lock();
+            let (_, closed, _, _) = shared.drain_sessions(&mut inner, None, None, &|| None, &|_| {});
+            let tab = inner.sessions.tabs().active();
+            assert!(!matches!(tab.model.connection(), crate::model::Connection::Failed(_)), "{:?}", tab.model.connection());
+            let connected = tab.model.can_send();
+            (connected, connected && tab.session() == Some(&first) && answer(tab, "Answer belonging to first chat"), closed)
+        };
+        retire(closed, &shared);
+        if reopened { break; }
+        if connected && !requested {
+            assert!(matches!(resume_once(app.handle(), &shared, &first, Some(root)).unwrap(), Some(ResumePlacement::Local)));
+            requested = true;
+        }
+        events.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("exact private reopen did not settle");
+        assert!(Instant::now() < deadline);
+    }
+    assert!(!descriptor.exists(), "ordinary chats must not start a broker");
+}
+
 #[test]
 fn model_and_effort_commands_reject_a_replaced_worker_with_the_same_session() {
     let shared = project_tests::test_shared(Source::Preview(Preview::Empty));

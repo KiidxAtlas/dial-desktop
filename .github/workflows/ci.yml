@@ -47,12 +47,17 @@ jobs:
           fi
       - name: Run rendered Desktop UI journeys
         run: npm run test:ui
-      - name: Run the same journeys in WebKit
-        if: runner.os == 'macOS'
+      - name: Run the rendered UI journeys in WebKit on Linux and macOS
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
         env:
           DIAL_UI_BROWSER: webkit
         run: |
-          npx --no-install playwright install webkit
+          if [[ $RUNNER_OS == Linux ]]; then
+            npx --no-install playwright install --with-deps webkit
+          else
+            npx --no-install playwright install webkit
+          fi
           node --test scripts/ui-regressions.test.mjs
       - name: Check the release engine contract and archive reader
         shell: bash

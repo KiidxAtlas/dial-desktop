@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { getCurrentInstance, h, ref, render, watch } from "vue";
+import { getCurrentInstance, h, ref, render, watch, type VNode } from "vue";
 import { files, type ImageFile } from "../bridge";
 import { parseChatApp } from "../chatApp";
 import { diagramName, renderDiagram, shownTheme } from "../diagram";
 import ChatApp from "./ChatApp.vue";
+import TranscriptMedia from './TranscriptMedia.vue';
 import { viewAttachment } from "../imageViewer";
 import { trackOverflow } from "../scrollFade";
 const props = defineProps<{ html: string; workspaceRoot: string; nested?: boolean }>();
@@ -23,24 +24,36 @@ watch([() => props.html, prose, () => props.workspaceRoot], ([, el, root], _, cl
   const stops: (() => void)[] = [];
   cleanup(() => { for (const stop of stops) stop(); });
   const mounts: HTMLElement[] = [];
+  function mount(view: VNode, target: HTMLElement) {
+    // These mounts render outside this component's tree; share the app context.
+    view.appContext = appContext;
+    render(view, target);
+    mounts.push(target);
+  }
   for (const details of props.nested ? [] : el.querySelectorAll<HTMLDetailsElement>('.reply-app > details')) {
     const app = parseChatApp(details.querySelector('pre')?.textContent ?? '');
     if (!app) {
       details.querySelector('summary')!.textContent = 'Interactive example unavailable · View source';
       continue;
     }
-    const mount = document.createElement('div');
-    details.before(mount);
-    // Cards render outside this component's tree; give them the app's context all the same.
-    const card = h(ChatApp, { app, workspaceRoot: root });
-    card.appContext = appContext;
-    render(card, mount);
-    mounts.push(mount);
+    const target = document.createElement('div');
+    details.before(target);
+    mount(h(ChatApp, { app, workspaceRoot: root }), target);
     details.open = false;
   }
   cleanup(() => { for (const mount of mounts) { render(null, mount); mount.remove(); } });
   for (const figure of el.querySelectorAll<HTMLElement>('figure.reply-diagram')) {
     void displayDiagram(figure, () => current, stops);
+  }
+  for (const player of el.querySelectorAll<HTMLElement>('[data-workspace-media]')) {
+    const target = document.createElement('span');
+    const label = player.textContent ?? '';
+    const caption = document.createElement('span');
+    caption.textContent = label;
+    caption.hidden = true;
+    player.replaceChildren(caption, target);
+    mount(h(TranscriptMedia, { label, path: player.dataset.workspaceMedia!,
+      kind: player.dataset.kind === 'gif' ? 'gif' : 'video', workspaceRoot: root }), target);
   }
   for (const img of el.querySelectorAll<HTMLImageElement>("img[data-workspace-image]")) {
     const src = img.dataset.workspaceImage!;

@@ -48,13 +48,17 @@ prose or a table instead of crowding the diagram.";
 
 pub const CHAT_MOVE: &str = r#"If the user asks to move a chat to another project in Dial Desktop, propose the move by ending your answer with a fenced dial-move-chat block. Put one line of JSON inside: {"path":"/absolute/destination/project"} for this chat, or add "chat" with the exact title or ID of another chat in the current project. Separate the block from preceding text by a blank line. If the destination is unclear, ask which project. The user reviews and confirms the move in Desktop; do not claim it already happened or try to edit the journal yourself."#;
 
-const CARDS: &str = r#"Interactive cards: one fenced dial-app block of JSON (no scripts or HTML) with "title", "kind" and optional "followUps" like [{"label":"Go deeper","ask":"Explain … in more detail"}]. Kinds:
+const CARDS: &str = r#"Interactive cards: one fenced dial-app block of JSON with "title", "kind" and optional "followUps" like [{"label":"Go deeper","ask":"Explain … in more detail"}]. Use only declarative JSON except for the demo's HTML field. Kinds:
 - "guide": {"steps":[{"title":"Install","text":"Markdown","checklist":["Node 20 installed"]}]}
 - "calculator": {"inputs":[{"id":"users","label":"Users","type":"slider","min":0,"max":1000,"step":10,"value":100,"unit":"k"}],"outputs":[{"id":"cost","label":"Monthly cost","formula":"users * 0.4","unit":"$","decimals":0}]}. Input types: slider, number, select (with "options":[{"label":"…","value":1}]), toggle. Formulas use + - * / % ^, comparisons, a ? b : c, min max abs round floor ceil sqrt pow clamp log ln exp, input ids and earlier output ids.
 - "compare": {"tabs":[{"label":"Option A","text":"Markdown"}]} with 2-8 tabs.
 - "explore": {"diagram":"flowchart LR\n  A[Client] --> B[Server]","intro":"Markdown","nodes":{"A":{"text":"Markdown"},"B":{"text":"Markdown"}}}, keyed by Mermaid node id. Use a flowchart or stateDiagram-v2 (other diagram types have no clickable nodes) and give every node and subgraph an entry, so none is left unexplained. Keep it to about 12 nodes so it reads at a glance; for a bigger system show the top level and offer the parts as followUps.
+- For an animated walkthrough, add "playback":["A","B"] to an explore card. The reader starts playback; each step highlights its Mermaid node and shows that node's explanation. List node IDs in the order you want to visit them.
+- "demo": {"html":"<button onclick=\"this.textContent='Done'\">Try it</button>"}. For custom interactions or animations the built-in cards cannot express, supply self-contained HTML, CSS and inline JavaScript (up to 12,000 characters). The reader explicitly runs the sandbox; use no external resources, file access, or Dial APIs. Include an accessible alternative or explanation in the reply.
 - "screens": branching steps {"screens":[{"id":"start","text":"Markdown","choices":[{"label":"Next","to":"end"}]},{"id":"end","text":"Done"}]}.
 Text fields are Markdown. Keep labels short. Use one card instead of duplicating the same information in a static diagram. Use an explore card when selecting a part should reveal a useful explanation; use a static diagram if there is nothing useful to click. For explore flowcharts, aim for 4–7 nodes in one reading direction, avoid opposing arrows between the same nodes, and put detail in the node explanations instead of on the edges."#;
+
+const MEDIA: &str = "Inline media: use Markdown image syntax with a relative project path, e.g. ![Preview of the animation](out/preview.gif) or ![Demo recording](out/demo.mp4). GIF, MP4, WebM, MOV and M4V are supported when the webview can decode them. Do not embed remote videos.";
 
 impl AnswerStyle {
     /// The text appended to the system prompt; `None` when both switches are off.
@@ -66,7 +70,7 @@ impl AnswerStyle {
         if parts.is_empty() {
             return None;
         }
-        Some(format!("{INTRO}\n\n{}", parts.join("\n\n")))
+        Some(format!("{INTRO}\n\n{}\n\n{MEDIA}", parts.join("\n\n")))
     }
 }
 

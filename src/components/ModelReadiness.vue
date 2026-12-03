@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import type { RoleModel } from "../imageModels";
 import { readinessLabel, roleCapabilities, type ModelRole } from "../roleInventory";
+import { modelRowName } from "../modelName";
 
 const props = defineProps<{ model: RoleModel; role: ModelRole; disabled?: boolean; verifying?: boolean }>();
 defineEmits<{ verify: [] }>();
@@ -19,7 +20,7 @@ const evidenceLabel = computed(() => readiness.value?.evidence === 'probe' ? 'Ve
     </div>
     <span v-if="readiness.detail || readiness.state !== 'ready'">{{ readiness.detail || (readiness.state === 'needs_setup' ? 'This route needs additional setup.' : 'Dial has not verified this operation on this route.') }}</span>
     <button v-if="readiness.state === 'unverified'" class="btn btn-secondary" type="button" :disabled="disabled || verifying"
-      :aria-label="`Verify ${model.label || model.model_id} for the ${role} role`" @click="$emit('verify')">
+      :aria-label="`Verify ${modelRowName(model)} for the ${role} role`" @click="$emit('verify')">
       {{ verifying ? 'Verifying…' : 'Verify for this role' }}
     </button>
   </div>

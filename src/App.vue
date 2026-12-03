@@ -212,7 +212,10 @@ function startCountdown() {
 watch(
   () => [opened.value?.connection, opened.value ? `${opened.value.workspace.root}\n${opened.value.sessionId ?? ""}` : null] as const,
   ([connection, key]) => {
-    if (!connection) return stopCountdown();
+    if (!connection) {
+      reconnectState = initialReconnect;
+      return stopCountdown();
+    }
     const next = nextReconnect(reconnectState, key, connection);
     reconnectState = next.state;
     if (connection.state === "live" || connection.state === "starting") {
@@ -578,7 +581,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 28px;
-  background: rgb(0 0 0 / 38%);
+  background: var(--scrim);
 }
 .sheet {
   display: flex;
@@ -587,7 +590,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-lg);
   overflow: hidden;
   background: var(--bg);
-  box-shadow: var(--shadow-pop), 0 0 0 1px var(--border-strong);
+  box-shadow: var(--shadow-pop);
 }
 .sheet-enter-active,
 .sheet-leave-active {

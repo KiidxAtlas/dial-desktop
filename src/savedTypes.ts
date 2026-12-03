@@ -8,6 +8,7 @@ import { engine, files, showToast, snapshot, type ImageFile } from "./bridge";
 import { focusComposer, openMenu, ui, type MenuItem } from "./ui";
 import type { OpenSnapshot } from "./types";
 import { markdownImages } from "./typeExtract";
+import { enqueuePrompt } from "./queue";
 
 export type FieldKind =
   | "text" | "longtext" | "markdown" | "list" | "steps" | "image" | "images"
@@ -233,7 +234,7 @@ export async function openType(id: string) {
   if (ui.typeOpen !== id || !session || snapshot.value?.sessionId === session) return;
   // Busy, closing and disconnected engines do not mean the journal is gone. Never unlink
   // the type or substitute a fresh conversation just because opening this one failed.
-  if (await engine.resume(session, root, true)) await until(() => snapshot.value?.sessionId === session, 8000);
+  if (await engine.resume(session, root, true) === "local") await until(() => snapshot.value?.sessionId === session, 8000);
 }
 
 async function until(test: () => boolean, timeout: number): Promise<boolean> {
@@ -308,6 +309,11 @@ export async function sendInType(id: string, text: string, attachments: Paramete
       await openType(id);
       if (snapshot.value?.sessionId !== session) return false;
     }
+    // Dial is working in the type's conversation: this waits for that turn, in its queue.
+    if (session && snapshot.value?.sessionId === session && snapshot.value.turnRunning) {
+      const t = types.list.find((x) => x.id === id);
+      return await queueBehindTurn(text, attachments, `${t?.icon ?? ""} ${t?.name ?? "this type"}`.trim());
+    }
     const first = !session;
     if (!session) session = await startTypeSession(id, root);
     const target = () => {
@@ -334,6 +340,74 @@ export async function sendInType(id: string, text: string, attachments: Paramete
     showToast(`Could not send: ${error instanceof Error ? error.message : error}`);
     return false;
   }
+}
+
+/** Queue `text` after the turn running on screen, in the conversation's follow-up queue. */
+async function queueBehindTurn(text: string, attachments: Parameters<typeof engine.send>[1], label: string): Promise<boolean> {
+  const snap = snapshot.value;
+  if (!snap?.workspace) return false;
+  const queued = await enqueuePrompt(snap as OpenSnapshot, text, attachments);
+  showToast(queued ? `Queued for ${label}: Dial does it when it finishes the current turn` : "Could not queue it; try again when Dial finishes");
+  return queued;
+}
+
+/** A save waiting for the type's background conversation to finish its turn. */
+interface HeldSave { root: string; session: string; typeId: string; label: string; prompt: string }
+/** Saves held per background conversation (`[root, session]`), sent in order as turns end. */
+const heldSaves = new Map<string, HeldSave[]>();
+const HELD_RETRY_MS = 3000;
+
+/** `send_background`'s refusal while the conversation is mid-turn or closing (`app.rs`). */
+function busyError(error: unknown): boolean {
+  return /still working on the last one|just finishing up/.test(String(error));
+}
+
+function sendBackground(save: HeldSave): Promise<void> {
+  return invoke("send_background", { workspaceRoot: save.root, sessionId: save.session, text: save.prompt, typeId: save.typeId });
+}
+
+/** Add a save in the type's background conversation now, or after the saves and turn before it. */
+async function saveInBackground(save: HeldSave): Promise<boolean> {
+  const key = JSON.stringify([save.root, save.session]);
+  const held = heldSaves.get(key);
+  if (held) {
+    held.push(save);
+    showToast(`Queued for ${save.label} (${held.length} waiting): Dial adds it after the current one`);
+    return true;
+  }
+  try {
+    await sendBackground(save);
+    showToast(`Dial is adding it to ${save.label}`);
+  } catch (error) {
+    if (!busyError(error)) throw error;
+    heldSaves.set(key, [save]);
+    showToast(`Queued for ${save.label}: Dial adds it when it finishes the current turn`);
+    setTimeout(() => void sendHeld(key), HELD_RETRY_MS);
+  }
+  return true;
+}
+
+/** Send the first held save of a background conversation once it is free; retry while busy. */
+async function sendHeld(key: string) {
+  const held = heldSaves.get(key);
+  const next = held?.[0];
+  if (!held || !next) return void heldSaves.delete(key);
+  if (snapshot.value?.workspace?.root !== next.root) {
+    heldSaves.delete(key);
+    return showToast(`${held.length} queued save(s) to ${next.label} were not sent: the project changed`);
+  }
+  try {
+    await sendBackground(next);
+    held.shift();
+    showToast(`Dial is adding it to ${next.label}${held.length ? ` (${held.length} more queued)` : ""}`);
+  } catch (error) {
+    if (!busyError(error)) {
+      heldSaves.delete(key);
+      return showToast(`Could not add the queued save to ${next.label}: ${error}`);
+    }
+  }
+  if (held.length) setTimeout(() => void sendHeld(key), HELD_RETRY_MS);
+  else heldSaves.delete(key);
 }
 
 /**
@@ -430,17 +504,23 @@ export async function saveTo(id: string, save: PendingSave): Promise<boolean> {
   }
   const root = snap.workspace.root;
   try {
-    const { def, hasApp } = await typeApi.get(id);
+    let { def, hasApp } = await typeApi.get(id);
+    // The type's first save is still starting its conversation: wait for it, then queue behind it.
+    if (!def.sessions[root] && (typeState.firstSaves.has(id) || typeState.pending === id)) {
+      showToast(`Queued for ${def.icon} ${def.name}: Dial adds it after the first one`);
+      await until(() => !typeState.firstSaves.has(id) && typeState.pending !== id, 120000);
+      ({ def, hasApp } = await typeApi.get(id));
+      if (snapshot.value?.workspace?.root !== root) return false;
+    }
     const prompt = savePrompt(def, hasApp, save);
     const session = def.sessions[root];
-    if (session && session === snap.sessionId) {
-      return await engine.send(prompt, [], { workspaceRoot: root, sessionId: session, engineId: snap.engineId, typeId: def.id });
+    const label = `${def.icon} ${def.name}`;
+    const current = snapshot.value;
+    if (session && current && session === current.sessionId) {
+      if (current.turnRunning) return await queueBehindTurn(prompt, [], label);
+      return await engine.send(prompt, [], { workspaceRoot: root, sessionId: session, engineId: current.engineId, typeId: def.id });
     }
-    if (session) {
-      await invoke("send_background", { workspaceRoot: root, sessionId: session, text: prompt, typeId: def.id });
-      showToast(`Dial is adding it to ${def.icon} ${def.name}`);
-      return true;
-    }
+    if (session) return await saveInBackground({ root, session, typeId: def.id, label, prompt });
     if (!hasApp) typeState.firstSaves.set(id, {});
     try {
       await openType(id);

@@ -8,7 +8,7 @@ import { appRevealRequest, appRunnerApi } from "./appRunner";
 import { listen } from "@tauri-apps/api/event";
 import { browserApi, showToast, snapshot } from "./bridge";
 import { draftFor } from "./drafts";
-import { MIN_WIDTH, maxInspectorWidth, sidebarFits } from "./layoutRoom";
+import { MIN_WIDTH, clampSidebarWidth, defaultSidebarWidth, maxInspectorWidth, maxSidebarWidth, sidebarFits } from "./layoutRoom";
 import { DraftStore } from "./workspaceDrafts";
 import { workspacePreference } from "./workspacePrefs";
 
@@ -19,11 +19,12 @@ export const workspaceDrafts = reactive(new DraftStore());
 /** Panels that need room: the inspector widens while they show (Files only with a file open). */
 const WIDE: InspectorTab[] = ["terminal", "browser", "app", "boards"];
 
-const { narrowWidth, wideWidth, previewAutoOpenOptIn } = workspacePreference.read();
+const { narrowWidth, wideWidth, sidebarWidth: savedSidebarWidth, previewAutoOpenOptIn } = workspacePreference.read();
 
 export const workspace = reactive({
   narrowWidth,
   wideWidth,
+  sidebarWidth: savedSidebarWidth,
   /** Open a dev server Dial starts only after the user opts in. */
   autoOpenPreviews: previewAutoOpenOptIn,
   /** Local addresses seen in this session's tool output, oldest first. */
@@ -37,6 +38,7 @@ export const workspace = reactive({
 watch(() => ({
   narrowWidth: workspace.narrowWidth,
   wideWidth: workspace.wideWidth,
+  sidebarWidth: workspace.sidebarWidth,
   previewAutoOpenOptIn: workspace.autoOpenPreviews,
 }), workspacePreference.write);
 
@@ -113,8 +115,21 @@ export function toggleSidebar() {
   else showSidebar();
 }
 
+export function sidebarWidthLimit(): number {
+  return maxSidebarWidth(viewport.width, ui.inspectorOpen && !ui.settingsOpen, isWide());
+}
+
+export function sidebarWidth(): number {
+  return clampSidebarWidth(workspace.sidebarWidth ?? defaultSidebarWidth(viewport.width), sidebarWidthLimit());
+}
+
+export function setSidebarWidth(width: number) {
+  const clamped = clampSidebarWidth(width, sidebarWidthLimit());
+  if (clamped !== sidebarWidth()) workspace.sidebarWidth = clamped;
+}
+
 function maxWidth(): number {
-  return maxInspectorWidth(viewport.width, sidebarShown());
+  return maxInspectorWidth(viewport.width, sidebarShown() ? sidebarWidth() : 0);
 }
 
 /** The inspector's width: the chosen one, narrowed when the window leaves too little room. */

@@ -11,6 +11,10 @@ import { startTypes } from "./savedTypes";
 import { installLegacyKeyGuard } from "./macKeys";
 import { installTextInputDefaults } from "./textInputs";
 import { installAgentDesktop } from "./agentDesktop";
+// Bundled faces (the CSP allows only self-hosted fonts): Space Grotesk for the UI, Space Mono for labels.
+import "@fontsource-variable/space-grotesk/wght.css";
+import "@fontsource/space-mono/400.css";
+import "@fontsource/space-mono/700.css";
 import "./styles.css";
 // The shared s-* controls. Settings loads on first open, but the Changes panel, the context
 // meter and the activity list use these classes from the start.

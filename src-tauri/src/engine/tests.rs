@@ -1,5 +1,93 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn provider_setup_worker_selects_its_authority_before_auth_and_never_retries_it() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let wait = Duration::from_secs(5);
+    for mode in ["modern", "workspace", "legacy", "ambiguous", "failed_auth", "close_pending"] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(mode);
+        let root = dir.path().to_path_buf();
+        fs::write(&script, r#"#!/bin/sh
+mode=${0##*/}
+if [ "$*" = 'rpc --provider-admin --help' ]; then
+    case "$mode" in
+        modern|workspace|failed_auth|close_pending) printf 'Usage: dial rpc [OPTIONS]\n\n  --provider-admin\n'; exit 0 ;;
+        legacy) printf "error: unexpected argument '--provider-admin' found\n\nUsage: dial rpc [OPTIONS]\n" >&2; exit 2 ;;
+        ambiguous) printf 'Usage: dial rpc [OPTIONS]\n'; exit 0 ;;
+    esac
+fi
+printf '%s\n' "$*" >> "$0.log"
+printf '%s\n' '{"event":"ready","supported_protocol_versions":[2],"methods":["hello","login","auth_cancel","shutdown"]}'
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$0.log"
+    id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+    case "$line" in
+        *'"method":"hello"'*) result='{"protocol_version":2}' ;;
+        *'"method":"login"'*)
+            if [ "$mode" = failed_auth ]; then
+                printf '{"id":%s,"error":{"code":"failed","message":"auth refused"}}\n' "$id"
+            else
+                login=$id
+                printf '%s\n' '{"event":"auth_prompt","provider":"api-key:fixture","prompt_id":"p1","secret":true}'
+            fi
+            continue ;;
+        *'"method":"auth_cancel"'*)
+            printf '{"id":%s,"error":{"code":"failed","message":"sign-in cancelled"}}\n' "$login"
+            result='{"cancelling":true}' ;;
+        *'"method":"shutdown"'*) printf '{"id":%s,"result":{"closing":true}}\n' "$id"; exit 0 ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let log = script.with_extension("log");
+        let launch = match mode {
+            "legacy" => "rpc --legacy".to_owned(),
+            "workspace" => format!("rpc --provider-admin --dir {}", root.display()),
+            _ => "rpc --provider-admin".to_owned(),
+        };
+        let mut engine = Engine::spawn_checked(move || {
+            provider_setup::prepare(&script, &root, mode == "workspace", || Launch::new(&script).arg("--legacy"))
+        }, Arc::new(|| {}), None, false);
+        let connection = engine.updates.recv_timeout(wait).unwrap();
+        if mode == "ambiguous" {
+            let failure = provider_setup::panel_event(connection).unwrap();
+            assert_eq!(failure["event"], "failed");
+            assert!(!log.exists());
+            continue;
+        }
+        assert!(matches!(connection, Update::Connected(_)), "{connection:?}");
+        let params = json!({"provider":"api-key:fixture"});
+        let login = engine.rpc("login", params.clone()).unwrap();
+        if mode != "failed_auth" {
+            let event = engine.updates.recv_timeout(wait).unwrap();
+            let event = provider_setup::panel_event(event).unwrap();
+            assert_eq!(event["event"], "auth_prompt");
+            assert_eq!(event["secret"], true);
+            if mode != "close_pending" {
+                let reply = engine.rpc("auth_cancel", params).unwrap().recv_timeout(wait).unwrap().unwrap();
+                assert_eq!(reply["cancelling"], true);
+            }
+        }
+        if mode != "close_pending" {
+            let error = login.recv_timeout(wait).unwrap().unwrap_err();
+            assert_eq!(error.to_string(), if mode == "failed_auth" { "auth refused" } else { "sign-in cancelled" });
+        }
+        engine.request_stop();
+        engine.shutdown();
+        if mode == "close_pending" {
+            assert_eq!(login.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Disconnected));
+        }
+        let log = fs::read_to_string(log).unwrap();
+        assert_eq!(log.lines().filter(|line| line.starts_with("rpc ")).collect::<Vec<_>>(), [launch]);
+        assert_eq!(log.matches("\"method\":\"login\"").count(), 1);
+        assert!(log.contains("\"method\":\"shutdown\""));
+    }
+}
+
 #[test]
 fn settings_replies_only_schedule_apply_for_confirmed_changes() {
     assert_eq!(settings_change("set_setting", &json!({"saved": true})), Ok(true));
@@ -35,6 +123,78 @@ printf '%s\n' '{"id":4,"result":{}}'
     let refused = engine.submit(Command::GetSettings).unwrap().recv_timeout(wait).unwrap();
     assert_eq!(refused, Err(RpcFailure::Coded { code: "busy".into(), message: "Settings unavailable".into() }));
     engine.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn fork_before_uses_the_active_wire_and_only_a_negotiated_private_legacy_fallback() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let wait = Duration::from_secs(5);
+    for (mode, launches, private) in [
+        ("modern", 1, true), ("refused", 1, true), ("lost", 1, true),
+        ("shared", 1, true), ("unknown", 1, true), ("unverified", 1, false), ("legacy", 2, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("dial");
+        let log = dir.path().join("requests");
+        fs::write(&script, r##"#!/bin/sh
+printf 'launch\n' >> "$LOG"
+methods='"state","fork_session","branch_session","messages_page","shutdown"'
+case "$MODE" in
+    modern|refused|lost) methods="$methods,\"fork_before\"" ;;
+    unknown) methods='"shutdown"' ;;
+esac
+features='{}'
+if [ "$MODE" = shared ]; then features='{"shared_service":true}'; fi
+printf '{"event":"ready","session_id":"source","model":"fixture","supported_protocol_versions":[1],"methods":[%s],"features":%s}\n' "$methods" "$features"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+    case "$line" in
+        *'"method":"state"'*) result='{"workspace":{"root":"/test"},"session_id":"source","busy":false}' ;;
+        *'"method":"fork_before"'*)
+            if [ "$MODE" = lost ]; then exit 0; fi
+            if [ "$MODE" = refused ]; then
+                printf '{"id":%s,"error":{"code":"unknown_method","message":"fork unavailable"}}\n' "$id"
+                continue
+            fi
+            result='{"session_id":"copy","forked_from":"source"}' ;;
+        *'"method":"fork_session"'*) result='{"session_id":"copy"}' ;;
+        *'"method":"messages_page"'*) result='{"messages":[{"role":"user","content":"continue"},{"role":"user","content":"continue"}],"next_offset":null}' ;;
+        *'"method":"branch_session"'*) result='{}' ;;
+        *'"method":"shutdown"'*) printf '{"id":%s,"result":{}}\n' "$id"; exit 0 ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"##).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let launch = Launch::new(&script).env("MODE", mode).env("LOG", &log);
+        let mut engine = Engine::spawn_with(move || launch, Arc::new(|| {}), None, private);
+        let reply = engine.fork_before(ForkBefore {
+            workspace_root: "/test".into(), session_id: "source".into(), prompt: "continue".into(), occurrence: 2, matches: 2,
+        }).unwrap().recv_timeout(wait);
+        if matches!(mode, "modern" | "legacy") {
+            assert_eq!(ForkBefore::copied_session("source", &reply.unwrap().unwrap()).unwrap(), "copy", "{mode}");
+        } else if mode == "lost" {
+            assert!(matches!(reply, Err(mpsc::RecvTimeoutError::Disconnected)), "{mode}: {reply:?}");
+        } else {
+            assert!(reply.unwrap().is_err(), "{mode}");
+        }
+        engine.shutdown();
+        let wire = fs::read_to_string(log).unwrap();
+        assert_eq!(wire.lines().filter(|line| *line == "launch").count(), launches, "{mode}");
+        let requests: Vec<Value> = wire.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let fork = requests.iter().find(|frame| frame["method"] == FORK_BEFORE);
+        if matches!(mode, "modern" | "refused" | "lost") {
+            assert_eq!(fork.unwrap()["params"], json!({"workspace_root":"/test","session_id":"source","prompt":"continue","occurrence":2,"matches":2}));
+        } else {
+            assert!(fork.is_none(), "{mode}");
+        }
+        let legacy: Vec<&str> = requests.iter().filter_map(|frame| frame["method"].as_str())
+            .filter(|method| matches!(*method, "fork_session" | "messages_page" | "branch_session")).collect();
+        assert_eq!(legacy, if mode == "legacy" { vec!["fork_session", "messages_page", "branch_session"] } else { vec![] }, "{mode}");
+    }
 }
 
 #[test]

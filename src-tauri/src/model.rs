@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 /// Legacy unmarked compaction frame prepended by older engines' model-visible `messages()`.
 const COMPACTION_FRAME: &str =
     "<summary>\nSummary of the earlier conversation (older messages were compacted away):\n";
+const MODEL_DISCOVERY_RETRY: Duration = Duration::from_secs(30);
 
 /// Whether `messages` holds a compacted model view rather than the full active-branch archive.
 pub(crate) fn has_compaction_truncation(messages: &[Value]) -> bool {
@@ -276,6 +277,36 @@ impl CurrentModel {
     }
 }
 
+/// A readable name for a model ID or label. Local models are addressed by absolute path; show
+/// `org/name` from a Hugging Face cache path (with the quant file for a GGUF), otherwise the
+/// file or folder name. Anything that is not an absolute path is returned unchanged. For display
+/// only: selection and routing keep the full ID.
+pub fn display_model_name(id: &str) -> String {
+    let trimmed = id.trim().trim_end_matches(['/', '\\']);
+    let bytes = trimmed.as_bytes();
+    let absolute = trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("\\\\")
+        || (bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'));
+    if !absolute {
+        return id.to_owned();
+    }
+    let parts: Vec<&str> = trimmed.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+    let file = parts.last().copied().unwrap_or(trimmed);
+    let stem = file
+        .len()
+        .checked_sub(5)
+        .filter(|&at| file.is_char_boundary(at) && file[at..].eq_ignore_ascii_case(".gguf"))
+        .map(|at| &file[..at]);
+    match parts.iter().find_map(|part| part.strip_prefix("models--")) {
+        Some(repo) => {
+            let repo = repo.replace("--", "/");
+            stem.map_or(repo.clone(), |stem| format!("{repo} · {stem}"))
+        }
+        None => stem.unwrap_or(file).to_owned(),
+    }
+}
+
 /// One model `set_model` accepts (a `list_models` row).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -372,11 +403,12 @@ impl ModelOption {
         Some(Self {
             provider: provider.to_owned(),
             model_id: model_id.to_owned(),
-            label: value["label"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(model_id)
-                .to_owned(),
+            label: display_model_name(
+                value["label"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(model_id),
+            ),
             context_window: value["context_window"].as_u64(),
             reasoning: value["reasoning"].as_bool().unwrap_or_default(),
             vision: value["vision"].as_bool(),
@@ -462,6 +494,8 @@ pub struct Model {
     /// Ignore late pages from a history refresh superseded by a new one.
     session_page: Option<(RequestId, u64)>,
     session_pages: Vec<SessionSummary>,
+    /// Local writer locks, keyed by journal and retiring tab, that a list can report as external.
+    retiring_sessions: HashMap<String, u64>,
     /// Confirmed deletions: outstanding list pages (including other tabs') may predate them.
     pub(crate) deleted: HashSet<String>,
     /// The model in force, once the engine reported it.
@@ -471,6 +505,7 @@ pub struct Model {
     /// Models the user can switch to, once loaded.
     pub models: Arc<Vec<ModelOption>>,
     last_discovery: Option<Instant>,
+    discovery_retry_at: Option<Instant>,
     discovering: bool,
     /// Short-lived message for the toast area (a refused request, a failed approval).
     pub toast: Option<String>,
@@ -597,6 +632,13 @@ impl Model {
         });
     }
 
+    pub(crate) fn mask_retiring_session(&mut self, id: &str, tab: u64) {
+        self.retiring_sessions.insert(id.to_owned(), tab);
+        for row in self.sessions.iter_mut().filter(|row| row.id == id) {
+            row.open_elsewhere = false;
+        }
+    }
+
     /// Current connection state.
     pub fn connection(&self) -> &Connection {
         self.connection.as_ref().unwrap_or(&Connection::Starting)
@@ -612,13 +654,28 @@ impl Model {
 
     /// Reserve one provider scan before it is dispatched (the worker acknowledges it later).
     pub fn discover_if_due(&mut self, now: Instant, interval: Duration) -> Option<Command> {
-        if !matches!(self.connection(), Connection::Live { .. }) || self.discovering
-            || self.last_discovery.is_some_and(|last| now.saturating_duration_since(last) < interval) {
+        let due = self.discovery_retry_at.map_or_else(
+            || self.last_discovery.is_none_or(|last| now.saturating_duration_since(last) >= interval),
+            |retry_at| now >= retry_at,
+        );
+        if !due {
+            return None;
+        }
+        self.start_discovery(now, Command::DiscoverModels)
+    }
+
+    pub fn refresh_models(&mut self, now: Instant) -> Option<Command> {
+        self.start_discovery(now, Command::RefreshModels)
+    }
+
+    fn start_discovery(&mut self, now: Instant, command: Command) -> Option<Command> {
+        if !matches!(self.connection(), Connection::Live { .. }) || self.discovering {
             return None;
         }
         self.last_discovery = Some(now);
+        self.discovery_retry_at = None;
         self.discovering = true;
-        Some(Command::DiscoverModels)
+        Some(command)
     }
 
     /// Start voice mode, or talk again while it waits. Replies are asked to suit speech unless
@@ -895,8 +952,10 @@ impl Model {
         match update {
             Update::Connected(ready) => {
                 self.connect(&ready);
-                follow.extend([Command::ListSessions, Command::State, Command::GetSettings]);
+                follow.extend([Command::ListSessions, Command::State]);
+                follow.push(Command::GetSettings);
                 self.discovering = false;
+                self.discovery_retry_at = None;
                 follow.extend(self.discover_if_due(Instant::now(), Duration::ZERO));
             }
             Update::ConnectFailed(error) => self.connection = Some(Connection::Failed(error)),
@@ -912,7 +971,15 @@ impl Model {
                 }
                 match &command {
                     Command::Steer { text, .. } => { self.pending_notes.insert(id, text.clone()); }
-                    Command::ListSessions => {
+                    Command::ListSessions | Command::ListSessionsAfterRetirement(_) => {
+                        if let Command::ListSessionsAfterRetirement(released) = &command {
+                            // This request went out after release and supersedes earlier pages.
+                            for (session, tab) in released {
+                                if self.retiring_sessions.get(session) == Some(tab) {
+                                    self.retiring_sessions.remove(session);
+                                }
+                            }
+                        }
                         self.session_pages.clear();
                         self.session_page = Some((id, 0));
                     }
@@ -968,11 +1035,11 @@ impl Model {
                     Command::LiveStop => self.voice.stopped(),
                     _ => {}
                 }
-                if command == Command::DiscoverModels {
+                if matches!(command, Command::DiscoverModels | Command::RefreshModels) {
                     self.discovering = false;
                 }
                 if matches!(command, Command::Recover) {
-                    self.recovering = false;
+                    self.recovery_failed();
                 }
                 if matches!(command, Command::MessagesPage { .. }) {
                     let from_truncation = self.history_page_from_truncation;
@@ -981,6 +1048,7 @@ impl Model {
                     if from_truncation {
                         return follow;
                     }
+                    self.recovery_failed();
                 }
                 if matches!(command, Command::ApplySettings) {
                     self.applying_settings = self
@@ -1045,6 +1113,28 @@ impl Model {
         follow
     }
 
+    /// Replace the transcript and its Desktop display metadata as one projection.
+    pub(crate) fn load_recovery_snapshot(&mut self, snapshot: &Value) -> bool {
+        if !self.conversation.load_snapshot(snapshot) {
+            return false;
+        }
+        self.approval_previews = snapshot["pending_approvals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(approval_preview)
+            .collect();
+        (self.received_from, self.turn_files) = snapshot["messages"]
+            .as_array()
+            .map(|rows| replay_metadata(rows))
+            .unwrap_or_default();
+        true
+    }
+
+    fn recovery_failed(&mut self) {
+        self.recovering = false;
+    }
+
     fn connect(&mut self, ready: &Ready) {
         self.voice.reset();
         self.conversation.new_connection(ready);
@@ -1107,7 +1197,7 @@ impl Model {
                     return;
                 };
                 if result.is_err() { self.pending_notes.remove(id); }
-                if purpose == Purpose::Models {
+                if matches!(purpose, Purpose::Models | Purpose::ManualModelRefresh) {
                     self.discovering = false;
                 }
                 match (purpose, result) {
@@ -1136,6 +1226,12 @@ impl Model {
                                     let fresh = std::mem::take(&mut self.session_pages)
                                         .into_iter()
                                         .filter(|s| !self.deleted.contains(&s.id) && seen.insert(s.id.clone()))
+                                        .map(|mut row| {
+                                            if self.retiring_sessions.contains_key(&row.id) {
+                                                row.open_elsewhere = false;
+                                            }
+                                            row
+                                        })
                                         .collect();
                                     // Older engines only report journal writes; preserve their legacy ordering workaround.
                                     self.sessions = if page["sessions"].as_array().is_some_and(|rows| rows.iter().any(|r| r["last_conversation_activity"].is_string())) {
@@ -1154,19 +1250,11 @@ impl Model {
                     }
                     (Purpose::Recover, Ok(snapshot)) => {
                         self.recovering = false;
-                        if !self.conversation.load_snapshot(snapshot) {
+                        if !self.load_recovery_snapshot(snapshot) {
+                            self.recovery_failed();
                             self.toast = Some("The engine's recovery snapshot was incomplete; the view may be out of date".into());
                         } else {
-                            self.approval_previews = snapshot["pending_approvals"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(approval_preview)
-                                .collect();
                             let messages = snapshot["messages"].as_array();
-                            (self.received_from, self.turn_files) = messages
-                                .map(|rows| replay_metadata(rows))
-                                .unwrap_or_default();
                             if let Some(messages) = messages {
                                 if has_compaction_truncation(messages) {
                                     // Older engines returned the compacted model view from
@@ -1269,10 +1357,12 @@ impl Model {
                             Err(error) => {
                                 // A refused or failed page never reaches the view or the read cache:
                                 // say so, including on the older-engine fallback path.
+                                let from_truncation = self.history_page_from_truncation;
                                 self.reset_history_pages();
                                 self.recovering = false;
                                 self.toast =
                                     Some(format!("Could not reload the session: {error}"));
+                                if !from_truncation { self.recovery_failed(); }
                             }
                         }
                     }
@@ -1321,7 +1411,14 @@ impl Model {
                             self.history_page_live = Some(state["live"].clone());
                         }
                     }
-                    (Purpose::Models, Ok(page)) => {
+                    (Purpose::Models, Err(error))
+                        if error.code.as_deref() == Some("busy")
+                            && error.message.ends_with(" reads are already running; retry when one finishes") =>
+                    {
+                        // The active-tab pump will retry after a cooldown. Keep the current list.
+                        self.discovery_retry_at = Some(Instant::now() + MODEL_DISCOVERY_RETRY);
+                    }
+                    (Purpose::Models | Purpose::ManualModelRefresh, Ok(page)) => {
                         self.models = Arc::new(page["models"]
                             .as_array()
                             .into_iter()
@@ -1502,7 +1599,7 @@ impl Model {
                             follow.push(Command::State);
                         }
                         if purpose == Purpose::Recover {
-                            self.recovering = false;
+                            self.recovery_failed();
                         }
                         if purpose == Purpose::ApplySettings {
                             self.applying_settings = self
@@ -1809,7 +1906,7 @@ fn describe(command: &Command) -> &'static str {
         Command::Send { .. } => "send the prompt",
         Command::Approve { .. } => "answer the approval",
         Command::Abort => "stop the turn",
-        Command::ListSessions | Command::ListSessionsPage { .. } => "load sessions",
+        Command::ListSessions | Command::ListSessionsAfterRetirement(_) | Command::ListSessionsPage { .. } => "load sessions",
         Command::NewSession => "start a session",
         Command::Resume(_) => "open the session",
         Command::SessionMessages(_) => "read the session",
@@ -1820,7 +1917,7 @@ fn describe(command: &Command) -> &'static str {
         Command::Recover => "reload the session",
         Command::MessagesPage { .. } => "load conversation history",
         Command::State => "read the session settings",
-        Command::DiscoverModels => "refresh models",
+        Command::DiscoverModels | Command::RefreshModels => "refresh models",
         Command::ListImageModels => "load image models",
         Command::SetModel { .. } => "switch the model",
         Command::SetThinking { .. } => "set the reasoning level",
@@ -1859,7 +1956,7 @@ fn purpose_label(purpose: Purpose) -> &'static str {
         Purpose::Recover => "Could not reload the session",
         Purpose::MessagesPage => "Could not load conversation history",
         Purpose::State => "Could not read the session settings",
-        Purpose::Models => "Could not load models",
+        Purpose::Models | Purpose::ManualModelRefresh => "Could not load models",
         Purpose::ImageModels => "Could not load image models",
         Purpose::SetModel => "Could not switch the model",
         Purpose::SetThinking => "Could not set the reasoning level",

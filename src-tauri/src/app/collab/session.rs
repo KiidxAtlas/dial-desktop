@@ -61,20 +61,54 @@ fn choices(model: &Model) -> Vec<Choice> {
         .collect()
 }
 
+/// How long the widget trusts a pick the chat has not reported yet (a failed switch reverts).
+const PICK_CONFIRM_SECONDS: u64 = 20;
+
 /// A model picked in the companion, applied to the Collab chat once its session is open.
 #[derive(Default)]
 pub(super) struct ModelPick {
     pending: Option<(String, String)>,
+    /// The latest pick and its label, shown at once and until the chat reports that model.
+    chosen: Option<Chosen>,
     shown: Option<Option<String>>,
 }
 
+struct Chosen {
+    provider: String,
+    model_id: String,
+    label: String,
+    until: u64,
+}
+
+/// The label a model list gives `provider/model_id`, or a readable name for the ID.
+pub(super) fn model_label(tabs: &crate::tabs::Tabs, provider: &str, model_id: &str) -> String {
+    tabs.iter()
+        .find_map(|tab| {
+            tab.model.models.iter()
+                .find(|m| m.provider == provider && m.model_id == model_id)
+                .map(|m| m.label.clone())
+        })
+        .unwrap_or_else(|| crate::model::display_model_name(model_id))
+}
+
 impl ModelPick {
+    /// Keep the chat's tab until the pick is applied and the chat has reported it.
     pub fn retains_tab(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.chosen.is_some()
     }
 
-    pub fn request(&mut self, provider: String, model_id: String) {
+    pub fn request(&mut self, provider: String, model_id: String, label: String) {
+        self.remember(&provider, &model_id, label);
         self.pending = Some((provider, model_id));
+    }
+
+    fn remember(&mut self, provider: &str, model_id: &str, label: String) {
+        self.chosen = Some(Chosen {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            label,
+            until: super::now() + PICK_CONFIRM_SECONDS,
+        });
     }
 
     /// Forget what the surface shows so the next observation republishes it.
@@ -82,11 +116,15 @@ impl ModelPick {
         self.shown = None;
     }
 
-    pub fn choose(&mut self, tab: &mut Tab, provider: String, model_id: String) -> Result<(), String> {
+    pub fn choose(&mut self, tab: &mut Tab, provider: String, model_id: String, label: String) -> Result<(), String> {
         match tab.session().map(str::to_owned) {
-            Some(session) if !tab.opening_session() => apply(tab, session, provider, model_id),
+            Some(session) if !tab.opening_session() => {
+                apply(tab, session, provider.clone(), model_id.clone())?;
+                self.remember(&provider, &model_id, label);
+                Ok(())
+            }
             _ => {
-                self.request(provider, model_id);
+                self.request(provider, model_id, label);
                 Ok(())
             }
         }
@@ -94,21 +132,41 @@ impl ModelPick {
 
     /// Applies a deferred pick when the chat is ready; returns the chip label when it changed.
     pub fn observe(&mut self, tab: Option<&mut Tab>, ready: bool) -> Option<Option<String>> {
-        let tab = tab?;
-        if ready
-            && let Some(session) = tab.session().map(str::to_owned)
-            && let Some((provider, model_id)) = self.pending.take()
-            && let Err(error) = apply(tab, session, provider, model_id)
-        {
-            tab.model.toast = Some(format!("Collab could not switch models: {error}"));
+        let current = match tab {
+            Some(tab) => {
+                if ready
+                    && let Some(session) = tab.session().map(str::to_owned)
+                    && let Some((provider, model_id)) = self.pending.take()
+                    && let Err(error) = apply(tab, session, provider, model_id)
+                {
+                    tab.model.toast = Some(format!("Collab could not switch models: {error}"));
+                    self.chosen = None;
+                }
+                Some(tab.model.current_model.as_ref().map(|current| {
+                    let label = tab.model
+                        .models
+                        .iter()
+                        .find(|m| m.provider == current.provider && m.model_id == current.model_id)
+                        .map_or_else(|| crate::model::display_model_name(&current.model_id), |m| m.label.clone());
+                    (current.provider.clone(), current.model_id.clone(), label)
+                }))
+            }
+            None => None,
+        };
+        if let Some(chosen) = &self.chosen {
+            let reported = current.as_ref().and_then(Option::as_ref)
+                .is_some_and(|(provider, model_id, _)| *provider == chosen.provider && *model_id == chosen.model_id);
+            let waiting = self.pending.is_some();
+            if reported || (!waiting && super::now() >= chosen.until) {
+                self.chosen = None;
+            }
         }
-        let label = tab.model.current_model.as_ref().map(|current| {
-            tab.model
-                .models
-                .iter()
-                .find(|m| m.provider == current.provider && m.model_id == current.model_id)
-                .map_or_else(|| current.model_id.clone(), |m| m.label.clone())
-        });
+        let label = match (&self.chosen, current) {
+            (Some(chosen), _) => Some(chosen.label.clone()),
+            (None, Some(current)) => current.map(|(_, _, label)| label),
+            // No chat tab: keep what the surface shows.
+            (None, None) => return None,
+        };
         if self.shown.as_ref() == Some(&label) {
             return None;
         }
@@ -223,6 +281,19 @@ impl Voice {
                     self.requested = false;
                     problem = Some("Could not open the Collab chat for voice mode".into());
                 }
+            }
+        }
+        // The widget mic is a toggle: while it owns voice mode, a pause for silence listens
+        // again instead of waiting for a tap the widget has no control for.
+        if self.owns_voice && ready && allow_work
+            && let Some(tab) = tab.as_deref_mut()
+            && !tab.protects_work()
+            && tab.model.can_send()
+            && let Some(mut command) = tab.model.voice.listen_again()
+        {
+            prepare(&mut command, tab);
+            if let Err(error) = tab.enqueue(command) {
+                tab.model.voice.listen_not_sent(&error);
             }
         }
         let voice = tab.as_ref().map(|tab| &tab.model.voice);
@@ -423,8 +494,8 @@ pub(crate) struct MindView {
     pub leads: Vec<dial_collab::mind::SavedLead>,
     /// Things that change the project or the world, waiting for the user's OK.
     pub proposals: Vec<dial_collab::mind::SavedProposal>,
-    /// Finished research the user has not heard yet.
-    pub unread: usize,
+    /// Recent read-only reports to review without another model turn.
+    pub findings: Vec<dial_collab::mind::Finding>,
     pub check_in_at: Option<u64>,
     /// Held by the user: no research starts on its own.
     pub held: bool,

@@ -1,4 +1,5 @@
 import type { Entry, TranscriptHit } from './types';
+import { bookkeeping } from './toolFolds.ts';
 
 type Field = 'text' | 'reasoning' | 'label' | 'target' | 'input' | 'output' | 'message' | 'sender';
 export interface TextMatch { entry: number; field: Field; start: number; end: number }
@@ -21,6 +22,8 @@ export function findOccurrences(entries: Entry[], query: string): TextMatch[] {
   const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
   const hits: TextMatch[] = [];
   entries.forEach((row, entry) => {
+    // Hidden bookkeeping lines would be matches nobody can see.
+    if (bookkeeping(row)) return;
     for (const [field, text] of fields(row)) {
       for (const m of text.matchAll(pattern)) hits.push({ entry, field, start: m.index!, end: m.index! + m[0].length });
     }

@@ -14,10 +14,11 @@ for (const optedIn of [false, true]) {
       removeItem: key => values.delete(key),
     } });
     t.after(() => original ? Object.defineProperty(globalThis, 'localStorage', original) : delete globalThis.localStorage);
-    const expected = { narrowWidth: 360, wideWidth: 700, previewAutoOpenOptIn: optedIn };
+    const expected = { narrowWidth: 360, wideWidth: 700, sidebarWidth: null, previewAutoOpenOptIn: optedIn };
     assert.deepEqual(workspacePreference.read(), expected);
     assert.deepEqual([...values], [['dial.files.recent', '{}'], ['dial.workspace.v1', JSON.stringify(expected)]]);
-    workspacePreference.write({ ...expected, previewAutoOpenOptIn: !optedIn });
-    assert.deepEqual(workspacePreference.read(), { ...expected, previewAutoOpenOptIn: !optedIn });
+    const updated = { ...expected, sidebarWidth: 340, previewAutoOpenOptIn: !optedIn };
+    workspacePreference.write(updated);
+    assert.deepEqual(workspacePreference.read(), updated);
   });
 }

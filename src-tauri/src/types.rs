@@ -1169,7 +1169,8 @@ fn context(def: &TypeDef, count: usize, scope: Scope) -> String {
     };
     let task = if def.has_app() {
         "Change the app with types_edit (read it first with types_source) or rewrite it with \
-         types_update; call types_guide if you need the window.dial API or the quality bar."
+         types_update; call types_guide if you need the window.dial API, the libraries an app can \
+         load from a CDN (three.js, Vue, maps, charts, physics, audio) or the quality bar."
             .to_owned()
     } else {
         format!("It has no app yet: build it now, following this guide.\n{APP_GUIDE}")

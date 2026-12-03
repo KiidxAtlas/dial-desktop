@@ -34,8 +34,7 @@ swiftc -swift-version 5 -O -target arm64-apple-macosx15.0 "$here/prepare/Prepare
 sign "$dir/dial-mac-prepare"
 echo "built and signed $dir/dial-mac-prepare"
 
-# The DIAL_TOOLS disc attached during preparation: the companion, its LaunchAgent and its installer,
-# as described in prepare/README.md. The user runs the installer inside the guest.
+# The DIAL_TOOLS disc carries a guest-only Installer package plus the offline shell fallback.
 stage=$(mktemp -d "${TMPDIR:-/tmp}/dial-tools.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/tools"
@@ -98,6 +97,38 @@ echo "turn on automatic login, then shut this Mac down from the Apple menu."
 SH
 chmod 0755 "$stage/tools/install-dial-companion.sh"
 (cd "$stage/tools" && shasum -a 256 dial-guest com.dial.guest-companion.plist install-dial-companion.sh > SHA256SUMS)
+
+# Installer.app handles guest administrator consent. The package refuses physical Macs before
+# writing its payload, and installs the same signed binary and LaunchAgent as the shell fallback.
+support="$stage/payload/Library/Application Support/Dial"
+agents="$stage/payload/Library/LaunchAgents"
+mkdir -p "$support" "$agents" "$stage/scripts"
+install -m 0755 "$stage/tools/dial-guest" "$support/dial-guest"
+install -m 0644 "$stage/tools/com.dial.guest-companion.plist" "$agents/com.dial.guest-companion.plist"
+cat > "$stage/scripts/preinstall" <<'SH'
+#!/bin/sh
+set -eu
+# Refuse installs onto another volume, even when Installer is running in a guest.
+if [ "${3:-}" != / ] || [ "$(/usr/sbin/sysctl -n kern.hv_vmm_present 2>/dev/null || true)" != 1 ]; then
+    echo "Install the Dial Guest Companion inside the virtual Mac, onto its startup disk." >&2
+    exit 1
+fi
+SH
+chmod 0755 "$stage/scripts/preinstall"
+pkgbuild --root "$stage/payload" --scripts "$stage/scripts" --ownership recommended \
+    --identifier com.dial.guest-companion --version 1 --install-location / \
+    "$stage/tools/Dial Guest Companion.pkg"
+
+cat > "$stage/tools/Start Here.txt" <<'TEXT'
+Finish setting up this virtual Mac
+
+1. Open Dial Guest Companion.pkg from this disc and click Install. Use your virtual Mac's local administrator password if asked.
+2. In the virtual Mac's System Settings > Privacy & Security, add /Library/Application Support/Dial/dial-guest to Screen & System Audio Recording (or Screen Recording) and Accessibility.
+3. In Users & Groups, set Automatic login to your local setup account. Automatic login is unavailable if FileVault is on.
+4. Shut down from the virtual Mac's Apple menu. Dial imports it after shutdown. Do not close the setup window first.
+
+These instructions apply to the virtual Mac only. You do not need to grant these permissions on your real Mac or sign in with an Apple Account.
+TEXT
 rm -f "$dir/dial-tools.iso"
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name DIAL_TOOLS -o "$dir/dial-tools.iso" "$stage/tools"
 echo "built $dir/dial-tools.iso"

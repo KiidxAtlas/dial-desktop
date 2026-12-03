@@ -14,9 +14,6 @@ fn main() {
         std::process::exit(browser_mcp::run());
     }
 
-    // First, while single-threaded: a Finder launch lacks the shell's PATH and API keys.
-    launcher::import_shell_env();
-
     let cli = match cli::parse(std::env::args_os().skip(1)) {
         Ok(cli) => cli,
         Err(error) => {
@@ -28,6 +25,8 @@ fn main() {
         println!("{USAGE}");
         return;
     }
+
+    launcher::import_shell_env();
 
     let home = launcher::home_dir();
     let recents = Recents::load(Recents::default_file(home.as_deref()));

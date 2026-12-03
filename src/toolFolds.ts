@@ -2,80 +2,47 @@
 // messages and status lines that arrive among them) on one line, including while it runs. The
 // line summarizes the burst; its rows open beneath it.
 import type { Review } from "./turnReview";
-import type { Entry, ToolEntry } from "./types";
+import type { Entry, ToolActivity, ToolEntry } from "./types";
 
 type ReceivedEntry = Extract<Entry, { kind: "received" }>;
+type AssistantEntry = Extract<Entry, { kind: "assistant" }>;
 type NoticeEntry = Extract<Entry, { kind: "notice" }>;
 
-type Kind = "read" | "search" | "edit" | "run" | "web" | "image" | "other";
+type Kind = "read" | "search" | "edit" | "run" | "check" | "web" | "image" | "other";
 
 function kind(tool: ToolEntry): Kind {
-  if (tool.check) return "run";
-  switch (tool.label.toLowerCase()) {
-    case "read": case "view": case "open":
-      return "read";
-    case "search": case "find": case "grep": case "glob": case "ast_search": case "list":
-      return "search";
-    case "write": case "edit": case "ast_edit": case "create": case "delete": case "move":
-      return "edit";
-    case "run": case "bash": case "bg": case "background": case "verify": case "check": case "test":
-      return "run";
-    case "web": case "web search": case "web_search": case "fetch":
-      return "web";
-    case "generate image": case "image_gen":
-      return "image";
+  switch (tool.activity) {
+    case "read": case "search": case "edit": case "run": case "web": case "image":
+      return tool.activity;
+    case "write": return "edit";
+    case "verify": return "check";
+    case "webSearch": return "web";
+    default: return "other";
   }
-  return "other";
 }
 
-/** Calls that wait on the user stand on their own instead of joining a burst. */
-function breaksRun(tool: ToolEntry) {
-  return ["ask", "question"].includes(tool.label.toLowerCase());
+const PHASE: Record<ToolActivity, string> = {
+  read: "Reading", inspect: "Inspecting", search: "Searching", write: "Writing", edit: "Editing",
+  run: "Running commands", jobs: "Managing jobs", verify: "Verifying", verifyPlan: "Reviewing the check plan",
+  web: "Browsing the web", webSearch: "Searching the web", image: "Generating an image",
+  plan: "Making the plan", workers: "Coordinating workers", ask: "Asking you", other: "Working",
+};
+
+/** What a call is doing, independent of the card label. */
+export function phaseOf(tool: Pick<ToolEntry, "activity">): string {
+  return PHASE[tool.activity];
 }
 
-/**
- * What a call is doing, as a present-tense phase for the live line: "Reading", "Editing",
- * "Verifying". Unknown tools read as "Working".
- */
-export function phaseOf(tool: Pick<ToolEntry, "label" | "check">): string {
-  if (tool.check) return "Verifying";
-  switch (tool.label.toLowerCase()) {
-    case "read": case "view": case "open":
-      return "Reading";
-    case "search": case "find": case "grep": case "glob": case "ast_search": case "list":
-      return "Searching";
-    case "write": case "create":
-      return "Writing";
-    case "edit": case "ast_edit":
-      return "Editing";
-    case "delete":
-      return "Deleting files";
-    case "move":
-      return "Moving files";
-    case "verify": case "check": case "test":
-      return "Verifying";
-    case "run": case "bash": case "bg": case "background":
-      return "Running commands";
-    case "web search": case "web_search":
-      return "Searching the web";
-    case "web": case "fetch":
-      return "Browsing the web";
-    case "generate image": case "image_gen":
-      return "Generating an image";
-    case "todo": case "todos": case "plan": case "update_plan": case "todo_write":
-      return "Making the plan";
-    case "task": case "agent": case "delegate":
-      return "Delegating";
-    case "ask": case "question":
-      return "Asking you";
-  }
-  return "Working";
+/** Calls that operate on a file can offer a link when the target is a single project path. */
+export function namesFile(tool: Pick<ToolEntry, "activity">): boolean {
+  return tool.activity === "read" || tool.activity === "edit" || tool.activity === "write";
 }
 
-/** One transcript row a run folds away, with its index in the conversation. */
+/** One transcript row a run folds away, with its index in the conversation. An assistant entry
+ * here is a working note Dial wrote between calls, not the turn's answer. */
 export interface RunItem {
   index: number;
-  entry: ToolEntry | ReceivedEntry | NoticeEntry;
+  entry: ToolEntry | ReceivedEntry | NoticeEntry | AssistantEntry;
 }
 
 export interface ToolRun {
@@ -95,38 +62,67 @@ function incidental(entry: NoticeEntry) {
   return entry.lane === null || entry.lane === "context";
 }
 
+/** Lines an engine prints for its own bookkeeping at the start of a turn: the model route and
+ * limits, raw VCS state, the client's panels, peer counts and context use. The model gets them;
+ * the sidebar, title bar and context meter already show what a person needs. */
+const BOOKKEEPING = [
+  /^Active runtime limits: /,
+  /^Workspace VCS: /,
+  /^Client context: /,
+  /^\d+ other Dial session\(s\) active in this checkout\./,
+  /^No other Dial sessions are active in this checkout\.$/,
+  /^About \d+% of the context budget is used before automatic compaction\.$/,
+];
+
+/** A plain status line (no lane, no kind) that is engine bookkeeping, not shown in the transcript. */
+export function bookkeeping(entry: Entry): boolean {
+  return entry.kind === "notice" && entry.lane === null && entry.noticeKind === null && BOOKKEEPING.some((line) => line.test(entry.message));
+}
+
 /**
  * Consecutive calls and received messages form one run. Status lines between them join it;
- * ones before or after it stay in view. Prompts, answers, errors, alerts, dividers and calls
- * that ask the user break it. `session` scopes the key of a run that opens with a message.
+ * ones before or after it stay in view. Reasoning-only rows can join once a call follows,
+ * but assistant messages with visible text (including diagrams and cards) always break the run.
+ * Prompts, errors, alerts, dividers and calls that ask the user also break a run. `session`
+ * scopes the key of a run that opens with a message or a reasoning-only row.
  */
 export function toolRuns(entries: readonly Entry[], session: string | null = null): Map<number, ToolRun> {
   const out = new Map<number, ToolRun>();
   let previous: ToolRun | undefined;
-  /** Status lines since the run's last call or message; they join it only if it continues. */
-  let asides: RunItem[] = [];
+  /** Reasoning-only rows and status lines since the last call or message, held until another call follows. */
+  let held: RunItem[] = [];
   let asked = false;
   entries.forEach((entry, index) => {
+    if (bookkeeping(entry)) return;
     if (entry.kind === "notice" && incidental(entry)) {
-      if (previous) asides.push({ index, entry });
+      if (previous || held.length) held.push({ index, entry });
+      return;
+    }
+    if (entry.kind === "assistant" && !entry.text.trim()) {
+      held.push({ index, entry });
       return;
     }
     if (entry.kind !== "tool" && entry.kind !== "received") {
       previous = undefined;
-      asides = [];
+      held = [];
       return;
     }
-    const asks = entry.kind === "tool" && breaksRun(entry);
+    // Calls that wait on the user stand on their own instead of joining a burst.
+    const asks = entry.kind === "tool" && entry.activity === "ask";
     if (previous && !asks && !asked) {
-      previous.items.push(...asides, { index, entry });
+      previous.items.push(...held, { index, entry });
       previous.end = index;
+    } else if (!asks && held[0]?.entry.kind === "assistant") {
+      const start = held[0].index;
+      previous = { start, end: index, key: `fold:${session ?? "new"}:note:${start}`, tools: [], items: [...held, { index, entry }] };
+      out.set(start, previous);
     } else {
       const key = entry.kind === "tool" ? entry.key : `${session ?? "new"}:received:${index}`;
       previous = { start: index, end: index, key: `fold:${key}`, tools: [], items: [{ index, entry }] };
       out.set(index, previous);
     }
     if (entry.kind === "tool") previous.tools.push(entry);
-    asides = [];
+    held = [];
     asked = asks;
   });
   return out;
@@ -191,6 +187,7 @@ function summaryParts(run: ToolRun): Part[] {
           return `edited ${plural(files || list.length, "file")}`;
         }
         case "run": return `ran ${plural(list.length, "command")}`;
+        case "check": return plural(list.length, "check call");
         case "web": return plural(list.length, "web lookup");
         case "image": return `generated ${plural(list.reduce((n, t) => n + Math.max(1, t.images.length), 0), "image")}`;
         case "other": return `used ${plural(list.length, "tool")}`;
@@ -208,7 +205,7 @@ export function runSummary(run: ToolRun): string {
 }
 
 /** What a run changed, before what it looked at. */
-const WEIGHT: Record<Kind | "message", number> = { edit: 0, image: 1, run: 2, other: 3, web: 4, search: 5, read: 6, message: 7 };
+const WEIGHT: Record<Kind | "message", number> = { edit: 0, image: 1, check: 2, run: 3, other: 4, web: 5, search: 6, read: 7, message: 8 };
 
 /** The run's headline: its weightiest `max` parts, the rest as a count.
  *  "Edited 2 files, generated 1 image · 2 more". The full line is `runSummary`. */

@@ -9,9 +9,15 @@ engine are released separately; the engine's notes are in its own
 ## [Unreleased]
 
 ### Conversation
+- Desktop chats use private `dial rpc` workers and reopen saved conversations by exact session ID.
+- Automatic model discovery keeps the current model list and retries quietly if the engine's background reads are full. A manual refresh still reports a refusal.
+- Reasoning stays in the transcript as a compact, expandable row with an optional one-line preview. Expand it while Dial is thinking or revisit it after the answer.
+- Assistant messages, including diagrams and interactive cards, stay visible in the conversation when more tool calls follow.
+- The transcript follows incoming lines smoothly and keeps its place when Turn results load after reopening a session.
 - Command approvals distinguish session-only permission from saved project rules and show why a request can only be allowed once when the engine reports its approval scope.
 - Collab uses one companion window on macOS, Windows, and Linux. On macOS you can attach a screenshot of a region, a window, or the main display. Closing the companion or switching projects cancels pending capture.
 - Collab greets you when opened, speaks the greeting if **Speak replies** is enabled, and uses its saved project conversation to pick up where you left off. An updated engine gives it a consistent coworker personality for brainstorming and doing work together.
+- Collab research returns its report or failure directly to a review panel in the companion and saved chat. A topic stays focused, and a finished report no longer sends a second model turn or replaces the conversation.
 - Session opens that need a second engine stay in the original project after a project switch. Collab messages waiting to reopen a chat are no longer dropped if a Desktop restart is canceled.
 - Stop, approvals, and question responses stay with the chat and engine that showed them. A replaced engine cannot receive a delayed click for the old one.
 - Question answers wait for Engine to confirm presentation. If presentation is refused, retry without losing your draft.
@@ -26,8 +32,12 @@ engine are released separately; the engine's notes are in its own
   that separates what the sources show from a possible explanation.
 - Worker Activity and `/workers` show queued draft dependencies and stale worker results. Queued
   workers stay visible without offering a message action before they launch.
+- Use `/goal guided` or `/goal contract` for goal workflows and **Session modes** (or `/mode`)
+  for **Read-only tools** and **Offer skills**. Their old standalone shortcuts are gone, along
+  with `/prewalk`, `/ratchet`, `/tan` and `/outcome`. Project commands and skills are unchanged.
 
 ### Settings
+- **Settings → Compaction** brings compaction controls together. Choose Auto, a percentage of the model’s available context, or a fixed token count, and apply it everywhere or just in this project.
 - Settings report the outcome of each individual write, and linked image settings save together on supported engines. A lost reply is shown as unconfirmed, not as a successful save.
 - Editing or removing one custom provider uses that endpoint’s saved layer, not the layer of a different endpoint.
 - **Restart engine** confirms the exact session reopened before clearing its restart reminder, even if you switch projects while it starts.

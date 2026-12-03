@@ -385,8 +385,10 @@ impl AppRunner {
             Plan::MacOs(_) => None,
         };
         let mut command = match &plan {
-            Plan::Qemu(runtime) => qemu_command(runtime, &dir, root, share_project, vnc.as_deref())?,
-            Plan::MacOs(mac) => macos_command(mac, &dir, root, share_project)?,
+            Plan::Qemu(runtime) => {
+                qemu_command(runtime, &dir, root, share_project, vnc.as_deref())?
+            }
+            Plan::MacOs(mac) => macos_command(mac, &dir, root, share_project, origin)?,
         };
         let mut child = command
             .spawn()
@@ -1058,16 +1060,23 @@ fn macos_command(
     dir: &Path,
     root: &Path,
     share_project: bool,
+    origin: Origin,
 ) -> Result<Command, AppRunError> {
     macos::stage(mac, dir).map_err(|e| start_failed(&e))?;
     let share_iso = share_iso_for(root, dir, share_project)?;
     let log = create_log(dir, "helper.log")?;
-    Ok(guest_command(
+    let mut command = guest_command(
         &mac.helper,
         macos::args(dir, share_iso.as_deref()),
         dir,
         log,
-    ))
+    );
+    // A native boot window is for the user. Agent launches stay headless and use the same
+    // companion handshake and frame/input restrictions as before.
+    if origin == Origin::User {
+        command.env("DIAL_MAC_GUEST_STARTUP_DISPLAY", "1");
+    }
+    Ok(command)
 }
 
 /// The read-only project snapshot, when the user chose to share the project.

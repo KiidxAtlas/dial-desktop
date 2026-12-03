@@ -10,6 +10,10 @@ build the whole app; there are no built-in layouts. Make it something the user i
   workouts a log with charts;
 - a game becomes a game you can actually play, with its best scores kept.
 
+A list of cards with an "Add" form is the fallback, not the goal: build what the thing is in
+real life (a shelf, a map, a sky, a board, a timeline, a studio), with the interactions that come
+with it, and use real libraries to get there (see "Libraries").
+
 ## How it runs
 
 The app is one HTML document (`html`, up to 1 MB) shown in a sandboxed frame that fills the Type's
@@ -23,6 +27,47 @@ and scripts, styles, fonts and images may load from https CDNs (`https://cdn.jsd
 `https://esm.sh`, `https://fonts.googleapis.com`). Plain JS or ES modules from a CDN; no build
 step. Never embed API keys the user did not give you. Handle offline and failed requests with a
 clear message and a retry.
+
+## Libraries
+
+Use a library whenever it makes the app better than hand-written DOM code would: 3D, maps,
+charts, physics, audio, animation, drag and drop, a component framework for a large UI. Load it
+from a CDN as an ES module (an import map keeps imports short) or a classic script:
+
+```html
+<script type="importmap">{"imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+  "vue": "https://cdn.jsdelivr.net/npm/vue@3.5/dist/vue.esm-browser.prod.js"
+}}</script>
+<script type="module">
+  import * as THREE from "three";
+  import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+</script>
+```
+
+Known to work this way (`https://cdn.jsdelivr.net/npm/<package>@<major>/+esm` loads most npm
+packages as a module; `https://esm.sh/<package>` is the alternative):
+- 3D and games: `three` (with `three/addons/` for controls, loaders, post-processing), `pixi.js@8`,
+  `phaser@3` (classic script `dist/phaser.min.js`), `matter-js` or `@dimforge/rapier2d-compat` for
+  physics, `canvas-confetti`.
+- UI frameworks: `vue@3` (the `vue.esm-browser` build compiles templates in the page, so
+  `createApp({ template: ... })` and components as objects work without a build), `petite-vue`,
+  `alpinejs@3` (classic script `dist/cdn.min.js`, `defer`), Preact with `htm`
+  (`https://esm.sh/htm/preact/standalone`), `@tailwindcss/browser@4` (classic script) for
+  utility CSS.
+- Data and maps: `chart.js@4`, `d3@7`, `echarts@5`, `leaflet@1.9` (script `dist/leaflet.js` plus
+  `dist/leaflet.css`; OpenStreetMap tiles from `https://tile.openstreetmap.org/{z}/{x}/{y}.png`),
+  `maplibre-gl@4`.
+- Motion and sound: `gsap@3`, `motion@11`, `tone@15` (start audio from a click), `howler@2`.
+- Content and interaction: `marked` + `dompurify` for markdown, `sortablejs` for drag-to-reorder,
+  `dayjs`, `fuse.js` for fuzzy search, `lucide` icons, Google Fonts.
+
+Frameworks that need a build step or a server (Nuxt, Next, SvelteKit, Vite, Angular, `.vue` or
+`.jsx` files) cannot run here: build the same thing with Vue, Preact + htm or Alpine from the CDN,
+with hash-based views (`#/recipe/abc`) instead of a router. Pin the major version, keep to a few
+libraries that each earn their place, and check the console errors in `types_screenshot`: a
+wrong CDN path shows up there.
 
 The frame is cross-origin, and the system webview throttles `requestAnimationFrame`, CSS
 transitions and animations in it until the user first clicks inside it. So never let what the app
@@ -68,14 +113,20 @@ Let the user add, edit and remove items in the app itself, not only through the 
 
 ## Build and check
 
-1. Choose `fields` and write the app: `types_update` with `changes.html` (or `htmlFile`, a file
+1. Design first, in a few lines of your own reply: what this Type is in real life and who opens
+   it, the one screen it is mostly used on, its signature interaction (what makes it more than a
+   list), the visual concept (palette, type, texture, motion) and the libraries it needs. Then
+   build that, not a generic layout.
+2. Choose `fields` and write the app: `types_update` with `changes.html` (or `htmlFile`, a file
    you wrote with your own tools), or `types_create` for a new Type. Set `icon`, `accent` and a
    one-line `description` too.
-2. Save what the user gave you with `types_add_item` (images as absolute local paths).
-3. If the Type is not on screen, `types_open` it. Then `types_screenshot`: look at it critically
+3. Save what the user gave you with `types_add_item` (images as absolute local paths).
+4. If the Type is not on screen, `types_open` it. Then `types_screenshot`: look at it critically
    (alignment, overflow, contrast, empty space, broken images) and read the console errors it
    reports.
-4. Exercise it with `types_run` (click the add button, fill the form, start the game, check what
+5. Exercise it with `types_run` (click the add button, fill the form, start the game, check what
    the DOM shows), and look again.
-5. Fix with `types_edit` (exact find/replace, after `types_source`) and repeat 3-5 until it looks
-   finished. Never end a turn without having looked at the result.
+6. Fix with `types_edit` (exact find/replace, after `types_source`) and repeat 4-6 until it looks
+   finished. Ask yourself whether it looks like a product made for this content or like a
+   template; if a template, push it further. Never end a turn without having looked at the
+   result.

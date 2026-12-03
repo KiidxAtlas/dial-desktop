@@ -16,6 +16,7 @@ use std::time::Duration;
 #[cfg(test)]
 mod tests;
 pub(crate) mod watch;
+pub(crate) mod provider_setup;
 
 /// Engine startup can include model discovery; give it room before calling it failed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -184,6 +185,8 @@ pub enum Command {
     Abort,
     /// Refresh the sidebar's session list.
     ListSessions,
+    /// Refresh after these local workers have released their journals (same wire request).
+    ListSessionsAfterRetirement(Vec<(String, u64)>),
     ListSessionsPage {
         offset: u64,
         after: RequestId,
@@ -214,6 +217,8 @@ pub enum Command {
     /// Load the models after the engine re-queries signed-in and configured providers
     /// (`list_models` with `refresh: true`), so account listings such as Antigravity's are current.
     DiscoverModels,
+    /// The same scan, explicitly requested by the user rather than scheduled by Desktop.
+    RefreshModels,
     /// Load the models that generate images (`list_models` with `purpose: "image"`).
     ListImageModels,
     /// Switch this session's model.
@@ -324,6 +329,7 @@ pub enum Purpose {
     MessagesPage,
     State,
     Models,
+    ManualModelRefresh,
     ImageModels,
     SetModel,
     SetThinking,
@@ -427,7 +433,7 @@ impl Command {
                 json!({ "approval_id": approval_id, "decision": decision_str(*decision) }),
             ),
             Self::Abort => (Purpose::Abort, "abort", json!({})),
-            Self::ListSessions => (
+            Self::ListSessions | Self::ListSessionsAfterRetirement(_) => (
                 Purpose::Sessions,
                 "list_sessions",
                 json!({ "limit": SESSION_PAGE, "include_empty": true }),
@@ -439,7 +445,7 @@ impl Command {
             ),
             Self::NewSession => (Purpose::NewSession, "new_session", json!({})),
             Self::Resume(id) => (Purpose::Resume, "resume", json!({ "session_id": id })),
-            Self::SessionMessages(id) => (Purpose::SessionMessages, "session_messages", json!({ "session_id": id })),
+            Self::SessionMessages(id) => (Purpose::SessionMessages, "session_messages", json!({ "session_id": id, "recent": true })),
             Self::DeleteSession(id) => (
                 Purpose::DeleteSession,
                 "delete_session",
@@ -456,6 +462,7 @@ impl Command {
             ),
             Self::State => (Purpose::State, "state", json!({})),
             Self::DiscoverModels => (Purpose::Models, "list_models", json!({ "refresh": true })),
+            Self::RefreshModels => (Purpose::ManualModelRefresh, "list_models", json!({ "refresh": true })),
             Self::ListImageModels => (
                 Purpose::ImageModels,
                 "list_models",
@@ -758,9 +765,32 @@ struct Work {
 enum Call {
     Command(Box<Command>),
     Rpc(&'static str, Value),
+    ForkBefore(ForkBefore),
     Settings(SettingsWrite, SettingScope),
     Watch { session: String, request: watch::Request },
     Preset { session: String, roles: Value, main: Option<PresetModel> },
+}
+
+const FORK_BEFORE: &str = "fork_before";
+
+#[derive(serde::Serialize)]
+pub struct ForkBefore {
+    pub workspace_root: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub occurrence: usize,
+    pub matches: usize,
+}
+
+impl ForkBefore {
+    pub fn copied_session(source: &str, reply: &Value) -> Result<String, String> {
+        let id = reply["session_id"].as_str()
+            .filter(|id| !id.is_empty() && *id != source);
+        match id {
+            Some(id) if reply["forked_from"] == source => Ok(id.to_owned()),
+            _ => Err("Dial did not confirm a new session from this source. Check the session list before trying again.".into()),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -810,17 +840,23 @@ pub struct Engine {
 impl Engine {
     /// Start the engine described by `launch` on a worker thread.
     pub fn spawn(launch: Launch, waker: Waker) -> Self {
-        Self::spawn_after(launch, waker, None)
-    }
-
-    pub fn spawn_after(launch: Launch, waker: Waker, previous: Option<Weak<AtomicBool>>) -> Self {
-        Self::spawn_with(move || launch, waker, previous)
+        Self::spawn_with(move || launch, waker, None, false)
     }
 
     pub(crate) fn spawn_with(
         prepare: impl FnOnce() -> Launch + Send + 'static,
         waker: Waker,
         previous: Option<Weak<AtomicBool>>,
+        allow_legacy_private_fork: bool,
+    ) -> Self {
+        Self::spawn_checked(move || Ok(prepare()), waker, previous, allow_legacy_private_fork)
+    }
+
+    pub(super) fn spawn_checked(
+        prepare: impl FnOnce() -> Result<Launch, String> + Send + 'static,
+        waker: Waker,
+        previous: Option<Weak<AtomicBool>>,
+        allow_legacy_private_fork: bool,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
@@ -846,9 +882,16 @@ impl Engine {
                         thread::sleep(PREVIOUS_SHUTDOWN_POLL);
                     }
                 }
-                let launch = prepare();
                 if !worker_stop.load(Ordering::SeqCst) {
-                    run(&launch, &command_rx, &update_tx, &worker_stop, &worker_poll_waker, &waker);
+                    match prepare() {
+                        Ok(launch) if !worker_stop.load(Ordering::SeqCst) => {
+                            run(&launch, allow_legacy_private_fork, &command_rx, &update_tx, &worker_stop, &worker_poll_waker, &waker);
+                        }
+                        Err(error) if !worker_stop.load(Ordering::SeqCst) => {
+                            let _ = update_tx.send(Update::ConnectFailed(error));
+                        }
+                        _ => {}
+                    }
                 }
                 let _ = done_tx.send(());
                 waker();
@@ -889,6 +932,10 @@ impl Engine {
 
     pub fn rpc(&self, method: &'static str, params: Value) -> Result<RpcReply, String> {
         self.with_reply(Call::Rpc(method, params))
+    }
+
+    pub fn fork_before(&self, request: ForkBefore) -> Result<RpcReply, String> {
+        self.with_reply(Call::ForkBefore(request))
     }
 
     pub fn write_settings(&self, write: SettingsWrite, scope: SettingScope) -> Result<RpcReply, String> {
@@ -936,12 +983,17 @@ impl Engine {
         self.updates.try_iter().collect()
     }
 
-    /// Ask the engine to shut down gracefully and wait a bounded time for it.
-    pub fn shutdown(&mut self) {
+    /// Stop accepting work and wake the worker without blocking the caller.
+    pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(waker) = self.poll_waker.get() {
             waker.wake();
         }
+    }
+
+    /// Ask the engine to shut down gracefully and wait a bounded time for it.
+    pub fn shutdown(&mut self) {
+        self.request_stop();
         // A worker still inside the connect handshake cannot see the flag; do not block the UI on
         if self
             .done
@@ -962,7 +1014,9 @@ impl Drop for Engine {
     }
 }
 
-pub fn fork_before(
+// Compatibility only: the old native protocol can fork and rewind only as two operations.
+// Do not use this on a shared connection or after an attempted authoritative RPC.
+fn legacy_private_fork_before(
     launch: &Launch,
     source: &str,
     prompt: &str,
@@ -974,8 +1028,8 @@ pub fn fork_before(
     }
     let mut client = Client::connect(launch, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
     let result = (|| {
-        if !client.supports("branch_session") {
-            return Err("This engine does not support branching".into());
+        if !legacy_private_fork_supported(&client) {
+            return Err("The private engine's fork support changed. Reconnect before trying again.".into());
         }
         let mut rpc = |method: &str, params| {
             client
@@ -1046,8 +1100,35 @@ pub fn fork_before(
     result
 }
 
+fn legacy_private_fork_supported(client: &Client) -> bool {
+    !client.ready().session_id.is_empty()
+        && client.ready().raw["features"]["shared_service"].is_null()
+        && client.ready().raw["features"]["journal_free"].is_null()
+        && !client.supports(FORK_BEFORE)
+        && ["state", "fork_session", "branch_session", "messages_page", "shutdown"]
+            .into_iter().all(|method| client.supports(method))
+}
+
+fn legacy_fork_from_active(client: &mut Client, launch: &Launch, request: &ForkBefore) -> Result<Value, String> {
+    // Keep the active Desktop worker serialized through this compatibility-only call. An earlier
+    // queued send/switch must not be able to race the check of the live legacy source.
+    if client.outstanding().iter().any(|item| item.effect == dial_client::Effect::MayHaveApplied) {
+        return Err("Wait for the current session operation to finish".into());
+    }
+    let state = client.call("state", json!({}), Duration::from_secs(15)).map_err(|error| error.to_string())?;
+    if state["workspace"]["root"] != request.workspace_root || state["session_id"] != request.session_id {
+        return Err("The active session changed; try again from that session".into());
+    }
+    if state["busy"] != false {
+        return Err("Wait for the turn to finish".into());
+    }
+    let id = legacy_private_fork_before(launch, &request.session_id, &request.prompt, request.occurrence, request.matches)?;
+    Ok(json!({"session_id": id, "forked_from":request.session_id}))
+}
+
 fn run(
     launch: &Launch,
+    allow_legacy_private_fork: bool,
     commands: &Receiver<Work>,
     updates: &Sender<Update>,
     stop: &AtomicBool,
@@ -1077,7 +1158,7 @@ fn run(
             let _ = client.shutdown(SHUTDOWN);
             return;
         }
-        loop {
+        while !stop.load(Ordering::SeqCst) {
             match commands.try_recv() {
                 Ok(Work { call, reply }) => {
                     let settings_write = matches!(&call, Call::Settings(..));
@@ -1093,6 +1174,19 @@ fn run(
                             (Some(*command), method, params)
                         }
                         Call::Rpc(method, params) => (None, method, params),
+                        Call::ForkBefore(request) => {
+                            if client.supports(FORK_BEFORE) {
+                                (None, FORK_BEFORE, json!(request))
+                            } else {
+                                let answer = if allow_legacy_private_fork && legacy_private_fork_supported(&client) {
+                                    legacy_fork_from_active(&mut client, launch, &request)
+                                } else {
+                                    Err("This engine cannot fork before a prompt. Update the engine and try again.".into())
+                                };
+                                if let Some(reply) = reply { reply.send(answer.map_err(Into::into)); }
+                                continue;
+                            }
+                        }
                         Call::Settings(write, scope) => {
                             let (method, params) = write.request(scope);
                             (None, method, params)

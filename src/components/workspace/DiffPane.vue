@@ -1,5 +1,7 @@
 <script setup lang="ts">
-// Review the current Git diff for one file, retaining both sides' line numbers.
+// Review the current Git diff for one file, retaining both sides' line numbers. Outside a Git
+// repository, the diff comes from Dial's own checkpoints instead: the file as it was before Dial
+// first edited it in this chat, compared with the file now.
 import { computed, ref, watch } from "vue";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { diffHunks, type DiffHunk } from "../../diff";
@@ -9,6 +11,7 @@ import { openMenu } from "../../ui";
 import { paneError, paneErrorText, type PaneError } from "../../paneErrors";
 import { relativeTo } from "../../paths";
 import { workspaceGitApi } from "../../workspaceGitApi";
+import { engineCall, type SessionScope } from "../../engineTools";
 import type { DiffScope, DiffView } from "../../types";
 import Icon from "../Icon.vue";
 
@@ -18,6 +21,8 @@ const props = defineProps<{
   revision?: number;
   expanded: boolean;
   position: { index: number; total: number } | null;
+  /** Set when the project has no Git repository: diff against Dial's checkpoints for this chat. */
+  session?: SessionScope | null;
 }>();
 const emit = defineEmits<{ back: []; expand: []; move: [step: -1 | 1] }>();
 
@@ -26,12 +31,31 @@ const scope = ref<DiffScope>("all");
 const error = ref<PaneError | null>(null);
 const reverting = ref(false);
 
+/** The checkpoint a session-mode diff was read from; restoring needs its turn and token. */
+interface Checkpoint { turn: number; token: string; safe_restore?: boolean; conflict?: string | null }
+const checkpoint = ref<Checkpoint | null>(null);
+const tracked = computed(() => !!props.session?.sessionId);
+
+/** The earliest turn of this chat that edited the file: its saved copy is the file before Dial. */
+async function checkpointDiff(): Promise<DiffView> {
+  const scope = props.session!, path = relativeTo(props.root, props.path);
+  const turns = await engineCall<{ session_id: string; turns: { turn: number | null; files: string[] }[] }>(
+    "evidence", { action: "turns" }, props.root, scope);
+  if (turns.session_id !== scope.sessionId) throw new Error("The chat changed. Open the file again.");
+  const first = turns.turns.filter((t) => t.turn && t.files.includes(path)).map((t) => t.turn!).sort((a, b) => a - b)[0];
+  if (!first) throw new Error("Dial kept no copy of this file from before its edits in this chat.");
+  const result = await engineCall<Checkpoint & { path: string; diff: string }>(
+    "checkpoint_diff", { session_id: scope.sessionId, turn: first, path }, props.root, scope);
+  checkpoint.value = result;
+  return { path: result.path, diff: result.diff, base: "checkpoint", deleteOnRevert: false };
+}
+
 let request = 0;
 async function load() {
   const current = ++request;
   error.value = null;
   try {
-    const result = await workspaceFiles.diff(props.path, props.root, scope.value);
+    const result = tracked.value ? await checkpointDiff() : await workspaceFiles.diff(props.path, props.root, scope.value);
     if (current === request) view.value = result;
   } catch (e) {
     if (current === request) {
@@ -41,8 +65,36 @@ async function load() {
   }
 }
 
+/** Put the file back as it was before Dial's first edit in this chat, after the user confirms. */
+async function restoreCheckpoint(hunk?: number) {
+  const path = relative.value, root = props.root, saved = checkpoint.value, scope = props.session;
+  if (!saved?.safe_restore || !scope) return;
+  const confirmed = await ask(
+    hunk === undefined
+      ? `Restore ${path} to how it was before Dial edited it in this chat? Only this file changes.`
+      : `Undo this change in ${path}? The rest of the file stays as it is.`,
+    { title: hunk === undefined ? "Restore file" : "Undo change", kind: "warning", okLabel: hunk === undefined ? "Restore file" : "Undo change" },
+  );
+  if (!confirmed || root !== props.root || path !== relative.value) return;
+  reverting.value = true;
+  try {
+    if (hunk === undefined) {
+      await engineCall("restore_checkpoint_files", { session_id: scope.sessionId, turn: saved.turn, files: [{ path, token: saved.token }] }, root, scope);
+    } else {
+      await engineCall("restore_checkpoint_hunk", { session_id: scope.sessionId, turn: saved.turn, path, token: saved.token, hunk_index: hunk }, root, scope);
+    }
+    showToast(hunk === undefined ? `Restored ${path}` : `Undid a change in ${path}`);
+    await load();
+  } catch (e) {
+    showToast(paneErrorText(e));
+  } finally {
+    reverting.value = false;
+  }
+}
+
 /** Discard every uncommitted change to this file, after the user confirms. */
 async function revert() {
+  if (tracked.value) return restoreCheckpoint();
   const path = relative.value, root = props.root;
   // A staged addition can be diffed against HEAD but still has no committed version.
   const untracked = view.value?.deleteOnRevert;
@@ -154,6 +206,7 @@ const rows = computed(() => hunks.value.flatMap((hunk) => hunk.lines));
 const added = computed(() => rows.value.filter((line) => line.kind === "add").length);
 const removed = computed(() => rows.value.filter((line) => line.kind === "del").length);
 const baseLabel = computed(() => {
+  if (view.value?.base === "checkpoint") return "Before Dial’s first edit in this chat → now";
   if (scope.value === "staged") return "Staged changes (index vs. HEAD)";
   if (scope.value === "unstaged") {
     return view.value?.base === "untracked" ? "Untracked file vs. empty file" : "Unstaged changes (working tree vs. index)";
@@ -170,7 +223,7 @@ function openInFiles() {
   showFile(relative.value);
 }
 
-watch([() => props.root, () => props.path, scope, () => props.revision], ([root, path, mode], previous) => {
+watch([() => props.root, () => props.path, scope, () => props.revision, () => props.session?.sessionId], ([root, path, mode], previous) => {
   // A hunk and its actions must belong to the selected file AND scope. Only refreshes
   // of the same view can safely keep its content and scroll position while loading.
   if (root !== previous[0] || path !== previous[1] || mode !== previous[2]) view.value = null;
@@ -200,7 +253,9 @@ function more(event: MouseEvent) {
     { label: "Refresh", icon: "refresh", run: () => void load() },
     ...(view.value?.nested ? [] : [
       { divider: true as const },
-      { label: view.value?.deleteOnRevert ? "Delete file…" : "Revert file…", icon: "undo", danger: true, disabled: !view.value?.diff || reverting.value, run: () => void revert() },
+      tracked.value
+        ? { label: "Restore file…", icon: "undo", danger: true, disabled: !view.value?.diff || !checkpoint.value?.safe_restore || reverting.value, run: () => void revert() }
+        : { label: view.value?.deleteOnRevert ? "Delete file…" : "Revert file…", icon: "undo", danger: true, disabled: !view.value?.diff || reverting.value, run: () => void revert() },
     ]),
   ], event.currentTarget as HTMLElement);
 }
@@ -230,12 +285,12 @@ function more(event: MouseEvent) {
       <button class="icon-btn" title="More: ask Dial, open in Files, copy, revert" aria-label="More file actions" @click="more"><Icon name="more" :size="14" /></button>
     </div>
     <div class="scope-bar">
-      <div class="scopes" role="tablist" aria-label="Diff view">
+      <div v-if="!tracked" class="scopes" role="tablist" aria-label="Diff view">
         <button v-for="mode in (['all', 'unstaged', 'staged'] as const)" :key="mode" role="tab" :aria-selected="scope === mode" class="scope-tab" :class="{ on: scope === mode }" @click="scope = mode">
           {{ mode === 'all' ? 'All' : mode === 'unstaged' ? 'Unstaged' : 'Staged' }}
         </button>
       </div>
-      <p v-if="view" class="note"><strong>{{ baseLabel }}</strong><template v-if="view.nested"> · Open this repository as a project to stage, revert or commit changes.</template></p>
+      <p v-if="view" class="note"><strong>{{ baseLabel }}</strong><template v-if="view.nested"> · Open this repository as a project to stage, revert or commit changes.</template><template v-if="tracked && checkpoint && !checkpoint.safe_restore && view.diff"> · Restore unavailable: {{ checkpoint.conflict || 'the file changed after Dial’s last edit' }}</template></p>
     </div>
     <div v-if="view?.conflicted && !view.nested" class="conflict-bar" role="region" aria-label="Merge conflict resolution">
       <strong>Merge conflict</strong>
@@ -253,8 +308,10 @@ function more(event: MouseEvent) {
       <button class="btn btn-secondary" @click="load">Retry</button>
     </div>
     <div v-else-if="view && !view.diff" class="empty">
-      <strong>{{ scope === 'staged' ? 'No staged changes' : scope === 'unstaged' ? 'No unstaged changes' : 'No uncommitted changes' }}</strong>
-      <span>{{ scope === 'staged' ? 'Stage a file or hunk to include it in the next commit.' : scope === 'unstaged' ? 'Every change in this file is already staged.' : `This file matches ${view.base === 'head' ? 'the last commit' : 'Git’s index'}. Dial’s edits may have been committed or undone.` }}</span>
+      <strong v-if="tracked">No changes left</strong>
+      <span v-if="tracked">This file is back to how it was before Dial edited it.</span>
+      <strong v-if="!tracked">{{ scope === 'staged' ? 'No staged changes' : scope === 'unstaged' ? 'No unstaged changes' : 'No uncommitted changes' }}</strong>
+      <span v-if="!tracked">{{ scope === 'staged' ? 'Stage a file or hunk to include it in the next commit.' : scope === 'unstaged' ? 'Every change in this file is already staged.' : `This file matches ${view.base === 'head' ? 'the last commit' : 'Git’s index'}. Dial’s edits may have been committed or undone.` }}</span>
     </div>
     <div v-else-if="view" class="lines mono">
       <template v-if="hunks.length">
@@ -263,21 +320,28 @@ function more(event: MouseEvent) {
             <span class="truncate" :title="hunk.header">{{ hunk.header }}</span>
             <span class="hunk-actions">
               <button
-                v-if="scope === 'staged' && !view.nested"
+                v-if="tracked && checkpoint?.safe_restore"
+                class="btn btn-secondary"
+                title="Undo just this change, back to how it was before Dial"
+                :disabled="reverting"
+                @click="restoreCheckpoint(i)"
+              >Undo change</button>
+              <button
+                v-if="!tracked && scope === 'staged' && !view.nested"
                 class="btn btn-secondary"
                 title="Unstage just this hunk from Git's index"
                 :disabled="reverting"
                 @click="unstageHunk(hunk)"
               >Unstage hunk</button>
               <button
-                v-if="scope !== 'staged' && view.base !== 'untracked' && !view.nested"
+                v-if="!tracked && scope !== 'staged' && view.base !== 'untracked' && !view.nested"
                 class="btn btn-secondary"
                 title="Stage just this hunk into Git's index"
                 :disabled="reverting"
                 @click="stageHunk(hunk)"
               >Stage hunk</button>
               <button
-                v-if="scope !== 'staged' && view.base !== 'untracked' && !view.nested"
+                v-if="!tracked && scope !== 'staged' && view.base !== 'untracked' && !view.nested"
                 class="btn btn-secondary"
                 title="Undo just this change in the working tree"
                 :disabled="reverting"

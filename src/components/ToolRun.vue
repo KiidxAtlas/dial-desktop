@@ -9,13 +9,14 @@ import Icon from "./Icon.vue";
 import ToolRow from "./ToolRow.vue";
 import GeneratedImage from "./GeneratedImage.vue";
 import type { TextMatch } from '../chatFind';
+import ReasoningDisclosure from './ReasoningDisclosure.vue';
 
 /** A burst of tool calls on one line, with the coordination messages and status lines that
  * arrived among them. A single call or message shows as its own row; several show a summary
  * that updates in place while they run, with the files they changed and the images they made
  * beneath it. Opening the line lists every row. */
-const props = defineProps<{ run: ToolRun; open: boolean; session: string | null; match: number; occurrence?: TextMatch; stalled?: boolean }>();
-const emit = defineEmits<{ toggle: [run: ToolRun, event: MouseEvent] }>();
+const props = defineProps<{ run: ToolRun; open: boolean; session: string | null; match: number; occurrence?: TextMatch; stalled?: boolean; previewReasoning: boolean; reasoningOpen: (index: number) => boolean }>();
+const emit = defineEmits<{ toggle: [run: ToolRun, event: MouseEvent]; toggleThought: [index: number] }>();
 
 const raw = computed(() => runActivity(props.run));
 /** The engine went away mid-call: the call will never report back, so stop the spinner. */
@@ -36,16 +37,17 @@ const headline = computed(() => (interrupted.value ? `Interrupted · ${runHeadli
 /** "8 of 12 tests passed" in the running call's progress line, as a fraction for a bar. */
 const fraction = computed(() => (activity.value.running ? progressFraction(activity.value.current.progress) : null));
 /** Test results in that line, so the bar shows passed and failed apart from what is still to run. */
-const counts = computed(() => (activity.value.running ? progressCounts(activity.value.current.progress) : null));
+const counts = computed(() => (activity.value.running && activity.value.current.check ? progressCounts(activity.value.current.progress) : null));
 const pct = (n: number, total: number) => `${(n / total) * 100}%`;
 /** At most this many pips; the rest show as a count. */
 const PIPS = 14;
 const tone = computed(() => (interrupted.value ? "unknown" : activity.value.running ? "running" : activity.value.failed ? "mixed" : activity.value.unknown ? "unknown" : "succeeded"));
 const only = computed(() => (props.run.items.length === 1 ? props.run.items[0] : null));
 const messages = computed(() => props.run.items.filter((item) => item.entry.kind === "received").length);
+const reasoning = computed(() => props.run.items.filter(({ entry }) => entry.kind === "assistant" && entry.reasoning).length);
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const contents = computed(() =>
-  [props.run.tools.length && count(props.run.tools.length, "tool call"), messages.value && count(messages.value, "message")].filter(Boolean).join(", "),
+  [props.run.tools.length && count(props.run.tools.length, "tool call"), reasoning.value && "reasoning", messages.value && count(messages.value, "message")].filter(Boolean).join(", "),
 );
 const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.occurrence : undefined);
 </script>
@@ -80,6 +82,7 @@ const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.o
         <span v-else class="dot" />
       </span>
       <span class="summary" aria-live="polite" :title="summary">{{ headline }}</span>
+      <span v-if="!open && reasoning" class="badge">Reasoning</span>
       <!-- Pips show progress while calls run; once done, the summary and the failed count say it. -->
       <span v-if="activity.running && fraction === null" class="pips" aria-hidden="true">
         <span
@@ -135,6 +138,11 @@ const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.o
               :highlighted="match === item.index"
               :occurrence="hit(item)"
             />
+            <div v-else-if="item.entry.kind === 'assistant'" class="work-note" :class="{ abandoned: item.entry.abandoned }">
+              <ReasoningDisclosure v-if="item.entry.reasoning" :text="item.entry.reasoning"
+                :open="reasoningOpen(item.index)" :preview="previewReasoning"
+                :match="hit(item)?.field === 'reasoning' ? hit(item) : undefined" @toggle="emit('toggleThought', item.index)" />
+            </div>
             <p v-else class="note"><FindText v-if="hit(item)" :text="item.entry.message" :match="hit(item)!" /><template v-else>{{ item.entry.message }}</template></p>
           </div>
         </div>
@@ -304,6 +312,15 @@ const hit = (item: RunItem) => (props.occurrence?.entry === item.index ? props.o
   user-select: text;
   -webkit-user-select: text;
 }
+/* Reasoning-only disclosure between calls. */
+.work-note {
+  padding: 2px 0 4px;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.work-note.abandoned { opacity: .6; }
 .call.current-match,
 .tool.current-match,
 .received.current-match {

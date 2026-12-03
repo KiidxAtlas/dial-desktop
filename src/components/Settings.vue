@@ -11,10 +11,12 @@ import { settingFeedback, settingOwner } from "../settingsFeedback";
 import { changedCounts, changedTitle, hasSources, resetScope, saveScope } from "../settingScope";
 import { settingMatches } from "../settingSearch";
 import { engineMenu, menuEntry, pairTabs, pairedTab } from "../settingsNav";
+import { COMPACTION_GROUPS, compactionSection, isCompactionSetting, isCompactionThreshold, PERCENT_KEY, TOKENS_KEY } from "../compactionSettings";
 import { ui } from "../ui";
 import { engineUpdateAvailable, updates } from "../updates";
 import Icon, { PATHS } from "./Icon.vue";
 import SettingRow from "./SettingRow.vue";
+import CompactionTrigger from "./settings/CompactionTrigger.vue";
 import AppearanceSettings from "./AppearanceSettings.vue";
 import UpdatesSettings from "./UpdatesSettings.vue";
 import HealthSettings from "./HealthSettings.vue";
@@ -110,6 +112,7 @@ const DESKTOP: { title: string; pages: PageInfo[] }[] = [
 const ENGINE: Record<string, { label: string; icon: IconName; about: string }> = {
   Common: { label: "Essentials", icon: "sparkle", about: "The engine settings most people change." },
   Model: { label: "Model", icon: "brain", about: "Which model answers, how it reasons, and how much it reads and writes." },
+  Compaction: { label: "Compaction", icon: "list", about: "Choose when Dial reduces the history sent to the model and what it keeps." },
   Safety: { label: "Safety", icon: "shield", about: "When Dial asks first, what the sandbox allows, and what stays secret." },
   Tools: { label: "Tools", icon: "terminal", about: "The tools Dial uses: shell, browser, search, language servers and more." },
   Memory: { label: "Memory", icon: "pin", about: "How Dial remembers facts across sessions." },
@@ -120,7 +123,7 @@ const ENGINE: Record<string, { label: string; icon: IconName; about: string }> =
   Advanced: { label: "Advanced", icon: "gear", about: "Rarely changed engine settings." },
   Experimental: { label: "Experimental", icon: "chip", about: "Features still being tried out. They may change or go away." },
 };
-const ENGINE_ORDER = ["Common", "Model", "Safety", "Tools", "Memory", "Learning", "Connections", "Appearance", "Keys", "Advanced", "Experimental"];
+const ENGINE_ORDER = ["Common", "Model", "Compaction", "Safety", "Tools", "Memory", "Learning", "Connections", "Appearance", "Keys", "Advanced", "Experimental"];
 const engineInfo = (tab: string) => ENGINE[tab] ?? { label: tab, icon: "gear" as IconName, about: "" };
 
 const PROJECT_ABOUT: Record<ProjectPage, string> = {
@@ -215,15 +218,23 @@ function typeToSearch(event: KeyboardEvent) {
 watch([() => project.value?.workspace.root, () => project.value?.engineId, () => project.value?.sessionId, live, () => props.snap.historyLoading],
   () => { if (project.value && live.value && !props.snap.historyLoading) void settings.load(project.value); }, { immediate: true });
 
+// The engine owns the schema and values. Give its compaction keys their own page even when
+// the connected engine files them under Model or another tab.
+const all = computed(() => (page.value?.settings ?? []).map(s => isCompactionSetting(s.key)
+  ? { ...s, tab: "Compaction", section: compactionSection(s.key) }
+  : s));
 const engineTabs = computed(() => {
-  const tabs = page.value?.tabs ?? [];
+  const tabs = [...new Set(all.value.map(s => s.tab))];
   const rank = (t: string) => (ENGINE_ORDER.includes(t) ? ENGINE_ORDER.indexOf(t) : ENGINE_ORDER.length);
-  return [...tabs].sort((a, b) => rank(a) - rank(b));
+  return tabs.sort((a, b) => rank(a) - rank(b));
 });
 const engineTab = computed(() => (current.value.startsWith("engine:") ? current.value.slice(7) : null));
 const desktopPage = computed(() => DESKTOP.flatMap((g) => g.pages).find((p) => p.id === current.value) ?? null);
 
-const all = computed(() => page.value?.settings ?? []);
+const percentTrigger = computed(() => all.value.find(s => s.key === PERCENT_KEY));
+const tokenTrigger = computed(() => all.value.find(s => s.key === TOKENS_KEY));
+const hasTriggerPicker = computed(() => [percentTrigger.value, tokenTrigger.value].every(s =>
+  s?.control.type === "number" && s.control.auto && !s.redacted));
 const changedIn = (t: string) => all.value.filter((s) => s.tab === t && s.modified).length;
 /** The engine's tabs as the menu lists them: Memory and Connections are a second tab on the
  *  desktop page of the same name, and the rarely opened ones sit under "More". */
@@ -263,7 +274,9 @@ const pageHits = computed(() => {
     ...groupsShown.value.flatMap((g) => g.pages),
     ...engineTabs.value.map((t) => ({ id: `engine:${t}` as PageId, ...engineInfo(t), words: t })),
   ];
-  return pages.filter((p) => has(`${p.label} ${p.about} ${p.words ?? ""}`));
+  return pages.filter((p) => has(`${p.label} ${p.about} ${p.words ?? ""}`) || (
+    p.id === "engine:Compaction" && hasTriggerPicker.value && [percentTrigger.value, tokenTrigger.value].some(s => s && settingMatches(terms.value, s, "Compaction"))
+  ));
 });
 
 /** The engine files leftovers under "Configuration"; on a page that reads as "General". */
@@ -276,6 +289,7 @@ const groups = computed(() => {
     if (listing.value === "changed" && !s.modified) continue;
     if (listing.value === "project" && s.source !== "project") continue;
     if (searching.value) {
+      if (hasTriggerPicker.value && isCompactionThreshold(s.key)) continue;
       if (!settingMatches(terms.value, s, engineInfo(s.tab).label)) continue;
     } else if (!changedOnly.value && (s.tab !== engineTab.value || isRawTable(s))) continue;
     const title = searching.value || changedOnly.value ? [engineInfo(s.tab).label, sectionName(s)].filter((x) => x !== "General").join(" · ") || "General" : sectionName(s);
@@ -285,6 +299,9 @@ const groups = computed(() => {
   }
   return out;
 });
+const orderedGroups = computed(() => engineTab.value === "Compaction" && !overlay.value
+  ? [...groups.value].sort((a, b) => COMPACTION_GROUPS.indexOf(a.title) - COMPACTION_GROUPS.indexOf(b.title))
+  : groups.value);
 /** Whole tables on this page that other rows already cover; kept reachable but out of the way. */
 const rawTables = computed(() => (engineTab.value ? all.value.filter((s) => s.tab === engineTab.value && isRawTable(s)) : []));
 
@@ -300,7 +317,9 @@ function go(id: PageId) {
   nextTick(() => body.value?.scrollTo({ top: 0 }));
 }
 function jump(id: string) {
-  body.value?.querySelector(`#${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const target = body.value?.querySelector(`#${id}`);
+  if (target instanceof HTMLDetailsElement) target.open = true;
+  target?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 function close() {
   ui.settingsOpen = false;
@@ -315,7 +334,7 @@ const QUICK: Record<string, { label: string; description: string }> = {
   local_context_window: { label: "Local model context window", description: "Default token limit for local models. Auto follows the model or server capacity. A custom current-model limit takes precedence." },
   approval: { label: "Ask before acting", description: "When Dial stops to ask before it edits files or runs commands." },
   "sandbox.mode": { label: "Sandbox", description: "Off, project writes only (Dev), or project only with no network (Strict)." },
-  "ui.show_thinking": { label: "Show reasoning", description: "Show the model's reasoning, or fold it to one line." },
+  "ui.show_thinking": { label: "Preview reasoning", description: "Show a short preview in folded reasoning rows. Click a row to read the full reasoning either way." },
 };
 const quick = computed(() =>
   Object.entries(QUICK).flatMap(([key, words]) => {
@@ -556,7 +575,7 @@ async function restartEngine() {
             <SettingRow
               v-for="s in g.items"
               :key="`${snap.workspace?.root}:${scope}:${s.key}`"
-              :setting="s"
+              :setting="listing === 'project' && isCompactionThreshold(s.key) ? { ...s, modified: true } : s"
               v-if="project"
               :snap="project"
               :page-scope="scope"
@@ -695,18 +714,25 @@ async function restartEngine() {
             <span class="s-tag">Restart</span> on the next start.
           </p>
           <div v-if="groups.length > 2" class="jump" aria-label="Sections">
-            <button v-for="g in groups" :key="g.id" @click="jump(g.id)">{{ g.title }}</button>
+            <button v-for="g in orderedGroups" :key="g.id" @click="jump(g.id)">{{ g.title }}</button>
           </div>
-          <SGroup v-for="g in groups" :id="g.id" :key="g.id" :title="g.title">
-            <SettingRow
-              v-for="s in g.items"
-              :key="`${snap.workspace?.root}:${scope}:${s.key}`"
-              :setting="s"
-              v-if="project"
-              :snap="project"
-              :page-scope="scope"
-            />
-          </SGroup>
+          <template v-for="g in orderedGroups" :key="g.id">
+            <details v-if="project && engineTab === 'Compaction' && g.title === COMPACTION_GROUPS[3]" :id="g.id" class="raw">
+              <summary>{{ g.title }}</summary>
+              <div class="s-card">
+                <SettingRow v-for="s in g.items" :key="`${snap.workspace?.root}:${scope}:${s.key}`"
+                  :setting="s" :snap="project" :page-scope="scope" />
+              </div>
+            </details>
+            <SGroup v-else :id="g.id" :title="g.title">
+              <template v-for="s in g.items" :key="`${snap.workspace?.root}:${project?.engineId}:${project?.sessionId}:${scope}:${s.key}`">
+                <CompactionTrigger v-if="project && hasTriggerPicker && s.key === PERCENT_KEY && percentTrigger && tokenTrigger"
+                  :percent="percentTrigger" :tokens="tokenTrigger" :snap="project" :scope="scope" />
+                <SettingRow v-else-if="project && !(hasTriggerPicker && isCompactionThreshold(s.key))"
+                  :setting="s" :snap="project" :page-scope="scope" />
+              </template>
+            </SGroup>
+          </template>
           <p v-if="!groups.length && !rawTables.length" class="nothing">This page has no settings.</p>
           <details v-if="rawTables.length" class="raw">
             <summary>Full configuration tables ({{ rawTables.length }})</summary>

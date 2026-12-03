@@ -9,7 +9,7 @@ import { engine, folders, openExternal, sessionToolsApi, setupApi, showToast, sn
 import { workspaceGitApi, type ReviewTarget } from "./workspaceGitApi";
 import { copyText } from "./sessionActions";
 import { addToPrompt } from "./workspace";
-import { applySaved, engineCall, engineTooOld, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand, type SessionScope } from "./engineTools";
+import { applySaved, engineCall, engineTooOld, isRetiredBuiltin, loadModes, noteGoal, readable, setMode, setPlanMode, type EngineCommand, type SessionScope } from "./engineTools";
 import { moveChatToProject, openSession, startRename } from "./sessionActions";
 import { editQueued, queueFor, removeQueued } from "./queue";
 import { showPanel, showSidebar } from "./workspace";
@@ -73,6 +73,13 @@ function call(
   scope?: SessionScope,
 ) {
   return sheet(title, () => engineCall<any>(method, params, root, scope), render);
+}
+
+export function openScheduleLog(root: string, id: string) {
+  return call(`Schedule log · ${id}`, "schedule_log", { id }, (reply) => ({
+    text: !reply.found ? `No runs logged for ${id}.`
+      : [reply.truncated ? "Showing the latest retained output.\n" : "", reply.text || "The log is empty."].join(""),
+  }), root);
 }
 
 function compact(snap: OpenSnapshot, method?: string, instructions?: string) {
@@ -205,8 +212,6 @@ const TOGGLES: Record<string, { mode: string; label: string }> = {
   slow: { mode: "slow", label: "Slow mode" },
   "extended-context": { mode: "extended_context", label: "Extended context" },
   drafter: { mode: "drafter", label: "Prompt drafting" },
-  vibe: { mode: "vibe", label: "Vibe mode" },
-  skillful: { mode: "skillful", label: "Skill catalog" },
   "external-thinking": { mode: "external_thinking", label: "Private thinking" },
 };
 
@@ -717,11 +722,11 @@ function codeHistory(): Handler {
 }
 
 function goalCommand(): Handler {
-  return async ({ args, rest }) => {
+  return async ({ snap, args, rest }) => {
     const [action = "show"] = args;
     const text = after(rest, 1);
     const show = (r: any) => (noteGoal(r), { text: textOf(r.goal ?? r) });
-    switch (action) {
+    switch (action.toLowerCase()) {
       case "show":
       case "get":
         return call("Goal", "goal", { action: "get" }, show);
@@ -731,7 +736,13 @@ function goalCommand(): Handler {
       case "pause":
       case "resume":
       case "drop":
-        return call("Goal", "goal", { action }, show);
+        return call("Goal", "goal", { action: action.toLowerCase() }, show);
+      case "guided":
+        if (!text) return usage("goal", "guided <idea>");
+        return call("Goal", "goal", { action: "guided", idea: text }, show, snap.workspace.root, sessionScope(snap));
+      case "contract":
+        if (!text) return usage("goal", "contract <task>");
+        return call("Contract", "contract", { task: text }, undefined, snap.workspace.root, sessionScope(snap));
       case "budget": {
         const n = args[1] === "off" ? null : Number(args[1]);
         if (n !== null && !(n > 0)) return usage("goal", "budget <tokens|off>");
@@ -773,6 +784,14 @@ async function joinRoom(link: string) {
   return call("Collaboration", "collaboration_join", { link, confirm: true });
 }
 
+function openChanges() { ui.diffPath = null; showPanel("changes"); }
+
+function reviewFiles(snap: OpenSnapshot, args: string[]) {
+  const turn = Number(args[0]);
+  if (!(turn >= 0) || !args[1]) return openChanges();
+  return call(`Turn ${turn} · ${args[1]}`, "checkpoint_diff", { turn, path: args[1] }, (r) => ({ text: r.diff || "No difference." }), snap.workspace.root, sessionScope(snap));
+}
+
 const HANDLERS: Record<string, Handler> = {
   // Models, modes and approval.
   model: ({ args, rest, snap }) => {
@@ -810,17 +829,6 @@ const HANDLERS: Record<string, Handler> = {
     if (!["on", "completion", "off"].includes(state)) return usage("advisor", "on|completion|off|status");
     if (await setMode({ mode: "advisor", state })) showToast(`Advisor ${state}`);
   },
-  prewalk: async ({ args }) => {
-    const action = args[0] === "restart" ? "restart" : args[0] === "off" ? "off" : "arm";
-    if (await setMode({ mode: "prewalk", action })) showToast(action === "off" ? "Prewalk off" : "Prewalk armed for the next prompt");
-  },
-  "plan-yolo": async ({ args }) => {
-    if (args[0] === "status") return modeStatus("Plan-yolo", (m) => m.modes?.plan_yolo ?? m);
-    const off = args[0] === "off";
-    const params: Record<string, unknown> = { mode: "plan_yolo", enabled: !off };
-    if (!off && args[0]) params.target = args[0];
-    if (await setMode(params)) showToast(off ? "Plan-yolo off" : "Plan-yolo on");
-  },
   ...Object.fromEntries(Object.keys(TOGGLES).map((name) => [name, toggle(name)])),
 
   // This session.
@@ -844,17 +852,13 @@ const HANDLERS: Record<string, Handler> = {
   },
   handoff: ({ snap, rest }) => compact(snap, "handoff", rest.trim() || undefined),
   undo: async ({ snap, args }) => {
-    if (args[0] === "files") { ui.diffPath = null; return showPanel("changes"); }
+    if (args[0]?.toLowerCase() === "files") {
+      return showResult({ title: "Undo files only", text: "To restore a file without rewinding the conversation, open Turn results in the chat, choose a recorded turn and file under Checkpoint review, then use Restore file if offered. To restore a turn’s files together, use /undo files [n] in the owning terminal session." });
+    }
     const turns = Number(args[0] ?? 1);
     if (!(turns >= 1)) return usage("undo", "[n|files]");
     if (!(await confirm(`Restore the files the last ${turns === 1 ? "turn" : `${turns} turns`} changed and drop ${turns === 1 ? "it" : "them"} from the conversation?`, "Undo", "Undo"))) return;
     return call("Undo", "undo", { turns }, (r) => ({ text: undoText(r) }), snap.workspace.root, sessionScope(snap));
-  },
-  rollback: () => { ui.diffPath = null; showPanel("changes"); },
-  "review-file": ({ args }) => {
-    const turn = Number(args[0]);
-    if (!(turn >= 0) || !args[1]) { ui.diffPath = null; return showPanel("changes"); }
-    return call(`Turn ${turn} · ${args[1]}`, "checkpoint_diff", { turn, path: args[1] }, (r) => ({ text: r.diff || "No difference." }));
   },
   branch: async ({ snap, args }) => {
     const turns = Number(args[0] ?? 1);
@@ -942,7 +946,6 @@ const HANDLERS: Record<string, Handler> = {
   },
   permissions: () => settingsAt("permissions"),
   goal: goalCommand(),
-  "guided-goal": ({ rest }) => (rest.trim() ? call("Goal", "goal", { action: "guided", idea: rest.trim() }, (r) => ({ text: textOf(r.goal ?? r) })) : usage("guided-goal", "<idea>")),
 
   // Project tools.
   skills: skills(),
@@ -956,12 +959,14 @@ const HANDLERS: Record<string, Handler> = {
   },
   "add-dir": ({ rest }) => (rest.trim() ? call("Add folder", "add_dir", { path: rest.trim() }, (r) => ({ text: r.changed ? `Added ${r.path}.` : `${r.path} was already in this session.` })) : settingsAt("folders")),
   "remove-dir": ({ rest }) => (rest.trim() ? call("Remove folder", "remove_dir", { path: rest.trim() }, (r) => ({ text: r.changed ? `Removed ${r.path}.` : `${r.path} was not added.` })) : settingsAt("folders")),
-  schedule: async ({ snap, args, rest }) => {
+  schedule: async ({ snap, args }) => {
     const [action = "list", id] = args;
-    if (action === "list") return call("Schedules", "list_schedules");
-    if (action === "status") return call("Scheduler", "schedule_status");
+    if (action === "list" && args.length <= 1) return call("Schedules", "list_schedules", {}, undefined, snap.workspace.root);
+    if (action === "status" && args.length === 1) return call("Scheduler", "schedule_status", {}, undefined, snap.workspace.root);
+    if (action === "log") return id && args.length === 2
+      ? openScheduleLog(snap.workspace.root, id) : usage("schedule", "log <id>");
     if (action === "remove") {
-      if (!id) return usage("schedule", "remove <id>");
+      if (!id || args.length !== 2) return usage("schedule", "remove <id>");
       if (!(await confirm(`Remove the schedule ${id}?`, "Remove schedule", "Remove"))) return;
       return call("Schedules", "remove_schedule", { id, confirm: true }, () => ({ text: `Removed ${id}.` }), snap.workspace.root);
     }
@@ -973,8 +978,24 @@ const HANDLERS: Record<string, Handler> = {
       if (saved) { settingsAt("schedules"); showToast("Schedule saved"); }
       return;
     }
-    if (action === "run" && !(await confirm(`Run due schedules in ${snap.workspace.root} with their saved tool approvals?`, "Run schedules", "Run"))) return;
-    openTaskTerminal({ kind: "slash", command: `/schedule ${rest}` }, snap.workspace.root);
+    if (action === "run" && (args.length === 1 || (args.length === 2 && id === "--once"))) {
+      const root = snap.workspace.root;
+      if (await confirm(`Run due schedules in ${root} with their saved tool approvals?`, "Run schedules", "Run")) {
+        openTaskTerminal({ kind: "scheduler", once: id === "--once" }, root);
+      }
+      return;
+    }
+    usage("schedule", "list | status | log <id> | add … | remove <id> | run [--once]");
+  },
+  activity: ({ snap, args }) => {
+    const root = snap.workspace.root;
+    if (args.length === 1 && (args[0] === "processes" || args[0] === "bg")) return showPanel("activity");
+    if (args.length === 1 && (args[0] === "compute" || args[0] === "waits")) return call("Compute", "compute_status", {}, undefined, root);
+    if (args.length === 1 && args[0] === "schedule") return settingsAt("schedules");
+    if (args.length === 2 && args[0] === "schedule" && args[1] === "status") return call("Scheduler", "schedule_status", {}, undefined, root);
+    if (args.length === 3 && args[0] === "schedule" && args[1] === "log") return openScheduleLog(root, args[2]);
+    if (!args.length) return showPanel("activity");
+    usage("activity", "processes | compute | schedule [status|log <id>]");
   },
   extensions: ({ args }) => (args[0] === "skills" ? settingsAt("skills") : settingsAt("extensions")),
 
@@ -987,6 +1008,7 @@ const HANDLERS: Record<string, Handler> = {
     if (kind && kind !== "all" && kind !== "anon") return usage("dump", "[all|anon]");
     return call("Session dump", "session_diagnostic", { session_id: snap.sessionId, action: kind ? `dump_${kind}` : "dump" }, r => ({ text: r.message }), snap.workspace.root);
   },
+  anonymize: ({ snap, rest }) => rest.trim() ? usage("anonymize", "") : call("Anonymize this session", "session_diagnostic", { session_id: snap.sessionId, action: "anonymize" }, r => ({ text: r.message }), snap.workspace.root),
   trace: ({ snap, rest }) => rest.trim() ? usage("trace", "") : call("Session trace", "session_diagnostic", { session_id: snap.sessionId, action: "trace" }, r => ({ rows: [{ title: "This session’s trace", actions: [{ label: "Open trace", run: () => openExternal(r.url) }] }] }), snap.workspace.root),
   usage: ({ args }) => (args[0] === "reset" ? runInTerminal(`/usage ${args.join(" ")}`) : settingsAt("usage")),
   stats: ({ args }) => (args[0] && !args[0].startsWith("--") ? call(`Stats · ${args[0]}`, "stats", { range: args[0] }, (r) => ({ text: describe({ overall: r.report?.overall, by_model: r.report?.by_model }) })) : settingsAt("usage")),
@@ -1008,8 +1030,11 @@ const HANDLERS: Record<string, Handler> = {
     if (!["open", "status", "stop"].includes(action)) return usage("benchmark", "[open|status|stop]");
     return call("Benchmarks", "benchmark", { action }, (r) => ({ text: textOf(r) }));
   },
-  commands: () => call("Commands", "get_available_commands", {}, (r) => ({
-    rows: (r.commands as EngineCommand[]).map((c) => ({ title: `/${c.name} ${c.usage}`.trim(), detail: c.description })),
+  commands: () => sheet("Commands", async () => {
+    const { commands } = await engineCall<{ commands: EngineCommand[] }>("get_available_commands");
+    return { commands: (commands ?? []).filter((command) => !isRetiredBuiltin(command)) };
+  }, ({ commands }) => ({
+    rows: commands.map((c) => ({ title: `/${c.name} ${c.usage}`.trim(), detail: c.description })),
   })),
 
   // Settings and accounts.
@@ -1051,7 +1076,7 @@ const HANDLERS: Record<string, Handler> = {
     if (args[0] === "edit") return void editQueued(snap, item.id);
   },
   theme: () => settingsAt("appearance"),
-  changes: () => { ui.diffPath = null; showPanel("changes"); },
+  changes: openChanges,
   // Terminal-only in the engine; Desktop draws them as Settings pages.
   doctor: () => settingsAt("health"),
   setup: () => settingsAt("health"),
@@ -1064,7 +1089,8 @@ const HANDLERS: Record<string, Handler> = {
   ssh: () => settingsAt("integrations"),
   tree: () => sessionTreeView(),
   share: ({ args }) => (args.length ? runInTerminal(`/share ${args.join(" ")}`) : shareView()),
-  review: ({ args, rest }) => {
+  review: ({ snap, args, rest }) => {
+    if (args[0]?.toLowerCase() === "files") return reviewFiles(snap, args.slice(1));
     if (!args.length || args[0] === "uncommitted") return aiReviewView({ kind: "uncommitted" }, args.slice(1).join(" "));
     if ((args[0] === "base" || args[0] === "commit") && args[1]) return aiReviewView({ kind: args[0], value: args[1] }, args.slice(2).join(" "));
     return aiReviewView({ kind: "uncommitted" }, rest);
@@ -1088,9 +1114,10 @@ export function hasHandler(name: string) {
   return name in HANDLERS;
 }
 
-/** The surface the engine reports for a builtin command, or `undefined` when unlisted. */
+/** The surface the engine reports for a builtin, or a sentinel for non-dispatchable commands. */
 function surfaceOf(name: string, list: EngineCommand[]) {
   const cmd = list.find((c) => c.name === name);
+  if (cmd && isRetiredBuiltin(cmd)) return "retired";
   return cmd?.kind === "builtin" ? cmd.rpc.surface : cmd ? "prompt" : undefined;
 }
 
@@ -1103,7 +1130,7 @@ export function typedCommand(text: string, list: EngineCommand[]): { name: strin
   if (!m) return null;
   const name = m[1].toLowerCase();
   const surface = surfaceOf(name, list);
-  if (surface === "prompt") return null;
+  if (surface === "prompt" || surface === "retired") return null;
   if (hasHandler(name) || surface === "terminal" || (surface && list.length)) return { name, rest: m[2] ?? "" };
   return null;
 }
@@ -1112,9 +1139,13 @@ export function typedCommand(text: string, list: EngineCommand[]): { name: strin
 export function runTyped(snap: OpenSnapshot, name: string, rest: string, list: EngineCommand[], fallback?: () => void) {
   const handler = HANDLERS[name];
   const surface = surfaceOf(name, list);
+  if (surface === "retired") return;
   try {
+    const args = words(rest);
+    const sub = args[0]?.toLowerCase();
     const rpc = list.find((c) => c.kind === "builtin" && c.name === name)?.rpc;
-    if (handler && (surface !== "terminal" || DESKTOP_TERMINAL.has(name))) return void Promise.resolve(handler({ snap, name, rest, args: words(rest), rpc })).catch((e) => showToast(readable(e)));
+    const filesOnlyHelp = name === "undo" && sub === "files";
+    if (handler && (surface !== "terminal" || DESKTOP_TERMINAL.has(name) || filesOnlyHelp)) return void Promise.resolve(handler({ snap, name, rest, args, rpc })).catch((e) => showToast(readable(e)));
     if (surface === "terminal") return runInTerminal(`/${name} ${rest}`);
     if (fallback) return fallback();
     // `/exit`, `/draft`…: the desktop does these with its own controls.

@@ -1,4 +1,5 @@
 import type { RoleReadiness } from "./roleInventory";
+import { displayModelName } from "./modelName.ts";
 
 export interface RoleModel {
   provider: string;
@@ -14,6 +15,12 @@ export interface RoleModel {
   setup_hint?: string;
   current?: boolean;
   output_modalities?: string[];
+  /** Where the engine found the row: `listing`, `local`, `installed`, `catalog`, `main`, … */
+  sources?: string[];
+  /** Declared purpose from provider or checkpoint metadata (`unknown` when none said). */
+  kind?: string;
+  /** The engine's own judgement that the row generates images. */
+  image_output?: boolean;
   role_readiness?: RoleReadiness;
 }
 
@@ -42,7 +49,7 @@ export function matchesImageRoute(row: RoleModel, route?: ImageRoute): boolean {
 
 /** Display label for an image model option, annotating verified vs unverified candidates. */
 export function imageModelLabel(row: RoleModel, fallback?: string): string {
-  const base = row.label || fallback || row.model_id;
+  const base = displayModelName(row.label || fallback || row.model_id);
   if (row.role_readiness !== undefined) return base;
   if (row.image_capability_source === "verified") return `${base} · verified`;
   if (row.image_capability === "candidate") return `${base} · unverified`;

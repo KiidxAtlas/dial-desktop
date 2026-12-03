@@ -132,6 +132,19 @@ fn generated_images_show_inline_from_changed_paths_else_the_output_argument() {
 }
 
 #[test]
+fn consolidated_image_tool_keeps_history_preview() {
+    let mut call = image_call(r#"{"output":"art/kite.png"}"#, Some(outcome(None, &[])));
+    let old = ToolView::new(0, &call, &workspace());
+    call.name = "image_generate".into();
+    call.arguments = r#"{"action":"generate","output":"art/kite.png"}"#.into();
+    let new = ToolView::new(0, &call, &workspace());
+    assert_eq!(new.key, old.key);
+    assert_eq!(new.activity, ToolActivity::Image);
+    assert_eq!(new.images, old.images);
+    assert_eq!(new.images.len(), 1);
+}
+
+#[test]
 fn a_read_shows_the_images_it_viewed() {
     let w = workspace();
     let read = |ok: Option<bool>, text: &str| ToolEntry {
@@ -715,6 +728,110 @@ fn feed(model: &mut Model, body: Value) {
     model
         .conversation
         .apply_event(&dial_client::Event { kind, body });
+}
+
+#[test]
+fn tool_activity_is_stable_across_live_cards_and_reopened_records() {
+    use ToolActivity::*;
+    let w = workspace();
+    let cases = [
+        ("grep", json!({"pattern":"fn main"}), Search),
+        (
+            "search",
+            json!({"action":"text","pattern":"fn main"}),
+            Search,
+        ),
+        ("search", json!({"action":"not_a_selector"}), Other),
+        ("read", json!({"path":"src/lib.rs"}), Read),
+        ("read", json!({"action":"file","path":"src/lib.rs"}), Read),
+        (
+            "read",
+            json!({"action":"inspect","kind":"data","path":"src/lib.rs"}),
+            Inspect,
+        ),
+        (
+            "read",
+            json!({"action":"file","path":"https://example.test/","fetch":true}),
+            Web,
+        ),
+        ("ast_edit", json!({}), Edit),
+        ("edit", json!({"action":"structural"}), Edit),
+        ("bash", json!({"command":"cargo test","check":true}), Verify),
+        (
+            "shell",
+            json!({"action":"run","command":"cargo test","check":true}),
+            Verify,
+        ),
+        ("shell", json!({"command":"cargo test","check":"true"}), Run),
+        ("bg", json!({"action":"list"}), Jobs),
+        ("jobs", json!({"action":"list","check":true}), Jobs),
+        ("verify", json!({"plan":true}), VerifyPlan),
+        ("verify", json!({"targets":["parser"]}), Verify),
+        ("task", json!({"action":"question"}), Workers),
+        ("agent", json!({"action":"verify"}), Workers),
+        ("request_directory", json!({"path":"src"}), Ask),
+        ("ask", json!({"action":"directory","path":"src"}), Ask),
+        ("extension", json!({"check":true}), Other),
+    ];
+    for (name, args, activity) in cases {
+        let mut model = preview::model(Preview::Empty, &w.root);
+        feed(&mut model, json!({"event":"ready","session_id":"s"}));
+        feed(
+            &mut model,
+            json!({"event":"tool_arguments","index":0,"id":"c","name":name,"delta":args.to_string()}),
+        );
+        feed(
+            &mut model,
+            json!({"event":"tool_call","call_id":"c","name":name,"summary":"summary"}),
+        );
+        // A preview hides the arguments in the card, and the same label can describe unrelated tools.
+        feed(
+            &mut model,
+            json!({"event":"tool_card","call_id":"c","label":"Verify","target":"target","preview":"preview"}),
+        );
+        let project = |model: &Model| {
+            let Some(Entry::Tool(tool)) = model.conversation.entries().last() else {
+                panic!("missing {name} tool row");
+            };
+            assert_eq!(tool.name, name);
+            let view = ToolView::new(0, tool, &w);
+            assert_eq!(view.key, "tool:c");
+            assert_eq!(view.activity, activity, "{name} {args}");
+            assert_eq!(view.check, activity == Verify, "{name} {args}");
+            view
+        };
+        let live = project(&model);
+        assert_eq!(live.label, "Verify");
+        assert_eq!(live.input.unwrap().caption, "preview");
+
+        model.conversation.load_history(Some("s"), &[
+            json!({"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"c","content":"recorded","is_error":false}),
+        ]);
+        assert_eq!(project(&model).label, name);
+    }
+}
+
+#[test]
+fn a_plan_receipt_without_argument_deltas_is_not_a_passed_check() {
+    let w = workspace();
+    let mut model = preview::model(Preview::Empty, &w.root);
+    feed(&mut model, json!({"event":"ready","session_id":"s"}));
+    feed(
+        &mut model,
+        json!({"event":"tool_call","call_id":"c","name":"verify","summary":"plan"}),
+    );
+    feed(
+        &mut model,
+        json!({"event":"tool_result","call_id":"c","name":"verify","is_error":false,"status":"ok","data":{"mode":"plan","ran":false}}),
+    );
+    let Some(Entry::Tool(tool)) = model.conversation.entries().last() else {
+        panic!("missing verify tool row");
+    };
+    assert!(tool.arguments.is_empty());
+    let view = ToolView::new(0, tool, &w);
+    assert_eq!(view.activity, ToolActivity::VerifyPlan);
+    assert!(!view.check);
 }
 
 /// A session with `turns` turns, each an answer and three settled `read` calls.

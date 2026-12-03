@@ -1,8 +1,8 @@
 <script setup lang="ts">
-// Session modes the terminal toggles with /plan, /vibe, /fast and friends, as one menu.
+// Session controls call the engine's mode operations directly.
 import { computed, ref, watch } from "vue";
 import type { OpenSnapshot } from "../types";
-import { loadModes, modes, setMode, setPlanMode } from "../engineTools";
+import { loadModes, modes, READ_ONLY_TOOLS_LABEL, setMode, setPlanMode } from "../engineTools";
 
 const props = defineProps<{ snap: OpenSnapshot }>();
 
@@ -19,9 +19,7 @@ const rows = computed<{ title: string; items: Row[] }[]>(() => {
       title: "How Dial works",
       items: [
         { id: "plan", label: "Plan mode", detail: "Read-only: Dial plans and asks before changing anything", on: m.plan, run: () => setPlanMode(!m.plan) },
-        { id: "vibe", label: "Vibe mode", detail: "Read-only exploring and chatting for this session", on: m.modes.vibe, run: toggle("vibe", m.modes.vibe) },
-        { id: "external_thinking", label: "Private thinking", detail: "Reason in a hidden scratchpad, kept out of the transcript", on: m.external_thinking, run: toggle("external_thinking", m.external_thinking) },
-        { id: "advisor", label: "Advisor", detail: "A coach reviews each tool round and the final reply", on: m.advisor.enabled, run: () => setMode({ mode: "advisor", state: m.advisor.enabled ? "off" : "on" }) },
+        { id: "vibe", label: READ_ONLY_TOOLS_LABEL, detail: "Explore and chat without using tools that change files", on: m.modes.vibe, run: toggle("vibe", m.modes.vibe) },
         { id: "skillful", label: "Offer skills", detail: "Show the skill catalog to the model this session", on: m.modes.skillful === true, run: () => setMode({ mode: "skillful", enabled: m.modes.skillful !== true }) },
       ],
     },

@@ -7,6 +7,7 @@ import { discoverImageModels } from "../imageModelDiscovery";
 import { imageModelLabel, type ImageRoute, type RoleModel } from "../imageModels";
 import { legacyInventoryNotice, readInventory, roleOptionLabel, roleSelectable, verifyModelRole, withReadiness } from "../roleInventory";
 import ModelReadiness from "./ModelReadiness.vue";
+import { modelRowName } from "../modelName";
 import { buildPickerGroups, usableModels } from "../modelPicker";
 import { assignListedRole } from "../roles";
 import { typeSessionOnScreen } from "../savedTypes";
@@ -101,7 +102,7 @@ watch(() => chatSession.value?.sessionId, () => { selection.value = ''; });
 const key = (provider: string, id: string) => `${provider}\u0000${id}`;
 const isCurrent = (row: (typeof models.value)[number]) => isCurrentConversationModel(row, chatSession.value?.model);
 const chatModels = computed(() => chatInventory.value === null ? usableModels(models.value, isCurrent) : chatInventory.value.map((row): ModelOption => ({
-  provider: row.provider, modelId: row.model_id, label: row.label || row.model_id,
+  provider: row.provider, modelId: row.model_id, label: modelRowName(row),
   contextWindow: row.context_window ?? null, reasoning: row.reasoning ?? false,
   vision: row.role_readiness?.chat?.capabilities?.vision ?? row.vision ?? false,
   configured: row.sources?.some(s => s === 'main' || s === 'favorite' || s.startsWith('role:') || s.startsWith('profile:')) ?? false,
@@ -223,7 +224,7 @@ async function useSelected() {
           <summary>{{ image ? 'Image' : 'Chat' }} model status</summary>
           <ul>
             <li v-for="row in statusRows" :key="key(row.provider, row.model_id)">
-              <strong>{{ row.label || row.model_id }}</strong> · {{ row.provider_label ?? row.provider }}
+              <strong :title="row.model_id">{{ modelRowName(row) }}</strong> · {{ row.provider_label ?? row.provider }}
               <ModelReadiness :model="row" :role="name" :disabled="busy || loading || !!verifying || !!live?.turnRunning"
                 :verifying="verifying === key(row.provider, row.model_id)" @verify="verify(row)" />
             </li>

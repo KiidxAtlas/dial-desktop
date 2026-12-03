@@ -160,8 +160,8 @@ watch(
         <template v-for="slot in taskSlots" :key="slot">
           <button v-if="tasks[slot]" role="tab" :aria-selected="mode === slot" :class="{ on: mode === slot }" @click="mode = slot">{{ slotLabel[slot] }}</button>
         </template>
-        <button role="tab" :aria-selected="mode === 'agent'" :class="{ on: mode === 'agent' }" @click="mode = 'agent'">
-          Dial's commands <span v-if="commands.length" class="count">{{ commands.length }}</span>
+        <button role="tab" :aria-selected="mode === 'agent'" :class="{ on: mode === 'agent' }" title="Commands Dial ran, with their output" @click="mode = 'agent'">
+          Dial<span class="long">'s commands</span> <span v-if="commands.length" class="count">{{ commands.length }}</span>
         </button>
       </div>
       <div class="spacer" />
@@ -247,16 +247,35 @@ watch(
   align-items: center;
   gap: 4px;
   padding-bottom: 8px;
+  container-type: inline-size;
+}
+.head > .icon-btn,
+.head > .btn {
+  flex: none;
 }
 .spacer {
   flex: 1;
 }
+/* Terminals scroll sideways rather than wrapping their names onto several lines. */
 .seg {
   display: flex;
   gap: 2px;
   padding: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: var(--radius-sm);
   background: var(--hover);
+}
+.seg::-webkit-scrollbar {
+  display: none;
+}
+.seg > * {
+  flex: none;
+  white-space: nowrap;
+}
+@container (max-width: 300px) {
+  .seg .long { display: none; }
 }
 .seg button {
   padding: 3px 10px;

@@ -3,12 +3,12 @@
 // The engine lists every slash command with where a client finds it (`get_available_commands`).
 // Commands with a desktop control run it; custom commands and skills go into the box so the
 // task can be typed after them (sending expands them as in the terminal); terminal-only commands
-// stay discoverable and say why.
+// stay discoverable and say why, except compatibility commands that users must type explicitly.
 
 import { engine, folders, showToast } from "./bridge";
 import { copyText, conversationMarkdown, canCompact, canRetry, canUndo, openSession, startRename } from "./sessionActions";
-import { modes, loadModes, setMode, setPlanMode, type EngineCommand } from "./engineTools";
-import { hasHandler, runInTerminal, runTyped } from "./commandRunner";
+import { isRetiredBuiltin, modes, loadModes, setMode, setPlanMode, type EngineCommand } from "./engineTools";
+import { hasHandler, runInTerminal, runTyped, typedCommand } from "./commandRunner";
 import { showPanel, showSidebar } from "./workspace";
 import type { OpenSnapshot } from "./types";
 import { ui, type SettingsTab } from "./ui";
@@ -42,20 +42,15 @@ async function toggleMode(id: string, label: string) {
   if (!m) return;
   const on: Record<string, boolean> = {
     plan: m.plan,
-    vibe: m.modes.vibe,
     fast: m.settings.fast_mode,
     slow: m.settings.slow_mode,
     "extended-context": m.settings.extended_context,
     drafter: m.settings.turn_optimizer,
-    "external-thinking": m.external_thinking,
-    advisor: m.advisor.enabled,
-    skillful: m.modes.skillful === true,
   };
   const next = !on[id];
   const done =
     id === "plan" ? await setPlanMode(next)
     : id === "fast" ? await setMode({ mode: "fast", state: next ? "on" : "off" })
-    : id === "advisor" ? await setMode({ mode: "advisor", state: next ? "on" : "off" })
     : await setMode({ mode: id.replace("-", "_"), enabled: next });
   if (done) showToast(`${label} ${next ? "on" : "off"}`);
 }
@@ -92,8 +87,6 @@ function desktopAction(name: string, c: SlashContext): (() => void) | null | und
     stats: () => settingsAt("usage"),
     processes: () => showPanel("activity"),
     activity: () => showPanel("activity"),
-    rollback: () => { ui.diffPath = null; showPanel("changes"); },
-    "review-file": () => { ui.diffPath = null; showPanel("changes"); },
     checks: () => settingsAt("checks"),
     skills: () => settingsAt("skills"),
     extensions: () => settingsAt("extensions"),
@@ -113,9 +106,8 @@ function desktopAction(name: string, c: SlashContext): (() => void) | null | und
     queue: null, draft: null, attachments: null, exit: null, commands: null, session: null, tools: null, reload: null,
   };
   for (const [id, label] of [
-    ["plan", "Plan mode"], ["vibe", "Vibe mode"], ["fast", "Fast mode"], ["slow", "Slow mode"],
-    ["extended-context", "Extended context"], ["drafter", "Prompt drafting"], ["external-thinking", "Private thinking"],
-    ["advisor", "Advisor"], ["skillful", "Skill catalog"],
+    ["plan", "Plan mode"], ["fast", "Fast mode"], ["slow", "Slow mode"],
+    ["extended-context", "Extended context"], ["drafter", "Prompt drafting"],
   ] as const)
     map[id] = live && !snap.turnRunning ? () => void toggleMode(id, label) : null;
   return name in map ? map[name] : undefined;
@@ -137,15 +129,37 @@ function localCommands(c: SlashContext): SlashCommand[] {
 /** Fallback when the engine list is not loaded: the core terminal commands. */
 const CORE = ["model", "new", "compact", "undo", "mode", "retry", "fork", "plan", "usage", "skills", "memory", "checks"];
 
-/** Every slash command, desktop-runnable first, then custom and skills, then terminal-only. */
+// Presentation only: keep engine discovery intact for typed dispatch and explicit /commands help.
+const MANUAL_BUILTINS = new Set([
+  "loop", "cleanse", "advisor", "external-thinking",
+]);
+
+/** An exact manual command must run as typed, even if a suggested name contains it. */
+export function isManualSlash(text: string, engineList: EngineCommand[]): boolean {
+  return MANUAL_BUILTINS.has(text.slice(1).toLowerCase()) && typedCommand(text, engineList) !== null;
+}
+
+/** Suggested slash commands, desktop-runnable first, then custom and skills, then terminal-only. */
 export function slashCommands(c: SlashContext, engineList: EngineCommand[]): SlashCommand[] {
   const out: SlashCommand[] = [...localCommands(c)];
+  out.push(
+    { name: "/review files", detail: "Inspect changed files", usage: "[turn path]", kind: "desktop", run: () => runTyped(c.snap, "review", "files", engineList) },
+    { name: "/undo files", detail: "Find out how to restore files without rewinding the conversation", kind: "desktop", run: () => runTyped(c.snap, "undo", "files", engineList) },
+  );
+  if (c.snap.connection.state === "live" && !c.snap.turnRunning && engineList.some((cmd) =>
+    cmd.name === "goal" && cmd.kind === "builtin" && cmd.rpc.surface === "method" && cmd.rpc.method === "goal")) {
+    out.push(
+      { name: "/goal guided", detail: "Have Dial help shape an ongoing goal in chat", usage: "<idea>", kind: "desktop", insert: true },
+      { name: "/goal contract", detail: "Define deliverables and verification for a task", usage: "<task>", kind: "desktop", insert: true },
+    );
+  }
   const seen = new Set(out.map((x) => x.name));
   const terminal: SlashCommand[] = [];
   const source: EngineCommand[] = engineList.length
     ? engineList
     : CORE.map((name) => ({ name, usage: "", description: "", kind: "builtin", rpc: { surface: "method", method: "" } }));
   for (const cmd of source) {
+    if (isRetiredBuiltin(cmd)) continue;
     const name = `/${cmd.name}`;
     if (seen.has(name)) continue;
     seen.add(name);
@@ -153,6 +167,7 @@ export function slashCommands(c: SlashContext, engineList: EngineCommand[]): Sla
       out.push({ name, detail: cmd.description || (cmd.kind === "skill" ? "Use this skill" : "Custom command"), usage: cmd.usage, kind: cmd.kind, insert: true });
       continue;
     }
+    if (MANUAL_BUILTINS.has(cmd.name)) continue;
     const action = desktopAction(cmd.name, c);
     if (action === null) continue;
     if (action) out.push({ name, detail: capital(cmd.description) || name, usage: cmd.usage, kind: "desktop", run: action });
@@ -177,7 +192,9 @@ export function slashCommands(c: SlashContext, engineList: EngineCommand[]): Sla
 /** Commands matching what is typed after `/`: name starts first, then name contains. */
 export function matchSlash(list: SlashCommand[], typed: string): SlashCommand[] {
   const q = typed.toLowerCase();
-  const starts = list.filter((x) => x.name.toLowerCase().startsWith(q));
+  const matches = list.filter((x) => x.name.toLowerCase().startsWith(q));
+  const exact = matches.find((x) => x.name.toLowerCase() === q);
+  const starts = exact ? [exact, ...matches.filter((x) => x !== exact)] : matches;
   if (q.length < 2) return starts.filter((x) => x.kind !== "terminal");
   const inside = list.filter((x) => !starts.includes(x) && x.name.toLowerCase().includes(q.slice(1)));
   return [...starts, ...inside];

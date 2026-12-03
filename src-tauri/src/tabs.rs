@@ -153,6 +153,17 @@ impl Tab {
         self.restore_target.as_deref().or_else(|| self.session())
     }
 
+    /// Session id that should show a read-only preview while opening or recovering history.
+    pub fn preview_target(&self) -> Option<&str> {
+        self.opening_id().or_else(|| {
+            if self.model.recovering {
+                self.session()
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn restore_on_connect(&mut self, id: String) -> Result<(), String> {
         self.enqueue(Command::Resume(id.clone()))?;
         self.restore_target = Some(id);
@@ -638,11 +649,11 @@ impl Tab {
     }
 
     /// The model being switched now (not one deferred until the current turn ends).
-    pub fn loading_local_model(&self) -> Option<&str> {
+    pub fn loading_local_model(&self) -> Option<String> {
         let Command::SetModel { provider, model_id, .. } = &self.editing.as_ref()?.command else { return None };
         if !self.model.prepare_local_model_supported || !crate::engine::managed_local_provider(provider) { return None; }
         Some(self.model.models.iter().find(|row| &row.provider == provider && &row.model_id == model_id)
-            .map_or(model_id.as_str(), |row| row.label.as_str()))
+            .map_or_else(|| crate::model::display_model_name(model_id), |row| row.label.clone()))
     }
 
     pub fn transitioning(&self) -> bool {
@@ -706,7 +717,8 @@ pub struct SessionNotice {
 pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
-    closing: HashMap<String, Weak<AtomicBool>>,
+    // The tab id distinguishes repeated retirements of the same journal.
+    closing: HashMap<String, (u64, Weak<AtomicBool>)>,
 }
 
 impl Tabs {
@@ -784,7 +796,7 @@ impl Tabs {
             None if self
                 .closing
                 .get(id)
-                .is_some_and(|owner| owner.strong_count() > 0) =>
+                .is_some_and(|(_, owner)| owner.strong_count() > 0) =>
             {
                 Route::Closing
             }
@@ -869,6 +881,138 @@ impl Tabs {
         self.active = self.tabs.len() - 1;
     }
 
+    /// Spawn a fresh worker tab and make it active, optionally resuming `resume` on connect.
+    pub fn open_worker(
+        &mut self,
+        spawn: &dyn Fn() -> Option<Engine>,
+        resume: Option<String>,
+        preview_notice: &str,
+    ) -> Result<(), String> {
+        let engine = spawn().ok_or_else(|| preview_notice.to_owned())?;
+        let mut tab = Tab::new(Model::starting(), Some(engine));
+        if let Some(id) = resume {
+            tab.enqueue_resume_fallback(id)?;
+        }
+        self.open(tab);
+        Ok(())
+    }
+
+    /// Replace the active tab with a fresh engine, preserving its reconnect target, sidebar list,
+    /// and unbound draft. Returns `(retired_tab, reconnect_target, optional_confirm_rx)`.
+    pub fn reconnect_active(
+        &mut self,
+        spawn_after: impl FnOnce(Option<Weak<AtomicBool>>) -> Option<Engine>,
+        confirm: bool,
+        preview_notice: &str,
+    ) -> Result<(Tab, Option<String>, Option<mpsc::Receiver<Result<(), String>>>), String> {
+        let active = self.active_mut();
+        if active.protects_work() {
+            return Err("Wait for the current session to finish before reconnecting".into());
+        }
+        let target = active.reconnect_target().map(str::to_owned);
+        let previous = active.engine.as_ref().map(Engine::lifetime);
+        let engine = spawn_after(previous).ok_or_else(|| preview_notice.to_owned())?;
+        let mut tab = Tab::new(Model::starting(), Some(engine));
+        if let Some(id) = target.clone() {
+            tab.restore_on_connect(id)?;
+        }
+        let reply = confirm.then(|| tab.confirm_reconnect());
+        tab.model.sessions = active.model.sessions.clone();
+        if target.is_none() {
+            tab.inherit_unbound_draft(active);
+        }
+        let old = std::mem::replace(active, tab);
+        Ok((old, target, reply))
+    }
+
+    /// Retry a busy-engine resume refusal on the project's active tab by switching or spawning a
+    /// fallback worker. Returns an error message only if fallback failed.
+    pub fn retry_busy_refusal(
+        &mut self,
+        spawn: &dyn Fn() -> Option<Engine>,
+        allow_work: bool,
+        preview_notice: &str,
+    ) -> Option<String> {
+        let refused = self.active_mut().take_busy_refusal();
+        for tab in self.iter_mut() {
+            tab.take_busy_refusal();
+        }
+        let id = refused?;
+        let result = match self.route_resume(&id) {
+            Route::Switch(index) => {
+                self.switch(index);
+                Ok(())
+            }
+            Route::Here | Route::Spawn if allow_work => {
+                self.open_worker(spawn, Some(id), preview_notice)
+            }
+            Route::Here | Route::Spawn => {
+                Err("Dial Desktop is restarting; try again after restart".into())
+            }
+            Route::Closing | Route::Elsewhere => {
+                Err("That session is in use; try opening it again in a moment".into())
+            }
+        };
+        result
+            .err()
+            .map(|error| format!("Could not open the session: {error}"))
+    }
+
+    /// Start a new session in this project: spawn a fresh worker if the active tab is busy, or
+    /// enqueue `Command::NewSession` on the active tab otherwise.
+    pub fn start_new_session(
+        &mut self,
+        only_if_idle: bool,
+        spawn: &dyn Fn() -> Option<Engine>,
+        preview_notice: &str,
+    ) -> Result<(), String> {
+        if only_if_idle && self.active().protects_work() {
+            return Err("Finish the chat’s current work before moving it".into());
+        }
+        if self.active().opening_session() {
+            return Err("Wait for the conversation to open".into());
+        }
+        match self.route_new() {
+            Route::Spawn => self.open_worker(spawn, None, preview_notice),
+            Route::Here | Route::Switch(_) | Route::Closing | Route::Elsewhere => {
+                self.active_mut().enqueue(Command::NewSession)
+            }
+        }
+    }
+
+    /// Route a background prompt to `session_id`: enqueue on an existing local tab or spawn a
+    /// background worker that resumes `session_id` before sending.
+    pub fn send_background(
+        &mut self,
+        session_id: String,
+        build: impl FnOnce(bool) -> Command,
+        spawn: &dyn Fn() -> Option<Engine>,
+        preview_notice: &str,
+        open_elsewhere: &str,
+    ) -> Result<(), String> {
+        match self.route_resume(&session_id) {
+            Route::Switch(index) => {
+                let tab = self.get_mut(index).ok_or("That session closed")?;
+                if tab.protects_work() || !tab.model.can_send() {
+                    // `savedTypes.ts` recognizes this wording and holds the save until the turn ends.
+                    return Err("Dial is still working on the last one; try again when it finishes".into());
+                }
+                let structured = tab.model.type_context_supported;
+                tab.enqueue(build(structured))
+            }
+            Route::Closing => Err("Dial is just finishing up; try again in a moment".into()),
+            Route::Elsewhere => Err(open_elsewhere.into()),
+            Route::Here | Route::Spawn => {
+                let engine = spawn().ok_or_else(|| preview_notice.to_owned())?;
+                let mut tab = Tab::new(Model::starting(), Some(engine));
+                tab.enqueue(Command::Resume(session_id))?;
+                tab.enqueue(build(false))?;
+                self.add_background(tab);
+                Ok(())
+            }
+        }
+    }
+
     /// Add `tab` behind the one on screen: it works in the background and closes when done.
     pub fn add_background(&mut self, mut tab: Tab) {
         if tab.model.sessions.is_empty() {
@@ -892,7 +1036,14 @@ impl Tabs {
     }
 
     pub fn close_idle_except(&mut self, retained: &[u64]) -> Vec<Tab> {
-        self.closing.retain(|_, owner| owner.strong_count() > 0);
+        let mut released = Vec::new();
+        self.closing.retain(|id, (tab, owner)| {
+            let alive = owner.strong_count() > 0;
+            if !alive {
+                released.push((id.clone(), *tab));
+            }
+            alive
+        });
         let mut closed = Vec::new();
         let mut index = 0;
         while index < self.tabs.len() {
@@ -903,7 +1054,7 @@ impl Tabs {
                         .engine
                         .as_ref()
                         .map_or_else(|| Arc::downgrade(&tab.lifetime), Engine::lifetime);
-                    self.closing.insert(id.to_owned(), lifetime);
+                    self.closing.insert(id.to_owned(), (tab.id, lifetime));
                 }
                 closed.push(tab);
                 if index < self.active {
@@ -913,15 +1064,27 @@ impl Tabs {
                 index += 1;
             }
         }
+        for tab in &mut self.tabs {
+            for (id, retired) in &released {
+                tab.model.mask_retiring_session(id, *retired);
+            }
+            for (id, (retiring, _)) in &self.closing {
+                tab.model.mask_retiring_session(id, *retiring);
+            }
+            if !released.is_empty() && let Some(engine) = &tab.engine {
+                engine.send(Command::ListSessionsAfterRetirement(released.clone()));
+            }
+        }
         closed
     }
 
     /// Messages for things that happened in background tabs since `before`, which holds each
     /// tab's busy state from before the latest updates.
-    pub fn background_news(&mut self, before: &[bool]) -> Vec<String> {
+    /// Tabs in `quiet` work for Collab and report there instead.
+    pub fn background_news(&mut self, before: &[bool], quiet: &[u64]) -> Vec<String> {
         let mut news = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index == self.active {
+            if index == self.active || quiet.contains(&tab.id) {
                 continue;
             }
             let title = tab.model.title();

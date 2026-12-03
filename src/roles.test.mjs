@@ -97,6 +97,32 @@ test('one versioned inventory projects independent role states, including blocke
   assert.equal(calls.length, 1);
 });
 
+test('role pickers offer only compatible models reachable on configured providers or downloaded', async t => {
+  const server = await roleFixture(t);
+  const { roleOffered } = await server.ssrLoadModule('/src/roleInventory.ts');
+  const unverified = { state: 'unverified' };
+  const row = (overrides) => ({ provider: 'p', model_id: 'm', label: 'M', sources: ['listing'], kind: 'unknown', ...overrides });
+  // Compatible and listed by a provider: offered even before verification.
+  assert.equal(roleOffered(row({ role_readiness: { chat: unverified } }), 'chat'), true);
+  assert.equal(roleOffered(row({ sources: ['local'], role_readiness: { chat: unverified } }), 'chat'), true);
+  // Catalog models of a configured provider are usable; routes needing setup are not choices.
+  assert.equal(roleOffered(row({ sources: ['catalog'], role_readiness: { chat: unverified } }), 'chat'), true);
+  assert.equal(roleOffered(row({ role_readiness: { chat: { state: 'needs_setup' } } }), 'chat'), false);
+  assert.equal(roleOffered(row({ role_readiness: {} }), 'chat'), false);
+  // Unknown-kind chat rows are not offered as embedding or image models.
+  assert.equal(roleOffered(row({ role_readiness: { embedding: unverified } }), 'embedding'), false);
+  assert.equal(roleOffered(row({ current: true, role_readiness: { embedding: unverified } }), 'embedding'), true);
+  assert.equal(roleOffered(row({ kind: 'embedding', sources: ['installed'], role_readiness: { embedding: unverified } }), 'embedding'), true);
+  assert.equal(roleOffered(row({ role_readiness: { image: unverified } }), 'image'), false);
+  assert.equal(roleOffered(row({ image_api: 'images', role_readiness: { image: unverified } }), 'image'), true);
+  assert.equal(roleOffered(row({ sources: ['catalog'], image_output: true, role_readiness: { image: unverified } }), 'image'), true);
+  assert.equal(roleOffered(row({ image_capability: 'candidate', role_readiness: { image: unverified } }), 'image'), true);
+  assert.equal(roleOffered(row({ image_output: true, image_api: 'disabled', role_readiness: { image: unverified } }), 'image'), false);
+  assert.equal(roleOffered(row({ kind: 'image', sources: ['local'], role_readiness: { image: { state: 'unverified', reason_code: 'checkpoint_unavailable' } } }), 'image'), false);
+  // A verified route is always offered.
+  assert.equal(roleOffered(row({ sources: ['catalog'], role_readiness: { embedding: { state: 'ready' } } }), 'embedding'), true);
+});
+
 test('Verify confirms the exact route and never assigns; a later opt-in selection is separate', async t => {
   const server = await roleFixture(t);
   const { assignListedRole } = await server.ssrLoadModule('/src/roles.ts');

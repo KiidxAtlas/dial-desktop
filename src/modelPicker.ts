@@ -16,7 +16,7 @@ export interface PickerProvider {
   count: number;
 }
 
-const ACCOUNT_SCOPED_PROVIDERS = new Set(["chatgpt", "google-antigravity"]);
+const ACCOUNT_SCOPED_PROVIDERS = new Set(["chatgpt"]);
 
 /**
  * Filter out unverified static catalog-only rows that flood the picker with models that do not
@@ -24,7 +24,7 @@ const ACCOUNT_SCOPED_PROVIDERS = new Set(["chatgpt", "google-antigravity"]);
  * - any catalog-only row for a provider that already has a real live listing,
  * - any catalog-only row for a provider with no configured, local, or listed models at all
  *   (for example disabled or unauthenticated providers from older engine builds),
- * - any catalog-only row for account-scoped subscription providers (ChatGPT, Antigravity).
+ * - any catalog-only row for account-scoped subscription providers (ChatGPT).
  */
 export function usableModels(
   models: ModelOption[],

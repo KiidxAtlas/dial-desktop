@@ -29,7 +29,7 @@ watch(open, (shown, _, cleanup) => {
     document.removeEventListener('focusin', outside);
   });
 });
-watch(() => [props.live, props.snap.workspace.root, props.snap.engineId, props.snap.sessionId], () => { open.value = false; });
+watch([() => props.live, () => props.snap.workspace.root, () => props.snap.engineId, () => props.snap.sessionId], () => { open.value = false; });
 function close() {
   open.value = false;
   trigger.value?.focus();

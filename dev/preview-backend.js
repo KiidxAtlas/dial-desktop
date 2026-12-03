@@ -87,6 +87,19 @@ export async function startPreview() {
     }
     snap.entries = [...copies, ...rest];
   }
+  // The status lines an engine prints at the start of a turn (`&notices=1`), as a real session shows them.
+  if (params.get('notices') && snap.entries?.length) {
+    const at = snap.entries.findIndex((e) => e.kind === 'user') + 1;
+    const status = (message) => ({ kind: 'notice', message, lane: null, noticeKind: null });
+    snap.entries.splice(at, 0,
+      status('Active runtime limits: model=openrouter/anthropic/claude-sonnet-4, context_window=200000, max_output_tokens=32000, max_steps=200.'),
+      status('Workspace VCS: [{"branch":"main...origin/main","repo":"dial-desktop","tracked_dirty":121,"untracked":3,"vcs":"git"},{"branch":"main...origin/main","repo":"dial-engine","tracked_dirty":493,"untracked":2,"vcs":"git"}]'),
+      status('Client context: voice=false, panel=true, file=false, browser=true'),
+      status('1 other Dial session(s) active in this checkout. /peers lists scopes and messaging ids.'),
+      status('About 92% of the context budget is used before automatic compaction.'),
+      status('Context compacted · 42k tokens freed'),
+    );
+  }
   const many = Number(params.get('sessions')) || 0;
   for (let n = snap.sessions.length; n < many; n++) {
     snap.sessions.push({ ...snap.sessions[snap.sessions.length - 1], id: `preview-many-${n}`, title: `Earlier session ${n}: ${['fix the build', 'review the parser', 'draft release notes'][n % 3]}`, meta: `Oct ${1 + (n % 28)} · ${5 + (n % 40)} messages`, pinned: false, selected: false });
@@ -102,6 +115,9 @@ export async function startPreview() {
   if (theme === 'light' || theme === 'dark') {
     appearancePreference.write({ ...appearancePreference.read(), theme });
   }
+  //   &palette=rust|midnight|…  a colour theme (PALETTES in appearancePrefs.ts)
+  const palette = params.get('palette');
+  if (palette) appearancePreference.write({ ...appearancePreference.read(), palette });
 
   let seq = 1;
   const callbacks = new Map();
@@ -240,6 +256,16 @@ export async function startPreview() {
         row('input.enter_while_busy', 'Enter while Dial works', 'Keys', 'Input', 'queue', 'queue', pick('queue', 'steer')),
         row('thinking_auto', 'Auto thinking', 'Model', 'Requests', true, false),
         row('context_window', 'Context window', 'Model', 'Requests', 'auto', 'auto', { type: 'number', auto: true, min: 1024, max: 200000, step: 1024, integer: true }),
+        // Deliberately filed under Model to exercise Desktop’s grouping with older schemas.
+        row('compaction.enabled', 'Automatic compaction', 'Model', 'Compaction', true, true),
+        row('compaction.threshold_percent', 'Percentage trigger', 'Model', 'Compaction', 'auto', 'auto',
+          { type: 'number', auto: true, min: 0.000001, max: 100, step: 5, integer: false }),
+        row('compaction.threshold_tokens', 'Fixed token trigger', 'Model', 'Compaction', 'auto', 'auto',
+          { type: 'number', auto: true, min: 1, max: Number.MAX_SAFE_INTEGER, step: 1024, integer: true }),
+        row('compaction.keep_recent_tokens', 'Recent history tokens', 'Model', 'Compaction', 20000, 20000,
+          { type: 'number', min: 0, max: 4294967295, step: 1024, integer: true }),
+        row('compaction.idle_enabled', 'Idle compaction', 'Model', 'Compaction', false, false),
+        row('compaction.strategy', 'Compaction strategy', 'Model', 'Compaction', 'context-full', 'context-full', pick('context-full', 'off')),
         row('mcp_settings.autostart', 'Start MCP servers with a session', 'Connections', 'MCP', true, true, undefined, true),
         { ...row('providers', 'Providers', 'Connections', 'Providers', providers, null, { type: 'table' }),
           source: Object.values(memberSources).includes('project') ? 'project' : Object.keys(memberSources).length ? 'global' : undefined,
@@ -435,7 +461,7 @@ export async function startPreview() {
         snap.sessionId = args.sessionId;
         snap.title = snap.sessions.find(s => s.id === args.sessionId)?.title ?? 'Untitled session';
         publish();
-        return null;
+        return 'local';
       }
       if (cmd === 'engine_call') {
         if (args.expectSession) checkDestination(args);
@@ -641,6 +667,18 @@ export async function startPreview() {
         refreshSettings();
         return true;
       }
+      // Rosters and jobs for the Activity, Workers and Peers panels.
+      if (cmd === 'watch_workers') return [
+        { id: 'w1', watchToken: 'preview-w1', name: 'Test writer', status: 'running', phase: 'editing', role: 'tests', model: 'claude-sonnet-4-5', steps: 12, started_ms: 1, task: 'Add Retry-After coverage to the limiter tests.' },
+        { id: 'w2', watchToken: 'preview-w2', name: 'Docs pass', status: 'done', phase: 'done', role: 'docs', steps: 6, started_ms: 2, task: 'Document the rate_limit settings.', result: 'Added a section to README.md.' },
+      ];
+      if (cmd === 'watch_peers') return { session_id: args.sessionId, scopes: ['src/server'], overlapping: [], queued: 0, rows: [
+        { id: 'peer-7f3a', summary: 'Migrate settings to TOML', phase: 'working', scopes: ['src/config'], model: 'gpt-5', overlapping: [], messages: [] },
+      ] };
+      if (cmd === 'engine_call' && args.method === 'list_jobs') return {
+        jobs: [{ name: 'dev-server', command: 'npm run dev', status: 'running', running: true, stop_requested: false, terminal: false }],
+        persistent_jobs: [],
+      };
       if (cmd === 'list_dir') return args.path ? [] : [
         { name: 'src', path: 'src', dir: true },
         { name: 'Cargo.toml', path: 'Cargo.toml', dir: false },

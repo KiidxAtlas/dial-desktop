@@ -9,6 +9,7 @@ import Guide from './chat-app/Guide.vue';
 import Compare from './chat-app/Compare.vue';
 import Calculator from './chat-app/Calculator.vue';
 import Explore from './chat-app/Explore.vue';
+import Demo from './chat-app/Demo.vue';
 
 const props = defineProps<{ app: ChatApp; workspaceRoot: string }>();
 const KINDS = {
@@ -17,6 +18,7 @@ const KINDS = {
   compare: { label: 'compare', mark: '⇄', body: Compare },
   calculator: { label: 'calculator', mark: '∑', body: Calculator },
   explore: { label: 'explore', mark: '◎', body: Explore },
+  demo: { label: 'demo', mark: '▷', body: Demo },
 } as const;
 const kind = computed(() => KINDS[props.app.kind]);
 /** Progress or state the body reports for the header, such as "step 2 of 5". */

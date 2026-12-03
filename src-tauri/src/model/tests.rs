@@ -783,8 +783,8 @@ fn discovering_models_asks_for_a_refresh_and_replaces_the_list() {
         id,
         "list_models",
         json!({"models": [
-            {"provider": "google-antigravity", "model_id": "gemini-a", "sources": ["listing"]},
-            {"provider": "google-antigravity", "model_id": "gemini-b", "sources": ["listing"]}
+            {"provider": "chatgpt", "model_id": "gpt-a", "sources": ["listing"]},
+            {"provider": "chatgpt", "model_id": "gpt-b", "sources": ["listing"]}
         ], "checked": {"providers": 1}}),
     );
     assert_eq!(model.models.len(), 2);
@@ -803,6 +803,63 @@ fn automatic_scans_are_live_only_and_coalesced_until_the_next_interval() {
     respond(&mut model, id, "list_models", json!({"models": []}));
     assert!(model.discover_if_due(first, interval).is_none());
     assert_eq!(model.discover_if_due(first + interval, interval), Some(Command::DiscoverModels));
+}
+
+#[test]
+fn automatic_model_refresh_defers_on_read_saturation_without_a_toast() {
+    let mut model = Model::starting();
+    model.apply(Update::Connected(Box::new(ready("s1"))));
+    let (id, _) = requested(&mut model, Command::DiscoverModels, 1);
+    respond(&mut model, id, "list_models", json!({"models": [
+        {"provider": "openai", "model_id": "existing"}
+    ]}));
+    let (id, _) = requested(&mut model, Command::DiscoverModels, 2);
+    model.apply(Update::Message(Message::Response {
+        id,
+        method: "list_models".into(),
+        result: Err(dial_client::RpcError {
+            code: Some("busy".into()),
+            message: "4 reads are already running; retry when one finishes".into(),
+        }),
+    }));
+    assert_eq!(model.toast, None);
+    assert!(!model.discovering);
+    assert_eq!(model.models[0].model_id, "existing");
+    let retry_at = model.discovery_retry_at.unwrap();
+    let interval = Duration::from_secs(300);
+    assert_eq!(model.discover_if_due(retry_at - Duration::from_millis(1), interval), None);
+    assert_eq!(model.discover_if_due(retry_at, interval), Some(Command::DiscoverModels));
+}
+
+#[test]
+fn explicit_refresh_and_unrelated_discovery_errors_still_report_failures() {
+    for (manual, code, message) in [
+        (true, "busy", "4 reads are already running; retry when one finishes"),
+        (false, "busy", "the control connection is closing"),
+    ] {
+        let mut model = Model::starting();
+        model.apply(Update::Connected(Box::new(ready("s1"))));
+        let (id, _) = requested(&mut model, Command::DiscoverModels, 1);
+        respond(&mut model, id, "list_models", json!({"models": []}));
+        let now = model.last_discovery.unwrap();
+        let scan = if manual {
+            model.refresh_models(now)
+        } else {
+            model.discover_if_due(now, Duration::ZERO)
+        };
+        let (id, _) = requested(&mut model, scan.unwrap(), 2);
+        model.apply(Update::Message(Message::Response {
+            id,
+            method: "list_models".into(),
+            result: Err(dial_client::RpcError {
+                code: Some(code.into()),
+                message: message.into(),
+            }),
+        }));
+        assert_eq!(model.toast, Some(format!("Could not load models: {message}")));
+        assert!(!model.discovering);
+        assert_eq!(model.discovery_retry_at, None);
+    }
 }
 
 #[test]
@@ -1471,4 +1528,22 @@ fn undo_summary_names_what_was_rewound_or_kept_and_never_hides_warnings() {
     // An explicit outcome wins over the reply's fields.
     let explicit = json!({"outcome": "no_change", "dropped": 1, "files": null});
     assert_eq!(undo_outcome(&explicit), "no_change");
+}
+
+#[test]
+fn local_model_paths_display_as_their_model_name() {
+    let hub = "/Users/me/.cache/huggingface/hub/models--mlx-community--Qwen3-8B-4bit/snapshots/0f1e2d";
+    assert_eq!(display_model_name(hub), "mlx-community/Qwen3-8B-4bit");
+    assert_eq!(
+        display_model_name("/h/models--unsloth--Qwen3-GGUF/snapshots/a/Qwen3-Q4_K_M.gguf"),
+        "unsloth/Qwen3-GGUF · Qwen3-Q4_K_M"
+    );
+    assert_eq!(display_model_name("/Users/me/models/Mistral-7B-mlx/"), "Mistral-7B-mlx");
+    assert_eq!(display_model_name("C:\\Models\\phi-4-q4.gguf"), "phi-4-q4");
+    for id in ["claude-sonnet-4-5", "openai/gpt-5", "qwen3:8b", ""] {
+        assert_eq!(display_model_name(id), id);
+    }
+    // A listed row whose label is the raw path shows the name; selection keeps the path.
+    let row = ModelOption::from_wire(&json!({"provider":"mlx", "model_id": hub})).unwrap();
+    assert_eq!((row.label.as_str(), row.model_id.as_str()), ("mlx-community/Qwen3-8B-4bit", hub));
 }

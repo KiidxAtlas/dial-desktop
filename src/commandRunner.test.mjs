@@ -15,6 +15,132 @@ test('quoted arguments preserve drive and UNC paths and still support escaped qu
   ]) assert.deepEqual(words(text), expected, text);
 });
 
+test('file and goal hub commands use only their explicit Desktop routes', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped, typedCommand, commandResult, terminalRequest } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const { dismissToast, snapshot, toasts } = await vite.ssrLoadModule('/src/bridge.ts');
+  const { ui } = await vite.ssrLoadModule('/src/ui.ts');
+  const previous = globalThis.window, calls = [];
+  t.after(() => {
+    for (const toast of toasts.value) dismissToast(toast.id);
+    if (previous === undefined) delete globalThis.window; else globalThis.window = previous;
+  });
+  const selected = { workspace: { root: '/project' }, sessionId: 'A', engineId: 42 };
+  snapshot.value = { ...selected, sessionId: 'B' };
+  let refusal;
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (refusal?.method === args.method) throw new Error(refusal.message);
+    return args.method === 'checkpoint_diff' ? { diff: 'recorded difference' } : { goal: 'guided workflow result' };
+  } } };
+  const builtin = (name, method) => ({ name, kind: 'builtin', rpc: { surface: 'method', method } });
+  const goal = builtin('goal', 'goal');
+  const commands = [goal];
+  const dispatch = (text, list = commands) => {
+    const { name, rest } = typedCommand(text, list);
+    runTyped(selected, name, rest, list);
+  };
+  for (const [text, method, params] of [
+    ['/goal guided Fix the "setup"', 'goal', { action: 'guided', idea: 'Fix the "setup"' }],
+    ['/goal contract Fix the "setup"', 'contract', { task: 'Fix the "setup"' }],
+    ['/review files 3 "src/a b.ts"', 'checkpoint_diff', { turn: 3, path: 'src/a b.ts' }],
+  ]) {
+    dispatch(text);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.splice(0), [['engine_call', { workspaceRoot: '/project', method, params, expectSession: { sessionId: 'A', engineId: 42 } }]], text);
+  }
+  for (const form of ['guided', 'contract']) {
+    dispatch(`/goal ${form}`);
+    assert.match(toasts.value.at(-1).message, new RegExp(`Usage: /goal ${form}`));
+    assert.deepEqual(calls, []);
+    assert.equal(terminalRequest.value, null);
+  }
+  for (const [form, method, message] of [
+    ['guided', 'goal', 'workflow requires a local interactive controller'],
+    ['contract', 'contract', 'unknown method: contract'],
+  ]) {
+    refusal = { method, message };
+    dispatch(`/goal ${form} Fix setup`);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.splice(0).map(([, args]) => args.method), [method]);
+    assert.equal(commandResult.value.error, message);
+    assert.equal(terminalRequest.value, null);
+  }
+
+  dispatch('/undo files 2');
+  assert.match(commandResult.value.text, /without rewinding the conversation/);
+  assert.deepEqual(calls, []);
+  ui.diffPath = 'src/a.ts';
+  dispatch('/changes');
+  assert.equal(ui.inspectorTab, 'changes');
+  assert.equal(ui.diffPath, null);
+  assert.deepEqual(calls, []);
+});
+
+test('retired Engine builtins cannot be dispatched, but same-named custom commands remain', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped, typedCommand, commandResult, terminalRequest } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const { isManualSlash, slashCommands } = await vite.ssrLoadModule('/src/slashCommands.ts');
+  const { dismissToast, snapshot, toasts } = await vite.ssrLoadModule('/src/bridge.ts');
+  const snap = { workspace: { root: '/project' }, connection: { state: 'live' }, sessions: [], entries: [], voice: { phase: 'off' } };
+  snapshot.value = snap;
+  const previous = globalThis.window, calls = [];
+  t.after(() => {
+    for (const toast of toasts.value) dismissToast(toast.id);
+    if (previous === undefined) delete globalThis.window; else globalThis.window = previous;
+  });
+  let advertised;
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { commands: advertised };
+  } } };
+  const specs = [
+    ['plan-yolo', '@main', { surface: 'method', method: 'set_mode' }],
+    ['review-file', '3 src/a.ts', { surface: 'method', method: 'checkpoint_diff' }],
+    ['rollback', '2', { surface: 'terminal', reason: 'Terminal only' }],
+    ['graphify', '', { surface: 'terminal', reason: 'Terminal only' }],
+    ['prewalk', 'restart', { surface: 'method', method: 'set_mode' }],
+    ['guided-goal', 'Fix setup', { surface: 'method', method: 'goal' }],
+    ['contract', 'Fix setup', { surface: 'method', method: 'contract' }],
+    ['vibe', 'on', { surface: 'method', method: 'set_mode' }],
+    ['skillful', 'on', { surface: 'method', method: 'set_mode' }],
+    ['ratchet', '', { surface: 'terminal', reason: 'Terminal only' }],
+    ['tan', '', { surface: 'method', method: 'tan' }],
+    ['outcome', 'success', { surface: 'method', method: 'record_outcome' }],
+  ];
+  advertised = specs.map(([name, , rpc]) => ({ name, kind: 'builtin', usage: '', description: name, rpc }));
+  let fallbackRan = false;
+  for (const [name, rest] of specs) {
+    assert.equal(typedCommand(`/${name} ${rest}`, []), null, name);
+    assert.equal(typedCommand(`/${name} ${rest}`, advertised), null, name);
+    assert.equal(isManualSlash(`/${name}`, advertised), false, name);
+    runTyped(snap, name, rest, advertised, () => { fallbackRan = true; });
+  }
+  assert.equal(fallbackRan, false);
+  assert.equal(terminalRequest.value, null);
+  assert.deepEqual(toasts.value, []);
+  assert.deepEqual(calls, []);
+
+  const promptCommands = advertised.map(({ name }, index) => ({
+    name, kind: index % 2 ? 'custom' : 'skill', usage: '', description: 'Project prompt',
+  }));
+  const mixed = [...advertised, ...promptCommands];
+  const suggestions = slashCommands({ snap, showApprovals() {}, showModes() {} }, mixed);
+  for (const { name, kind } of promptCommands) {
+    assert.equal(suggestions.find((command) => command.name === `/${name}`)?.kind, kind, name);
+    assert.equal(typedCommand(`/${name} with args`, mixed), null, name);
+  }
+
+  advertised.push({ name: 'plan', kind: 'builtin', usage: '[on|off]', description: 'Plan mode', rpc: { surface: 'method', method: 'plan' } }, promptCommands[3]);
+  runTyped(snap, 'commands', '', advertised);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.map(([, args]) => args.method), ['get_available_commands']);
+  assert.deepEqual(commandResult.value.rows.map(({ title }) => title), ['/plan [on|off]', '/graphify']);
+  assert.deepEqual(commandResult.value.data.commands.map(({ kind, name }) => [kind, name]), [['builtin', 'plan'], ['custom', 'graphify']]);
+});
+
 test('dump and trace target the selected session; old engines never launch an unrelated terminal', async t => {
   const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
   t.after(() => vite.close());
@@ -28,7 +154,7 @@ test('dump and trace target the selected session; old engines never launch an un
   } } };
   const selected = { workspace: { root: '/project' }, sessionId: 'A' };
   snapshot.value = { ...selected, sessionId: 'B' };
-  for (const [name, rest, action] of [['dump', '', 'dump'], ['dump', 'anon', 'dump_anon'], ['trace', '', 'trace']]) {
+  for (const [name, rest, action] of [['dump', '', 'dump'], ['dump', 'anon', 'dump_anon'], ['anonymize', '', 'anonymize'], ['trace', '', 'trace']]) {
     runTyped(selected, name, rest, [{ name, kind: 'builtin', rpc: { surface: 'method', method: 'session_diagnostic' } }]);
     assert.deepEqual(calls.pop(), ['engine_call', { workspaceRoot: '/project', method: 'session_diagnostic', params: { session_id: 'A', action } }]);
     runTyped(selected, name, rest, [{ name, kind: 'builtin', rpc: { surface: 'terminal' } }]);
@@ -153,4 +279,56 @@ test('project reports use advertised RPC methods and keep the CLI fallback for o
   await new Promise(setImmediate);
   assert.deepEqual(calls.at(-1), ['engine_report', { kind: 'understanding', apply: false, target: 'parser' }]);
   assert.equal(commandResult.value.rows[0].title, 'Parser architecture');
+});
+
+test('schedule and Activity logs stay in their originating project and never fall back to a terminal', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { runTyped, commandResult, terminalRequest } = await vite.ssrLoadModule('/src/commandRunner.ts');
+  const { snapshot } = await vite.ssrLoadModule('/src/bridge.ts');
+  const selected = { workspace: { root: '/selected' } };
+  snapshot.value = { workspace: { root: '/now-open' } };
+  const calls = [];
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
+    if (cmd !== 'engine_call') return;
+    calls.push(args);
+    if (args.params.id === 'old-engine') throw new Error('unknown RPC method');
+    return { found: true, truncated: true, text: 'recent output' };
+  } } };
+  for (const [name, rest] of [['schedule', 'log audit-1'], ['activity', 'schedule log audit-1']]) {
+    runTyped(selected, name, rest, []);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.pop(), { workspaceRoot: '/selected', method: 'schedule_log', params: { id: 'audit-1' } });
+    assert.match(commandResult.value.text, /latest retained output.\nrecent output/);
+  }
+  runTyped(selected, 'activity', 'schedule log audit-1 extra', []);
+  assert.equal(calls.length, 0);
+  runTyped(selected, 'schedule', 'log old-engine', []);
+  await new Promise(setImmediate);
+  assert.match(commandResult.value.error, /unknown RPC method/);
+  assert.equal(terminalRequest.value, null);
+});
+
+test('Activity preserves the exact session job list when a shared authority refuses persistent discovery', async t => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  t.after(() => vite.close());
+  const { listJobs } = await vite.ssrLoadModule('/src/engineTools.ts');
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const jobs = [{ name: 'build', running: true }];
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (_cmd, args) => {
+    calls.push(args);
+    if (args.params.include_persistent) throw new Error('shared job control is scoped to the authority');
+    return { jobs };
+  } } };
+  const scope = { sessionId: 'original', engineId: 42 };
+  const report = await listJobs('/project', scope);
+  assert.deepEqual(report.jobs, jobs);
+  assert.match(report.persistent_error, /scoped to the authority/);
+  assert.deepEqual(calls, [{}, { include_persistent: true }].map(params => ({
+    workspaceRoot: '/project', method: 'list_jobs', params, expectSession: scope,
+  })));
 });

@@ -142,3 +142,33 @@ fn native_media_is_staged_for_the_send_request_not_prepared() {
     later.prepare = Some(Prepare::Native);
     assert_eq!(later.without_native().prepare, Some(Prepare::Frames));
 }
+
+/// Real FFmpeg: a container the engine does not send (or a file over the limit) goes as a smaller
+/// mp4 copy, named in the prompt and in the send request. Skipped where FFmpeg isn't installed.
+#[test]
+fn native_media_the_engine_cannot_send_as_is_goes_as_a_re_encoded_copy() {
+    let Some(ffmpeg) = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.is_file())
+    else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("clip.mkv");
+    let made = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=320x180:rate=10"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let root = tempfile::tempdir().unwrap();
+    let mut clip = pasted("clip.mkv", &fs::read(&source).unwrap());
+    clip.prepare = Some(Prepare::Native);
+    let staged = stage_prepared(root.path(), "Watch".into(), vec![clip], None).unwrap();
+    assert_eq!(staged.media.len(), 1, "{}", staged.text);
+    assert!(staged.media[0].ends_with("/1-clip.mkv.model.mp4"));
+    assert!(fs::metadata(root.path().join(&staged.media[0])).unwrap().len() > 0);
+    assert!(staged.text.contains(&format!("Sent to the model as video input: `{}`, a 320×180, 10 fps copy", staged.media[0])), "{}", staged.text);
+    assert!(staged.frames.is_empty());
+}

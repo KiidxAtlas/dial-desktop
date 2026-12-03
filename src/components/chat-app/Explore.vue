@@ -20,10 +20,45 @@ const node = computed(() => (selected.value ? props.app.nodes[selected.value] : 
 const label = computed(() => boxes.value.find(b => b.id === selected.value)?.label ?? selected.value);
 /** Nodes with an explanation, in diagram order, for prev/next. */
 const explorable = computed(() => boxes.value.filter(b => Object.hasOwn(props.app.nodes, b.id)));
-const position = computed(() => explorable.value.findIndex(b => b.id === selected.value));
+const sequence = computed(() => props.app.playback?.every(id => explorable.value.some(box => box.id === id))
+  ? props.app.playback : undefined);
+const playIndex = ref(-1);
+const playing = ref(false);
+const position = computed(() => sequence.value ? playIndex.value : explorable.value.findIndex(b => b.id === selected.value));
+const lastStep = computed(() => Boolean(sequence.value && playIndex.value === sequence.value.length - 1));
 watchEffect(() => {
-  const count = explorable.value.length;
-  emit('meta', !count ? '' : position.value < 0 ? `${count} nodes` : `${position.value + 1} of ${count} nodes`);
+  const count = sequence.value?.length ?? explorable.value.length;
+  emit('meta', !count ? '' : position.value < 0 ? `${count} ${sequence.value ? 'steps' : 'nodes'}` : `${position.value + 1} of ${count}`);
+});
+
+function go(index: number) {
+  playIndex.value = index;
+  selected.value = sequence.value![index];
+}
+
+function select(id: string) {
+  playing.value = false;
+  if (selected.value === id) {
+    selected.value = null;
+    playIndex.value = -1;
+  } else {
+    selected.value = id;
+    playIndex.value = sequence.value?.indexOf(id) ?? -1;
+  }
+}
+
+function togglePlay() {
+  if (playing.value) { playing.value = false; return; }
+  if (!sequence.value) return;
+  if (playIndex.value < 0 || lastStep.value) go(0);
+  playing.value = true;
+}
+
+watch([playing, playIndex], ([running, index], _, cleanup) => {
+  if (!running || !sequence.value) return;
+  if (lastStep.value) { playing.value = false; return; }
+  const timer = setTimeout(() => go(index + 1), 2400);
+  cleanup(() => clearTimeout(timer));
 });
 
 let alive = true;
@@ -44,6 +79,11 @@ watch(selected, () => {
 }, { flush: 'post' });
 
 function step(by: number) {
+  if (sequence.value) {
+    playing.value = false;
+    go(Math.min(sequence.value.length - 1, Math.max(0, playIndex.value + by)));
+    return;
+  }
   const list = explorable.value;
   if (!list.length) return;
   selected.value = list[((position.value < 0 ? (by > 0 ? -1 : 0) : position.value) + by + list.length) % list.length].id;
@@ -51,7 +91,7 @@ function step(by: number) {
 </script>
 
 <template>
-  <div class="explore">
+  <div class="explore" :class="{ walkthrough: sequence }">
     <p v-if="failed" class="failed">Diagram preview unavailable.</p>
     <div v-else class="canvas">
       <div ref="scroller" class="scroller scroll-x">
@@ -65,7 +105,7 @@ function step(by: number) {
               :style="{ left: `${box.left}%`, top: `${box.top}%`, width: `${box.width}%`, height: `${box.height}%` }"
               :aria-label="`Explore ${box.label}`"
               :aria-pressed="box.id === selected"
-              @click="selected = box.id === selected ? null : box.id"
+              @click="select(box.id)"
             />
           </template>
         </div>
@@ -80,14 +120,18 @@ function step(by: number) {
         </div>
         <div v-else key="intro" class="entry intro">
           <Markdown v-if="app.intro" class="text" :text="app.intro" :workspace-root="workspaceRoot" nested />
-          <p v-if="explorable.length" class="hint">Click a highlighted node to explore it.</p>
+          <p v-if="sequence" class="hint">Play the walkthrough or choose a node to explore.</p>
+          <p v-else-if="explorable.length" class="hint">Click a highlighted node to explore.</p>
           <p v-else-if="rendered" class="hint">No node in this diagram has an explanation.</p>
         </div>
       </Transition>
     </div>
-    <nav v-if="explorable.length > 1" class="nav" aria-label="Diagram parts">
-      <button type="button" class="btn btn-secondary" @click="step(-1)"><span aria-hidden="true">←</span> Previous</button>
-      <button type="button" class="btn btn-secondary next" @click="step(1)">Next <span aria-hidden="true">→</span></button>
+    <nav v-if="sequence || explorable.length > 1" class="nav" :aria-label="sequence ? 'Walkthrough controls' : 'Diagram parts'">
+      <button type="button" class="btn btn-secondary" :disabled="!!sequence && playIndex <= 0" @click="step(-1)"><span aria-hidden="true">←</span> Previous</button>
+      <button v-if="sequence" type="button" class="btn btn-secondary play" @click="togglePlay">
+        {{ playing ? 'Pause' : lastStep ? 'Replay' : playIndex < 0 ? 'Play walkthrough' : 'Resume' }}
+      </button>
+      <button type="button" class="btn btn-secondary next" :disabled="lastStep" @click="step(1)">Next <span aria-hidden="true">→</span></button>
     </nav>
   </div>
 </template>
@@ -137,7 +181,9 @@ h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 1
 .ask { margin-top: 10px; padding: 4px 10px; border-radius: 999px; font-size: var(--text-sm); color: var(--text-muted); box-shadow: inset 0 0 0 1px var(--border-strong); }
 .ask span { color: var(--accent); }
 .ask:hover { color: var(--text); background: color-mix(in srgb, var(--accent) 9%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent); }
-.nav { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.nav { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.nav .play { margin-inline: auto; }
+.walkthrough .hotspot { animation: none; }
 .nav .btn { height: 28px; }
 .nav .btn.next { margin-left: auto; }
 .nav .btn.next > :last-child { color: var(--accent); }

@@ -5,10 +5,11 @@ import vue from '@vitejs/plugin-vue';
 import { createSSRApp, h } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 
-test('reported reasoning stays visible across a tool call and final answer unless folded', async t => {
+test('reported reasoning stays discoverable in a compact disclosure across a tool call and final answer', async t => {
   const vite = await createServer({ configFile: false, plugins: [vue()], server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true } });
   t.after(() => vite.close());
   const { default: Timeline } = await vite.ssrLoadModule('/src/components/Timeline.vue');
+  const { ui } = await vite.ssrLoadModule('/src/ui.ts');
   const thought = { kind: 'assistant', text: '', reasoning: 'Compare the two versions.', streaming: true, abandoned: false };
   const tool = { kind: 'tool', key: 'r', label: 'Read', target: 'versions.txt', state: 'succeeded', changedPaths: [], images: [], facts: [] };
   const answer = { ...thought, text: 'The versions match.', reasoning: '', streaming: false };
@@ -17,8 +18,20 @@ test('reported reasoning stays visible across a tool call and final answer unles
     voice: { reading: false }, approvals: [], question: null, stats: { running: 0 },
   } }) }));
   for (const [entries, running] of [[[{ ...thought, streaming: false }, tool], true], [[thought], true], [[{ ...thought, streaming: false }, tool, answer], false]]) {
-    assert.equal((await render(entries, true, running)).includes(thought.reasoning), true, 'on: reasoning remains readable');
-    assert.equal((await render(entries, false, running)).includes(thought.reasoning), false, 'off: only the disclosure is shown');
+    if (entries.includes(tool)) {
+      assert.match(await render(entries, true, running), /class="badge"[^>]*>Reasoning</);
+      ui.expanded.add('fold:s:note:0');
+    }
+    const on = await render(entries, true, running);
+    assert.match(on, /aria-expanded="false"/);
+    assert.match(on, /class="thought-preview"/);
+    assert.ok(on.includes(thought.reasoning), 'on: the collapsed row shows a preview');
+    assert.doesNotMatch(on, /class="thought"/, 'full reasoning starts folded');
+    const off = await render(entries, false, running);
+    assert.match(off, /class="thought-label"/);
+    assert.doesNotMatch(off, /class="thought-preview"/);
+    assert.ok(!off.includes(thought.reasoning), 'off: only the disclosure is shown');
+    ui.expanded.clear();
   }
   assert.doesNotMatch(await render([tool, answer], true, false), /class="thinking"/, 'no fabricated reasoning for a provider that sends none');
 });

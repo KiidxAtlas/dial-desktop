@@ -5,6 +5,7 @@ import { toggle, ui } from "../ui";
 import { snapshot } from "../bridge";
 import { addToPrompt, showFile, showPanel } from "../workspace";
 import { relativeTo } from "../paths";
+import { namesFile } from "../toolFolds";
 import Icon from "./Icon.vue";
 import CodeBlock from "./CodeBlock.vue";
 import GeneratedImage from "./GeneratedImage.vue";
@@ -25,7 +26,7 @@ function askAboutFailure() {
 /** The project file a read or edit call names, to open in the Files panel. */
 const file = computed(() => {
   const t = props.tool;
-  if (!["read", "edit", "write", "view"].includes(t.label.toLowerCase())) return null;
+  if (!namesFile(t)) return null;
   const root = snapshot.value?.workspace?.root ?? "";
   // `relativeTo` accepts either separator under a Windows root and returns a `/`-separated path.
   const path = root ? relativeTo(root, t.target.trim()) : t.target.trim();

@@ -8,7 +8,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 
 import { appearancePreference, resolveTheme, systemThemeQuery, ZOOM_STEPS } from "./appearancePrefs";
 
-export { ZOOM_STEPS, type Theme } from "./appearancePrefs";
+export { ZOOM_STEPS, PALETTES, type Theme } from "./appearancePrefs";
 
 export const appearance = reactive(appearancePreference.read());
 const darkQuery = systemThemeQuery();
@@ -21,6 +21,9 @@ export function resolvedTheme(): "light" | "dark" {
 
 function applyTheme(theme: "light" | "dark") {
   document.documentElement.dataset.theme = theme;
+}
+function applyPalette(palette: string) {
+  document.documentElement.dataset.palette = palette;
 }
 
 function applyZoom() {
@@ -53,6 +56,7 @@ export function zoomBy(step: -1 | 0 | 1) {
 /** Apply the stored appearance and keep the window in step with later changes. */
 export function startAppearance() {
   watch(resolvedTheme, applyTheme, { immediate: true, flush: "sync" });
+  watch(() => appearance.palette, applyPalette, { immediate: true, flush: "sync" });
   if (appearance.zoom !== 1) applyZoom();
   reportAnswerStyle();
   darkQuery?.addEventListener("change", () => { systemDark.value = darkQuery.matches; });

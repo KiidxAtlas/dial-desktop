@@ -73,6 +73,7 @@ function more(event: MouseEvent) {
       @blur="finishRename(session.id, session.title, ($event.target as HTMLInputElement).value)"
     />
     <button v-else-if="session" class="title" title="Rename, pin, export and more" @click="more">
+      <Icon class="title-icon" name="chat" :size="15" />
       <span class="truncate" :title="snap.title">{{ snap.title }}</span>
       <Icon name="chevronDown" :size="13" />
     </button>
@@ -104,6 +105,8 @@ function more(event: MouseEvent) {
         <Icon name="chat" :size="13" /> Chat
       </button>
     </div>
+    <div class="spacer" data-tauri-drag-region />
+    <!-- The session's Identity sits at the right end of the bar, like a badge on the page. -->
     <button
       v-if="identity && (!type || ui.typeMode === 'chat')"
       class="identity-chip"
@@ -113,7 +116,6 @@ function more(event: MouseEvent) {
     >
       <span class="glyph">{{ identity.icon || "✦" }}</span><span class="truncate">{{ identity.name }}</span>
     </button>
-    <div class="spacer" data-tauri-drag-region />
     <CollabSwitch :root="snap.workspace.root" />
     <button
       v-if="snap.entries.length && (!type || ui.typeMode === 'chat')"
@@ -151,6 +153,8 @@ function more(event: MouseEvent) {
   align-items: center;
   gap: 8px;
   padding: 0 10px 0 14px;
+  /* The page's top edge: a firm tan rule under the title, as on a notebook. */
+  border-bottom: var(--edge) solid var(--border);
   container: topbar / inline-size;
 }
 /* In a narrow bar the title comes first, but "Needs you" keeps its words: the plan chip and the
@@ -173,10 +177,10 @@ h1,
 .title {
   min-width: 0;
   margin: 0;
-  font-size: var(--text-md);
-  font-weight: 500;
+  font: var(--text-sm) / 1.3 var(--font-label);
   color: var(--text-muted);
 }
+.title .title-icon { opacity: 1; color: var(--text-muted); }
 h1 {
   padding: 0 8px;
 }
@@ -242,17 +246,16 @@ h1 {
   max-width: 180px;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 9px;
+  height: 26px;
+  padding: 0 11px;
   border-radius: 999px;
-  font-size: var(--text-xs);
-  font-weight: 600;
+  font: 700 var(--text-xs) / 1 var(--font-label);
   color: var(--text);
-  background: color-mix(in srgb, var(--id-accent) 18%, transparent);
+  background: color-mix(in srgb, var(--id-accent) 24%, transparent);
   animation: rise 260ms var(--ease) both;
 }
 .identity-chip:hover { background: color-mix(in srgb, var(--id-accent) 26%, transparent); }
-.identity-chip .glyph { flex: none; color: var(--id-accent); }
+.identity-chip .glyph { flex: none; color: color-mix(in srgb, var(--id-accent), var(--ink) var(--glyph-shade)); }
 /* Title-bar buttons match the 30px title; the shared look is `.icon-btn` in styles.css. */
 .icon-btn {
   width: 30px;

@@ -5,6 +5,7 @@ import { collabApi, engine, showToast } from "../bridge";
 import { goToSession } from "../sessionActions";
 import type { CollabDelegation, CollabMind, Session } from "../types";
 import Icon from "./Icon.vue";
+import CollabResearchResults from "./CollabResearchResults.vue";
 
 const props = defineProps<{
   workspaceRoot: string;
@@ -19,6 +20,7 @@ const hasContent = computed(() => {
   const m = props.mind;
   return (
     m.tasks.length > 0 ||
+    !!m.findings?.length ||
     m.delegations.length > 0 ||
     m.notes.length > 0 ||
     m.proposals.length > 0 ||
@@ -52,6 +54,9 @@ const summary = computed(() => {
     parts.push(`researching: ${runningResearch.value.goal}`);
   } else if (m.held && m.tasks.length) {
     parts.push("research paused");
+  }
+  if (m.findings?.length) {
+    parts.push(`${m.findings.length} research ${m.findings.length === 1 ? "result" : "results"}`);
   }
   if (m.proposals.length) {
     parts.push(`${m.proposals.length} waiting on ok`);
@@ -178,6 +183,8 @@ function jumpToDelegation(d: CollabDelegation) {
           </li>
         </ul>
       </div>
+
+      <CollabResearchResults v-if="mind.findings?.length" :key="workspaceRoot" :findings="mind.findings" />
 
       <div v-if="mind.notes.length" class="strip-section">
         <div class="section-label">Shared notes</div>

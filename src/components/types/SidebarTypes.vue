@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref } from "vue";
+import { nextTick, ref, watch } from "vue";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { showToast } from "../../bridge";
 import { openMenu, ui } from "../../ui";
@@ -7,10 +7,11 @@ import { createType, deleteType, openType, refreshTypes, typeApi, types, type Su
 import Icon from "../Icon.vue";
 
 /** The sidebar's Types: each one opens as its own small app in place of the transcript. */
+// Folded or open survives restarts, however it changed (the heading, or + opening it).
 const open = ref(localStorage.getItem("dial.sidebar-types") !== "closed");
+watch(open, (value) => localStorage.setItem("dial.sidebar-types", value ? "open" : "closed"));
 function toggle() {
   open.value = !open.value;
-  localStorage.setItem("dial.sidebar-types", open.value ? "open" : "closed");
 }
 
 /** The name field: a new type (`null` id) or a rename. */
@@ -85,7 +86,7 @@ function menu(event: MouseEvent, t: Summary) {
 <template>
   <section class="types" aria-label="Types">
     <div class="head">
-      <button class="fold" :aria-expanded="open" @click="toggle">
+      <button class="fold rail-head" :aria-expanded="open" @click="toggle">
         Types
         <Icon :name="open ? 'chevronDown' : 'chevronRight'" :size="11" />
       </button>
@@ -129,8 +130,6 @@ function menu(event: MouseEvent, t: Summary) {
 <style scoped>
 .types {
   flex: none;
-  /* Below the session list, so an empty or folded Types section never pushes sessions down. */
-  margin: 8px 0 4px;
 }
 .head {
   display: flex;
@@ -146,8 +145,6 @@ function menu(event: MouseEvent, t: Summary) {
   align-items: center;
   gap: 4px;
   height: 24px;
-  color: var(--text-faint);
-  font-size: var(--text-xs);
   text-align: left;
 }
 .fold:hover,

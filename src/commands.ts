@@ -8,7 +8,7 @@ import { addToPrompt } from "./workspace";
 import { recentProjects } from "./projects";
 import type { OpenSnapshot } from "./types";
 import { focusComposer, ui, type SettingsTab } from "./ui";
-import { appearance, zoomBy, type Theme } from "./appearance";
+import { appearance, PALETTES, zoomBy, type Theme } from "./appearance";
 import { showPanel, showSidebar, sidebarShown, toggleSidebar, workspace } from "./workspace";
 import { checkApp, checkEngine } from "./updates";
 import { canUseTaskRecipes, insertTaskRecipe, taskRecipes } from "./taskRecipes";
@@ -210,6 +210,11 @@ export function commands(snap: OpenSnapshot): Command[] {
       { id: `theme-${t.theme}`, group: "View", label: `Theme: ${t.label}`, icon: t.icon, keywords: "appearance color mode", run: () => (appearance.theme = t.theme) },
       appearance.theme !== t.theme,
     );
+  for (const p of PALETTES)
+    add(
+      { id: `palette-${p.id}`, group: "View", label: `Color theme: ${p.name}`, icon: "sparkle", keywords: "appearance colour palette accent", run: () => (appearance.palette = p.id) },
+      appearance.palette !== p.id,
+    );
   add({ id: "zoom-in", group: "View", label: "Zoom in", icon: "plus", hint: "⌘+", keywords: "bigger text size", run: () => zoomBy(1) });
   add({ id: "zoom-out", group: "View", label: "Zoom out", icon: "minus", hint: "⌘−", keywords: "smaller text size", run: () => zoomBy(-1) });
   add({ id: "zoom-reset", group: "View", label: "Actual size", hint: "⌘0", keywords: "zoom reset", run: () => zoomBy(0) }, appearance.zoom !== 1);
@@ -242,7 +247,7 @@ export function commands(snap: OpenSnapshot): Command[] {
   add({ id: "import-codex", group: "Session", label: "Import a Codex session…", icon: "download", keywords: "import codex openai transcript history migrate --from-codex", run: () => { ui.settingsOpen = false; void importSessions("codex"); } }, live);
   add({ id: "session-tree", group: "Session", label: "Browse session branches", icon: "list", keywords: "tree forks branches labels /tree", run: () => { ui.settingsOpen = false; void sessionTreeView(); } }, live);
   add({ id: "share-link", group: "Session", label: "Share this session…", icon: "external", keywords: "share upload link gist export /share", run: () => void shareView() }, live);
-  add({ id: "anonymize", group: "Session", label: "Write an anonymized copy", icon: "shield", keywords: "anonymize redact private copy /anonymize", run: inTerminal("/anonymize") }, live);
+  add({ id: "anonymize", group: "Session", label: "Write an anonymized copy", icon: "shield", keywords: "anonymize redact private copy /anonymize", run: () => runTyped(snap, "anonymize", "", []) }, live);
   add({ id: "shake", group: "Session", label: "Drop heavy content from context", icon: "refresh", keywords: "shake context tool results images thinking trim /shake", run: inTerminal("/shake") }, live);
   add({ id: "fresh", group: "Session", label: "Reset the provider stream", icon: "refresh", keywords: "fresh stream state cache reset /fresh", run: inTerminal("/fresh") }, live);
   add({ id: "ssh-hosts", group: "Integrations", label: "SSH hosts", icon: "globe", keywords: "ssh remote host add remove list /ssh", run: page("integrations") }, live);
@@ -254,8 +259,6 @@ export function commands(snap: OpenSnapshot): Command[] {
   add({ id: "security", group: "Integrations", label: "Security review", icon: "shield", keywords: "security scan plan review audit /security", run: inTerminal("/security") }, live);
   // Commands that take a task: start them in the message box for the user to finish.
   const startTyping = (text: string) => () => { ui.settingsOpen = false; addToPrompt(text); };
-  add({ id: "contract", group: "Autonomy", label: "Start a task as a contract…", icon: "check", keywords: "contract goal constraints done when deliverables /contract", run: startTyping("/contract ") }, live);
-  add({ id: "loop", group: "Autonomy", label: "Repeat a prompt in a loop…", icon: "refresh", keywords: "loop repeat count duration until while /loop", run: startTyping("/loop ") }, live);
   add({ id: "plan-review", group: "Autonomy", label: "Re-open the submitted plan", icon: "list", keywords: "plan review approve /plan-review", run: inTerminal("/plan-review") }, live);
   add({ id: "computer-status", group: "Autonomy", label: "Computer use: check status and permissions", icon: "monitor", keywords: "computer use desktop control screenshots input permission /computer", run: page("integrations") }, live);
   add({ id: "computer-on", group: "Autonomy", label: "Computer use: turn on", icon: "monitor", keywords: "computer use desktop control enable /computer", run: page("integrations") }, live);

@@ -180,7 +180,7 @@ async function loadHost() {
 }
 
 async function installStep(step: string) {
-  if (hostBusy.value) return;
+  if (hostBusy.value || starting.value || openOther.value) return;
   hostBusy.value = step;
   hostError.value = null;
   hostProgress.value = { ...hostProgress.value, [step]: "" };
@@ -213,6 +213,7 @@ async function cancelHostInstall() {
 }
 
 async function importHostDisk() {
+  if (hostBusy.value || starting.value || openOther.value) return;
   await importDisk();
   await loadHost();
 }
@@ -1137,7 +1138,7 @@ onBeforeUnmount(() => {
           @click="setMode('vm')"
         >VM</button>
       </div>
-      <select v-if="mode === 'app'" :value="target ?? ''" class="target" aria-label="Guest target" title="Which guest to run" @change="onPick">
+      <select v-if="mode === 'app'" :value="target ?? ''" class="target" aria-label="Guest target" title="Which guest to run" :disabled="starting || !!hostBusy" @change="onPick">
         <option v-if="!target" value="" disabled>Choose a guest</option>
         <option v-for="choice in APP_GUEST_TARGETS" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
       </select>
@@ -1265,7 +1266,14 @@ onBeforeUnmount(() => {
       @start="startVm"
     />
     <div v-else-if="run?.status === 'starting'" class="waiting">
-      {{ vmRun ? 'Connecting to the VM… Disconnect releases Dial; the VM stays on.' : 'Starting the guest… Stop cancels the start.' }}
+      <template v-if="run.guestTarget === 'macos'">
+        Waiting for the Dial Guest Companion…
+        <template v-if="run.origin === 'user'">Check the Virtual Mac Startup window for boot progress or a sign-in prompt.</template>
+        Stop cancels the start.
+      </template>
+      <template v-else>
+        {{ vmRun ? 'Connecting to the VM… Disconnect releases Dial; the VM stays on.' : 'Starting the guest… Stop cancels the start.' }}
+      </template>
     </div>
     <template v-else-if="running">
     <div class="screen-tools" role="toolbar" aria-label="Guest screen controls">

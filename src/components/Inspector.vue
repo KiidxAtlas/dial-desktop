@@ -240,6 +240,27 @@ async function toggleStaged(path: string, git: GitFileStatus) {
   }
 }
 
+/** Session files Git can stage here: still changed, and not inside a nested repository. */
+const stageable = computed(() => rows.value.filter(r => r.git && !inNestedRepo(r.git.path, nestedRepos.value)));
+const allStaged = computed(() => stageable.value.length > 0 && stageable.value.every(r => stageState(r.git) === true));
+const someStaged = computed(() => stageable.value.some(r => stageState(r.git) !== false));
+/** The list's own box: stage every session file, or unstage them all when they already are. */
+async function stageAll() {
+  const root = props.snap.workspace.root, stage = !allStaged.value;
+  const paths = stageable.value.map(r => sessionPath(r.item));
+  if (!paths.length) return;
+  dismissReview();
+  gitBusy.value = true;
+  try {
+    await workspaceGitApi.stage(paths, stage, root);
+  } catch (e) {
+    showToast(paneErrorText(e));
+  } finally {
+    gitBusy.value = false;
+    if (root === props.snap.workspace.root) await loadGit();
+  }
+}
+
 /** Read the entire index, including paths untouched by this session. Confirmation is separate. */
 async function reviewStaged() {
   if (gitBusy.value || !commitMessage.value.trim()) return;
@@ -326,9 +347,27 @@ watch(workspaceChange, ({ root }) => {
 });
 /** Session-touched files; those git no longer reports as changed (committed or reverted) last. */
 const sessionPath = (c: Change) => (c.dir + c.name).replaceAll("\\", "/");
+/** Without a repository, Dial's checkpoints for this chat are what the file is compared with. */
+const checkpointScope = computed(() => {
+  const path = ui.diffPath && relativeTo(props.snap.workspace.root, ui.diffPath);
+  if (gitRepo.value || !props.snap.sessionId || (path && inNestedRepo(path, nestedRepos.value))) return null;
+  return { sessionId: props.snap.sessionId, engineId: props.snap.engineId };
+});
 const rows = computed(() => changeRows(props.snap.changes, sessionPath, gitFiles.value, gitRepo.value, nestedRepos.value));
 const nestedChanges = computed(() => otherNestedChanges(gitFiles.value, nestedRepos.value, props.snap.changes.map(sessionPath)));
-const pending = computed(() => rows.value.filter((r) => !r.settled).length);
+/** Other nested-repository changes, one group per repository, each row split into name and folder. */
+const nestedGroups = computed(() => {
+  const groups = new Map<string, { repo: string; files: { git: GitFileStatus; name: string; dir: string }[] }>();
+  for (const git of nestedChanges.value) {
+    const repo = [...nestedRepos.value].sort((a, b) => b.length - a.length).find((r) => git.path.startsWith(r + "/")) ?? "";
+    const rest = git.path.slice(repo.length + 1);
+    const cut = rest.lastIndexOf("/");
+    const group = groups.get(repo) ?? { repo, files: [] };
+    group.files.push({ git, name: rest.slice(cut + 1), dir: cut < 0 ? "" : rest.slice(0, cut + 1) });
+    groups.set(repo, group);
+  }
+  return [...groups.values()];
+});
 /** Line counts Dial's own calls reported, for rows git has no numbers for (no repository yet). */
 const reported = computed(() => toolFiles([...allTools.value].reverse()));
 function reportedFor(change: Change) {
@@ -459,7 +498,7 @@ function resizeByKey(event: KeyboardEvent) {
         <span v-if="ui.inspectorTab === tab.id" class="name">{{ tab.label }}</span>
       </button>
       <button class="tool" title="More panels" aria-label="More panels" aria-haspopup="menu" :aria-expanded="ui.menu?.anchor === panelButton" ref="panelButton" :class="{ active: auxiliary.some(t => t.id === ui.inspectorTab) }" @click="panelMenu">
-        <template v-if="auxiliary.some(t => t.id === ui.inspectorTab)">{{ auxiliary.find(t => t.id === ui.inspectorTab)?.label }}</template>
+        <span v-if="auxiliary.some(t => t.id === ui.inspectorTab)" class="menu-name">{{ auxiliary.find(t => t.id === ui.inspectorTab)?.label }}</span>
         <Icon class="more-icon" name="more" :size="15" />
       </button>
     </div>
@@ -476,11 +515,12 @@ function resizeByKey(event: KeyboardEvent) {
         :path="ui.diffPath" :root="snap.workspace.root" :expanded="expanded"
         :revision="diffFiles[fileIndex]?.revision"
         :position="fileIndex < 0 ? null : { index: fileIndex, total: diffFiles.length }"
+        :session="checkpointScope"
         @back="ui.diffPath = null" @expand="toggleExpanded" @move="moveFile"
       />
     </div>
 
-    <div v-else-if="watchKind || ['plan', 'changes', 'activity'].includes(ui.inspectorTab)" class="body">
+    <div v-else-if="watchKind || ['plan', 'changes', 'activity'].includes(ui.inspectorTab)" :key="ui.inspectorTab" class="body">
       <!-- Plan -->
       <template v-if="ui.inspectorTab === 'plan'">
         <div v-if="!snap.plan.length" class="empty">
@@ -508,19 +548,58 @@ function resizeByKey(event: KeyboardEvent) {
 
       <!-- Changes -->
       <template v-else-if="ui.inspectorTab === 'changes'">
-        <!-- Turn results live in the conversation, under the turn they describe. -->
+        <!-- Turn results live in the conversation, under the turn they describe.
+             Order follows the daily flow: where you are (branch), what changed, then commit it. -->
+        <section v-if="gitRepo" class="git-bar top" aria-label="Branch and remote actions">
+          <div class="git-bar-row">
+            <select
+              v-if="branchInfo?.local.length"
+              class="s-input git-branch-select mono"
+              aria-label="Current Git branch"
+              :value="branchInfo.current ?? ''"
+              :disabled="gitBusy || syncing"
+              @change="switchBranch(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-if="!branchInfo.current" value="" disabled>{{ gitBranch || "detached HEAD" }}</option>
+              <option v-for="b in branchInfo.local" :key="b" :value="b">{{ b }}</option>
+            </select>
+            <span v-else-if="gitBranch" class="git-branch-name mono truncate" :title="gitBranch">{{ gitBranch }}</span>
+            <span v-if="branchInfo?.upstream && (branchInfo.ahead || branchInfo.behind)" class="faint mono git-sync-counts" :title="`${branchInfo.ahead} to push, ${branchInfo.behind} to pull · tracking ${branchInfo.upstream}`">
+              <template v-if="branchInfo.ahead">↑{{ branchInfo.ahead }}</template>
+              <template v-if="branchInfo.ahead && branchInfo.behind"> </template>
+              <template v-if="branchInfo.behind">↓{{ branchInfo.behind }}</template>
+            </span>
+            <button type="button" class="icon-btn" :disabled="gitBusy || syncing" title="Create and switch to a new branch" aria-label="New branch" @click="newBranchMenu"><Icon name="plus" :size="14" /></button>
+          </div>
+          <div class="git-actions" role="group" aria-label="Sync and stash">
+            <button type="button" :disabled="gitBusy || syncing" title="Fetch remote branches and prune deleted refs" @click="syncGit('fetch')">Fetch</button>
+            <button type="button" :disabled="gitBusy || syncing" title="Fast-forward pull from upstream" @click="syncGit('pull')">Pull<template v-if="branchInfo?.behind"> {{ branchInfo.behind }}</template></button>
+            <button type="button" :disabled="gitBusy || syncing" title="Push current branch to remote" @click="syncGit('push')">Push<template v-if="branchInfo?.ahead"> {{ branchInfo.ahead }}</template></button>
+            <button type="button" :disabled="gitBusy || syncing || !gitFiles.length" title="Stash uncommitted changes (including untracked files)" @click="runStash('push')">Stash</button>
+            <button v-if="stashes.length" type="button" :disabled="gitBusy || syncing" :title="`Pop latest stash (${stashes[0]?.summary ?? ''})`" @click="runStash('pop')">Pop ({{ stashes.length }})</button>
+            <button v-if="syncing" type="button" title="Cancel the running Git sync" @click="cancelSyncGit">Cancel</button>
+          </div>
+        </section>
         <div v-if="!snap.changes.length && !nestedChanges.length" class="empty">
           <strong>No changes yet</strong>
           <span>Files Dial edits in this session appear here.</span>
         </div>
         <template v-if="snap.changes.length">
-          <div class="head">
+          <div class="head files-head" :title="gitRepo ? 'Files Dial edited in this session. Diffs show every current change to a file, not just Dial’s.' : 'Files Dial edited in this session, compared with how they were before Dial’s first edit. No Git repository needed.'">
+            <label v-if="stageable.length" class="stage">
+              <input
+                type="checkbox"
+                :checked="allStaged"
+                :indeterminate="someStaged && !allStaged"
+                :disabled="gitBusy"
+                :aria-label="allStaged ? 'Unstage all files' : 'Stage all files'"
+                :title="allStaged ? 'Unstage all these files' : 'Stage all these files for the next commit'"
+                @change="stageAll"
+              />
+            </label>
             <span class="section-label">{{ snap.changes.length }} {{ snap.changes.length === 1 ? "file" : "files" }} edited</span>
-            <button class="btn btn-secondary" @click="addToPrompt('Review the changes to these files for bugs and missing tests:\n' + snap.changes.map(c => mention(c.path)).join('\n'))">Review files</button>
+            <button class="s-link head-link" title="Ask Dial to review these files for bugs and missing tests" @click="addToPrompt('Review the changes to these files for bugs and missing tests:\n' + snap.changes.map(c => mention(c.path)).join('\n'))"><Icon name="sparkle" :size="12" />Review</button>
           </div>
-          <p class="faint" title="Diffs show every current change to a file, not just Dial’s.">
-            Files Dial edited in this session<template v-if="gitRepo && pending < snap.changes.length">; {{ pending }} still {{ pending === 1 ? "differs" : "differ" }} from the last commit</template>.
-          </p>
           <div v-for="{ item: change, git, settled } in rows" :key="change.path" class="file-row">
             <label v-if="git && !inNestedRepo(git.path, nestedRepos)" class="stage">
               <input
@@ -557,64 +636,48 @@ function resizeByKey(event: KeyboardEvent) {
             </button>
           </div>
         </template>
-        <template v-if="nestedChanges.length">
-          <span class="section-label">Other changes in nested repositories</span>
-          <div v-for="git in nestedChanges" :key="git.path" class="file-row">
-            <button class="file" :title="git.path" @click="ui.diffPath = git.path">
-              <Icon name="file" :size="14" />
-              <span class="file-text mono truncate">{{ git.path }}</span>
-              <span class="change-stat" :title="gitLabel(git.status)"><span class="code" :class="'code-' + git.status">{{ git.status }}</span></span>
-              <Icon name="chevronRight" :size="13" />
-            </button>
+        <section v-if="nestedGroups.length" class="nested-changes" aria-label="Other changes in nested repositories">
+          <div class="head" title="Uncommitted changes Dial did not make in this session, by repository">
+            <span class="section-label">Other changes</span>
           </div>
-        </template>
+          <details v-for="group in nestedGroups" :key="group.repo" class="nested-group" :open="nestedChanges.length <= 8">
+            <summary :title="`${group.files.length} uncommitted ${group.files.length === 1 ? 'change' : 'changes'} in ${group.repo}`">
+              <Icon name="chevronRight" :size="12" class="nested-chevron" />
+              <span class="mono truncate">{{ group.repo }}</span>
+              <span class="faint nested-count">{{ group.files.length }}</span>
+              <button v-if="!gitRepo" type="button" class="nested-open" :title="`Open ${group.repo} as the project to use its Git actions`" :aria-label="`Open ${group.repo} as the project`" @click.stop.prevent="openNestedRepo(group.repo)"><Icon name="external" :size="12" /></button>
+            </summary>
+            <div v-for="{ git, name, dir } in group.files" :key="git.path" class="file-row">
+              <span class="stage" />
+              <button class="file" :title="git.path" @click="ui.diffPath = git.path">
+                <Icon name="file" :size="14" />
+                <div class="file-text">
+                  <div class="mono truncate">{{ name }}</div>
+                  <div class="faint truncate">{{ dir || "./" }}</div>
+                </div>
+                <span class="change-stat" :title="gitLabel(git.status)">
+                  <template v-if="git.added !== undefined"><b v-if="git.added || !git.removed" class="add">+{{ git.added }}</b> <b v-if="git.removed" class="del">−{{ git.removed }}</b></template>
+                  <span class="code" :class="'code-' + git.status">{{ git.status }}</span>
+                </span>
+                <Icon name="chevronRight" :size="13" />
+              </button>
+            </div>
+          </details>
+        </section>
         <div v-if="!gitRepo && nestedRepos.length" class="nested-repos" aria-label="Git repositories in this folder">
-          <span class="section-label">Nested repositories</span>
+          <span class="section-label">Repositories</span>
           <p class="faint">This folder is not a repository itself. Open one as the project to use its Git actions; Dial never picks between several for you.</p>
-          <div v-for="repo in nestedRepos" :key="repo" class="file-row">
+          <div v-for="repo in nestedRepos.filter((r) => !nestedGroups.some((g) => g.repo === r))" :key="repo" class="file-row">
             <button type="button" class="file" :title="repo" @click="openNestedRepo(repo)">
-              <Icon name="file" :size="14" />
+              <Icon name="folder" :size="14" />
               <span class="file-text mono truncate">{{ repo }}</span>
               <Icon name="chevronRight" :size="13" />
             </button>
           </div>
         </div>
-        <section v-if="gitRepo" class="git-bar" aria-label="Branch and remote actions">
-          <div class="git-bar-row">
-            <span class="section-label">Branch</span>
-            <span v-if="branchInfo?.upstream && (branchInfo.ahead || branchInfo.behind)" class="faint mono git-sync-counts" :title="`Tracking ${branchInfo.upstream}`">
-              <template v-if="branchInfo.ahead">↑{{ branchInfo.ahead }}</template>
-              <template v-if="branchInfo.ahead && branchInfo.behind"> </template>
-              <template v-if="branchInfo.behind">↓{{ branchInfo.behind }}</template>
-            </span>
-          </div>
-          <div class="git-bar-row">
-            <select
-              v-if="branchInfo?.local.length"
-              class="s-input git-branch-select mono"
-              aria-label="Current Git branch"
-              :value="branchInfo.current ?? ''"
-              :disabled="gitBusy || syncing"
-              @change="switchBranch(($event.target as HTMLSelectElement).value)"
-            >
-              <option v-if="!branchInfo.current" value="" disabled>{{ gitBranch || "detached HEAD" }}</option>
-              <option v-for="b in branchInfo.local" :key="b" :value="b">{{ b }}</option>
-            </select>
-            <span v-else-if="gitBranch" class="git-branch-name mono truncate" :title="gitBranch">{{ gitBranch }}</span>
-            <button type="button" class="btn btn-secondary" :disabled="gitBusy || syncing" title="Create and switch to a new branch" @click="newBranchMenu"><Icon name="plus" :size="13" />New branch</button>
-          </div>
-          <div class="git-actions" role="group" aria-label="Sync and stash">
-            <button type="button" class="btn btn-secondary" :disabled="gitBusy || syncing" title="Fetch remote branches and prune deleted refs" @click="syncGit('fetch')">Fetch</button>
-            <button type="button" class="btn btn-secondary" :disabled="gitBusy || syncing" title="Fast-forward pull from upstream" @click="syncGit('pull')">Pull</button>
-            <button type="button" class="btn btn-secondary" :disabled="gitBusy || syncing" title="Push current branch to remote" @click="syncGit('push')">Push</button>
-            <button type="button" class="btn btn-secondary" :disabled="gitBusy || syncing || !gitFiles.length" title="Stash uncommitted changes (including untracked files)" @click="runStash('push')">Stash</button>
-            <button v-if="stashes.length" type="button" class="btn btn-secondary" :disabled="gitBusy || syncing" :title="`Pop latest stash (${stashes[0]?.summary ?? ''})`" @click="runStash('pop')">Pop stash ({{ stashes.length }})</button>
-            <button v-if="syncing" type="button" class="btn btn-secondary" title="Cancel the running Git sync" @click="cancelSyncGit">Cancel</button>
-          </div>
-        </section>
         <form v-if="gitRepo" class="commit" @submit.prevent="!review && reviewStaged()">
           <div class="commit-head">
-            <span class="section-label truncate" :title="gitBranch ? `Current branch: ${gitBranch}` : undefined">Commit<template v-if="gitBranch"> to <span class="mono">{{ gitBranch }}</span></template></span>
+            <span class="section-label">Commit</span>
             <button type="button" class="s-link" :disabled="gitBusy || writing || !staged" :title="staged ? 'Dial reads the staged changes and writes a message here; nothing is committed until you review it' : 'Stage files first'" @click="writeMessage">{{ writing ? "Writing…" : "Write with AI" }}</button>
           </div>
           <textarea
@@ -686,20 +749,18 @@ function resizeByKey(event: KeyboardEvent) {
         </div>
       </template>
 
-      <!-- /watch opens Activity; the two rosters are independent destinations. -->
       <template v-else>
-        <nav class="rosters" aria-label="Coordination panels">
-          <button v-for="tab in rosters" :key="tab.id" class="btn btn-secondary" @click="showPanel(tab.id)">
-            <Icon :name="tab.icon" :size="14" />{{ tab.label }}<Icon name="chevronRight" :size="12" />
-          </button>
-        </nav>
-        <JobDiscovery v-if="shown('activity') && snap.connection.state === 'live'" :key="JSON.stringify([snap.workspace.root, snap.sessionId])" :root="snap.workspace.root" />
+        <JobDiscovery v-if="shown('activity') && snap.connection.state === 'live' && snap.sessionId"
+          :key="JSON.stringify([snap.workspace.root, snap.sessionId, snap.engineId])"
+          :root="snap.workspace.root" :scope="{ sessionId: snap.sessionId, engineId: snap.engineId }" />
         <!-- The counts are of tool calls, not of the background jobs listed above them. -->
-        <div class="head tools-head"><span class="section-label">Tool calls</span></div>
-        <div class="stats">
-          <div class="stat"><span class="dot running" /><b>{{ snap.stats.running }}</b> running</div>
-          <div class="stat"><span class="dot ok" /><b>{{ snap.stats.succeeded }}</b> done</div>
-          <div class="stat"><span class="dot bad" /><b>{{ snap.stats.failed }}</b> failed</div>
+        <div class="head tools-head">
+          <span class="section-label">Tool calls</span>
+          <span class="stats" aria-label="Tool call counts">
+            <span v-if="snap.stats.running" class="stat"><span class="dot running" />{{ snap.stats.running }} running</span>
+            <span class="stat"><span class="dot ok" />{{ snap.stats.succeeded }} done</span>
+            <span v-if="snap.stats.failed" class="stat bad-text"><span class="dot bad" />{{ snap.stats.failed }} failed</span>
+          </span>
         </div>
         <div v-if="!tools.length" class="empty">
           <strong>No tool calls yet</strong>
@@ -722,6 +783,15 @@ function resizeByKey(event: KeyboardEvent) {
             Show more ({{ allTools.length - tools.length }} older)
           </button>
         </template>
+        <!-- /watch opens Activity; the two rosters are their own panels, listed like Repository views. -->
+        <nav class="git-tools rosters" aria-label="Coordination panels">
+          <span class="section-label">Coordination</span>
+          <div v-for="tab in rosters" :key="tab.id" class="file-row">
+            <button type="button" class="file" @click="showPanel(tab.id)">
+              <Icon :name="tab.icon" :size="14" /><span class="file-text">{{ tab.label }}</span><Icon name="chevronRight" :size="13" />
+            </button>
+          </div>
+        </nav>
       </template>
     </div>
 
@@ -848,6 +918,13 @@ function resizeByKey(event: KeyboardEvent) {
     min-width: 30px;
     padding: 0 7px;
   }
+}
+/* The bar never runs past the panel: a long panel name truncates, and the pinned tabs tighten. */
+.tabs button { min-width: 0; }
+.tabs .menu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container (max-width: 300px) {
+  .tabs { gap: 0; }
+  .tabs > button:not(.tool) { padding: 0 6px; gap: 4px; }
 }
 .badge {
   font-size: var(--text-xs);
@@ -1040,6 +1117,74 @@ function resizeByKey(event: KeyboardEvent) {
 .git-tools { gap: 2px; }
 .git-tools .section-label { margin-bottom: 4px; }
 .git-tools .file { padding-left: 8px; }
+.nested-changes,
+.nested-repos {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: var(--space-md);
+  padding-top: var(--space-md);
+  border-top: 1px solid var(--border);
+}
+.nested-changes > .head { margin-bottom: 4px; }
+.nested-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0 -8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  list-style: none;
+}
+.nested-group > summary::-webkit-details-marker { display: none; }
+.nested-group > summary:hover { background: var(--hover); color: var(--text); }
+.nested-group > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.nested-chevron { flex: none; transition: transform 120ms var(--ease); }
+.nested-group[open] > summary .nested-chevron { transform: rotate(90deg); }
+.nested-count { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
+.nested-open {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin: -3px -4px -3px 0;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+}
+.nested-open:hover { background: var(--hover); color: var(--text); }
+.nested-repos > p { margin: 0 0 4px; line-height: 1.45; }
+@media (prefers-reduced-motion: reduce) { .nested-chevron { transition: none; } }
+/* The branch bar heads the Changes panel: the context for every file and commit below it. */
+.git-bar.top {
+  margin: 0 0 var(--space-md);
+  padding: 0 0 var(--space-md);
+  border-top: 0;
+  border-bottom: 1px solid var(--border);
+}
+.git-bar.top .git-sync-counts { margin-left: 0; flex: none; }
+.git-bar.top .icon-btn { width: 28px; height: 28px; }
+/* The list's own stage box lines up with the boxes on its rows. */
+.files-head {
+  justify-content: flex-start;
+  gap: 4px;
+  margin-left: -8px;
+}
+.files-head .stage {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+}
+.files-head .section-label { flex: none; white-space: nowrap; }
+.files-head > .section-label:first-child { margin-left: 8px; }
+.files-head .head-link { flex: none; }
+.files-head .head-link { margin-left: auto; }
 .git-bar-row {
   display: flex;
   align-items: center;
@@ -1063,13 +1208,37 @@ function resizeByKey(event: KeyboardEvent) {
   padding: 0 10px;
   font-size: var(--text-sm);
 }
-/* Sync and stash share one row and its width; an extra one (Pop stash, Cancel) wraps under. */
+/* Sync and stash: one joined control strip, so four peers don't read as four primary actions. */
 .git-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 1px;
+  padding: 1px;
+  border-radius: var(--radius-sm);
+  background: var(--border);
 }
-.git-actions .btn { flex: 1 1 auto; }
+.git-actions button {
+  flex: 1 1 auto;
+  height: 28px;
+  padding: 0 10px;
+  background: var(--sidebar);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  transition: background 120ms var(--ease), color 120ms var(--ease);
+}
+.git-actions button:first-child { border-radius: calc(var(--radius-sm) - 1px) 0 0 calc(var(--radius-sm) - 1px); }
+.git-actions button:last-child { border-radius: 0 calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px) 0; }
+.git-actions button:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 7%, var(--sidebar)); color: var(--text); }
+.git-actions button:disabled { color: var(--text-faint); opacity: 0.6; }
+.head-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  color: var(--accent);
+  font-size: var(--text-sm);
+}
 .git-sync-counts {
   font-size: var(--text-xs);
   margin-left: auto;
@@ -1130,29 +1299,34 @@ function resizeByKey(event: KeyboardEvent) {
   font-size: var(--text-base);
   line-height: 1.4;
 }
-.rosters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: var(--space-md); }
-.tools-head { margin-top: var(--space-md); }
+.rosters { margin-top: var(--space-lg); }
+.tools-head { margin-top: var(--space-md); gap: 8px; }
+.tools-head .section-label { flex: none; white-space: nowrap; }
+/* The counts sit on the section's own line: a summary, not three tiles. */
 .stats {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: var(--space-md);
+  justify-content: flex-end;
+  gap: 4px 10px;
+  min-width: 0;
 }
 .stat {
-  flex: 1 1 auto;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--hover);
-  font-size: var(--text-sm);
-  color: var(--text-faint);
+  gap: 5px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-.stat b {
-  color: var(--text);
-  font-weight: 600;
+.stat.bad-text { color: var(--danger); }
+/* A new panel settles in rather than snapping. */
+.body { animation: panel-in 160ms var(--ease) both; }
+@keyframes panel-in {
+  from { opacity: 0; transform: translateY(3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .body { animation: none; }
 }
 .dot {
   width: 7px;

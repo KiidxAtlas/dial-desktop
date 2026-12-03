@@ -1,29 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { keepRuns, phaseOf, progressCounts, progressCountsLabel, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, toolRuns } from "./toolFolds.ts";
+import { bookkeeping, keepRuns, namesFile, phaseOf, progressCounts, progressCountsLabel, progressFraction, runActivity, runFiles, runHeadline, runImages, runSummary, toolRuns } from "./toolFolds.ts";
+import { findOccurrences } from "./chatFind.ts";
 
-const tool = (key, label, state = "succeeded", check = false, extra = {}) =>
-  ({ kind: "tool", key, label, target: key, state, check, changedPaths: [], images: [], output: null, ...extra });
+const tool = (key, activity, state = "succeeded", extra = {}) =>
+  ({ kind: "tool", key, activity, label: activity, target: key, state, check: activity === "verify", changedPaths: [], images: [], output: null, ...extra });
 
 const notice = (lane = null) => ({ kind: "notice", message: "note", lane, noticeKind: null });
 const received = (sender = "task-1") => ({ kind: "received", sender, text: "done", source: "live" });
 
-test("one run per burst of calls; answers, dividers, alerts and questions to the user break it", () => {
+test("one run per burst of calls; dividers, alerts and questions to the user break it, reasoning-only rows do not", () => {
   const entries = [
-    tool("a", "Read"), tool("b", "Search"), tool("c", "Edit"), tool("d", "Run"), tool("e", "Generate image"),
-    { kind: "assistant" }, tool("f", "Web"),
-    notice("divider"), tool("g", "Read"), tool("h", "Ask"), tool("i", "Read"),
-    notice("alert"), tool("j", "Read"),
+    tool("a", "read"), tool("b", "search"), tool("c", "edit"), tool("d", "run"), tool("e", "image"),
+    { kind: "assistant", text: "", reasoning: "Check the result." }, tool("f", "web"),
+    notice("divider"), tool("g", "read"), tool("h", "ask", "running", { label: "Request folder" }), tool("i", "read"),
+    notice("alert"), tool("j", "read"),
   ];
   assert.deepEqual([...toolRuns(entries).values()].map(({ start, end }) => [start, end]), [
-    [0, 4], [6, 6], [8, 8], [9, 9], [10, 10], [12, 12],
+    [0, 6], [8, 8], [9, 9], [10, 10], [12, 12],
   ]);
 });
 
 test("received messages and the status lines between a burst's rows fold into it", () => {
   const entries = [
-    notice(), tool("a", "Read"), received(), notice(), tool("b", "Run"), notice("context"), received("peer"),
-    notice(), { kind: "assistant" }, received(), received(), { kind: "user" }, received(), notice(), tool("c", "Ask"),
+    notice(), tool("a", "read"), received(), notice(), tool("b", "run"), notice("context"), received("peer"),
+    notice(), { kind: "error" }, received(), received(), { kind: "user" }, received(), notice(), tool("c", "ask"),
   ];
   const runs = [...toolRuns(entries, "s1").values()];
   // Status lines before a burst (0), after it (7) or next to a question (13) stay in view.
@@ -37,11 +38,62 @@ test("received messages and the status lines between a burst's rows fold into it
   assert.deepEqual(runActivity(runs[1]), { current: undefined, running: false, failed: 0, unknown: 0 });
 });
 
+test("engine bookkeeping lines are hidden: never shown, folded or found", () => {
+  const status = (message, lane = null, noticeKind = null) => ({ kind: "notice", message, lane, noticeKind });
+  const hidden = [
+    "Active runtime limits: model=openrouter/x, context_window=200000, max_output_tokens=32000.",
+    'Workspace VCS: [{"branch":"main","repo":"dial-desktop","tracked_dirty":121}]',
+    "Client context: voice=false, panel=true, file=false, browser=true",
+    "1 other Dial session(s) active in this checkout. /peers lists scopes and messaging ids.",
+    "No other Dial sessions are active in this checkout.",
+    "About 92% of the context budget is used before automatic compaction.",
+  ];
+  for (const message of hidden) assert.ok(bookkeeping(status(message)), message);
+  // Everything else still shows: other status lines, the same text in an alert or a steer, and messages.
+  for (const entry of [
+    status("Context compacted · 42k tokens freed", "divider"),
+    status("Retrying in 4 s"),
+    status("About 92% of the context budget is used before automatic compaction.", "alert"),
+    status("Workspace VCS: see above", "user", "steer"),
+    { kind: "assistant", text: "Workspace VCS: clean", reasoning: "" },
+  ]) assert.ok(!bookkeeping(entry), entry.message ?? entry.text);
+  // Between two calls they neither join the run as rows nor split it; search skips them.
+  const entries = [tool("a", "read"), status(hidden[1]), tool("b", "run"), status(hidden[2])];
+  const runs = [...toolRuns(entries).values()];
+  assert.deepEqual(runs.map(({ start, end }) => [start, end]), [[0, 2]]);
+  assert.deepEqual(runs[0].items.map((item) => item.index), [0, 2]);
+  assert.deepEqual(findOccurrences(entries, "Client context"), []);
+  assert.equal(findOccurrences([status("Retrying in 4 s")], "Retrying").length, 1);
+});
+
+test("assistant prose, diagrams and cards stay in the transcript when more tools run", () => {
+  const note = (text) => ({ kind: "assistant", text, reasoning: "Check the result." });
+  for (const text of [
+    "The request body has the image bytes.",
+    "The capture goes to the model.\n\n```mermaid\nflowchart LR\nCapture --> Model\n```",
+    '```dial-app\n{"title":"Steps","kind":"guide","steps":[{"title":"Capture","text":"Take a screenshot."}]}\n```',
+  ]) {
+    const entries = [tool("a", "read"), note(text), notice(), tool("b", "edit"), note("Done.")];
+    const runs = [...toolRuns(entries, "s1").values()];
+    assert.deepEqual(runs.map(({ start, end }) => [start, end]), [[0, 0], [3, 3]]);
+    assert.deepEqual(runs.flatMap(({ items }) => items.map(({ index }) => index)), [0, 3]);
+    assert.equal(toolRuns(entries.slice(1)).has(0), false, "a message before the first call stays visible too");
+  }
+});
+
+test("reasoning without assistant text can still fold, except before a question", () => {
+  const thought = { kind: "assistant", text: " \n", reasoning: "Check the result." };
+  const entries = [thought, tool("a", "read"), thought, notice(), tool("b", "edit"), thought, tool("q", "ask")];
+  const runs = [...toolRuns(entries, "s1").values()];
+  assert.deepEqual(runs.map(({ start, end }) => [start, end]), [[0, 4], [6, 6]]);
+  assert.equal(runs[0].key, "fold:s1:note:0");
+});
+
 test("a live row keeps its identity, shows the newest active call, and retains failures", () => {
-  const first = tool("a", "Read", "running");
-  const second = tool("b", "Search", "running");
-  const failed = tool("c", "Find", "failed");
-  const unknown = tool("d", "Read", "unknown");
+  const first = tool("a", "read", "running");
+  const second = tool("b", "search", "running");
+  const failed = tool("c", "search", "failed");
+  const unknown = tool("d", "read", "unknown");
   const singleton = toolRuns([first]).get(0);
   const run = toolRuns([first, second, failed, unknown]).get(0);
   assert.equal(run.key, singleton.key);
@@ -52,14 +104,15 @@ test("a live row keeps its identity, shows the newest active call, and retains f
 
 test("the summary counts distinct files and calls in the order the work happened", () => {
   const run = toolRuns([
-    tool("src/a.rs", "Read"), tool("src/b.rs", "Read"), tool("src/a.rs", "Read"), tool("x", "Search"),
-    tool("e1", "Edit", "succeeded", false, { changedPaths: ["src/a.rs"] }),
-    tool("e2", "Write", "succeeded", false, { changedPaths: ["src/a.rs"] }),
-    tool("cargo test", "Custom", "failed", true), tool("m", "browser_click"),
+    tool("src/a.rs", "read"), tool("src/b.rs", "read"), tool("src/a.rs", "read"), tool("x", "search"),
+    tool("e1", "edit", "succeeded", { changedPaths: ["src/a.rs"] }),
+    tool("e2", "write", "succeeded", { changedPaths: ["src/a.rs"] }),
+    tool("cargo test", "verify", "failed", { label: "Shell" }), tool("m", "jobs", "succeeded", { label: "Run" }),
+    tool("v", "verifyPlan", "succeeded", { label: "Verify" }),
   ]).get(0);
-  assert.equal(runSummary(run), "Read 2 files, 1 search, edited 1 file, ran 1 command, used 1 tool");
-  assert.equal(runHeadline(run), "Edited 1 file, ran 1 command · 3 more");
-  assert.equal(runHeadline(run, 9), "Edited 1 file, ran 1 command, used 1 tool, 1 search, read 2 files");
+  assert.equal(runSummary(run), "Read 2 files, 1 search, edited 1 file, 1 check call, used 2 tools");
+  assert.equal(runHeadline(run), "Edited 1 file, 1 check call · 3 more");
+  assert.equal(runHeadline(run, 9), "Edited 1 file, 1 check call, used 2 tools, 1 search, read 2 files");
 });
 
 test("progress lines that state a count read as a fraction", () => {
@@ -91,12 +144,12 @@ test("skipped tests are completed, not passed or remaining", () => {
 test("changed files carry the line counts their calls reported", () => {
   const diff = "--- a/r.rs\n+++ b/r.rs\n@@ -1 +1,2 @@\n-old\n+new\n+more";
   const run = toolRuns([
-    tool("e1", "Edit", "succeeded", false, { changedPaths: ["l.rs"], output: { caption: "result", text: "Created l.rs (+86)" } }),
-    tool("e2", "Edit", "succeeded", false, { changedPaths: ["r.rs"], output: { caption: "diff", text: diff } }),
-    tool("e3", "Edit", "succeeded", false, { changedPaths: ["l.rs"], output: { caption: "result", text: "l.rs (+9 -2)" } }),
-    tool("e4", "Run", "succeeded", false, { changedPaths: ["x", "y"], output: { caption: "result", text: "(+1)" } }),
-    tool("g", "Generate image", "succeeded", false, { images: ["/p/a.png"] }),
-    tool("v", "Read", "succeeded", false, { images: ["/p/a.png", "/p/b.png"] }),
+    tool("e1", "edit", "succeeded", { changedPaths: ["l.rs"], output: { caption: "result", text: "Created l.rs (+86)" } }),
+    tool("e2", "edit", "succeeded", { changedPaths: ["r.rs"], output: { caption: "diff", text: diff } }),
+    tool("e3", "edit", "succeeded", { changedPaths: ["l.rs"], output: { caption: "result", text: "l.rs (+9 -2)" } }),
+    tool("e4", "run", "succeeded", { changedPaths: ["x", "y"], output: { caption: "result", text: "(+1)" } }),
+    tool("g", "image", "succeeded", { images: ["/p/a.png"] }),
+    tool("v", "read", "succeeded", { images: ["/p/a.png", "/p/b.png"] }),
   ]).get(0);
   assert.deepEqual(runFiles(run), [
     { path: "l.rs", added: 95, removed: 2 },
@@ -107,30 +160,34 @@ test("changed files carry the line counts their calls reported", () => {
   assert.deepEqual(runImages(run), ["/p/a.png", "/p/b.png"]);
 });
 
-test("each call names its phase for the live line; checks verify, unknown tools work", () => {
-  const phases = [["Read", "Reading"], ["grep", "Searching"], ["Write", "Writing"], ["Edit", "Editing"],
-    ["bash", "Running commands"], ["Web search", "Searching the web"], ["todo", "Making the plan"],
-    ["browser_click", "Working"]];
-  for (const [label, phase] of phases) assert.equal(phaseOf({ label, check: false }), phase);
-  assert.equal(phaseOf({ label: "Custom", check: true }), "Verifying");
+test("activity, not the card title, controls the live phase and whether the target is a file", () => {
+  for (const [activity, phase, file] of [
+    ["read", "Reading", true], ["inspect", "Inspecting", false], ["search", "Searching", false],
+    ["edit", "Editing", true], ["write", "Writing", true], ["webSearch", "Searching the web", false],
+    ["verify", "Verifying", false], ["verifyPlan", "Reviewing the check plan", false], ["other", "Working", false],
+  ]) {
+    const entry = tool("src/lib.rs", activity, "running", { label: "Read" });
+    assert.equal(phaseOf(entry), phase);
+    assert.equal(namesFile(entry), file);
+  }
 });
 
 test("a new entry keeps the runs that did not change, and replaces one that grew or whose call changed", () => {
-  const a = tool("a", "Read"), b = tool("b", "Run", "running"), c = tool("c", "Read");
-  const before = toolRuns([a, { kind: "assistant" }, b]);
+  const a = tool("a", "read"), b = tool("b", "run", "running"), c = tool("c", "read");
+  const before = toolRuns([a, { kind: "user" }, b]);
   assert.equal(keepRuns(undefined, before), before);
   // An answer after the last run: both runs are the same objects.
-  const answered = keepRuns(before, toolRuns([a, { kind: "assistant" }, b, { kind: "assistant" }]));
+  const answered = keepRuns(before, toolRuns([a, { kind: "user" }, b, { kind: "assistant", text: "Done." }]));
   assert.equal(answered.get(0), before.get(0));
   assert.equal(answered.get(2), before.get(2));
   // The last run grows: it is new, the first is kept.
-  const grown = keepRuns(before, toolRuns([a, { kind: "assistant" }, b, c]));
+  const grown = keepRuns(before, toolRuns([a, { kind: "user" }, b, c]));
   assert.equal(grown.get(0), before.get(0));
   assert.notEqual(grown.get(2), before.get(2));
   assert.deepEqual(grown.get(2).tools, [b, c]);
   // A call that finished is a new entry object, so its run is new.
   const done = { ...b, state: "succeeded" };
-  const finished = keepRuns(before, toolRuns([a, { kind: "assistant" }, done]));
+  const finished = keepRuns(before, toolRuns([a, { kind: "user" }, done]));
   assert.equal(finished.get(0), before.get(0));
   assert.equal(finished.get(2).tools[0], done);
   // Another session's run at the same place is not this one.

@@ -27,14 +27,16 @@ export function imageMime(file: File): string | null {
   return ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : null;
 }
 
-/** Containers the engine sends to a model natively (`dial_llm::media::media_type`). */
-const NATIVE_FILE = /\.(mp4|m4v|mov|webm|mpeg|mpg|mp3|wav|m4a|aac|flac|ogg|opus|aiff?)$/i;
 /** Native audio/video the active model takes (`ModelView.acceptsAudio`/`acceptsVideo`). */
 export interface NativeMedia { acceptsAudio?: boolean; acceptsVideo?: boolean }
-/** Whether this attachment goes to the model as the file itself rather than frames and a transcript. */
+/**
+ * Whether this attachment goes to the model as the file itself rather than frames and a
+ * transcript. Files over the inline limit, or in containers the engine does not send (mkv, avi),
+ * go as a smaller re-encoded copy (`src-tauri/src/attachments/media/fit.rs`).
+ */
 export function sendsNatively(name: string, model: NativeMedia | null | undefined): boolean {
   const kind = mediaKind(name);
-  return !!kind && NATIVE_FILE.test(name) && (kind === 'audio' ? !!model?.acceptsAudio : !!model?.acceptsVideo);
+  return !!kind && (kind === 'audio' ? !!model?.acceptsAudio : !!model?.acceptsVideo);
 }
 
 /** A thumbnail URL also identifies existing image-only drafts saved before file support. */

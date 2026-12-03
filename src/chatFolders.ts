@@ -61,6 +61,18 @@ export function fileChats(root: string, ids: string[], folderId?: string) {
   });
 }
 
+export function reorderChatFolder(root: string, id: string, targetId: string, side: 'before' | 'after') {
+  if (id === targetId) return;
+  update(root, list => {
+    const from = list.findIndex(f => f.id === id);
+    const to = list.findIndex(f => f.id === targetId);
+    if (from < 0 || to < 0) return list;
+    const [folder] = list.splice(from, 1);
+    list.splice(to - Number(from < to) + Number(side === 'after'), 0, folder);
+    return list;
+  });
+}
+
 export function toggleChatFolder(root: string, id: string) {
   update(root, list => list.map(f => f.id === id ? { ...f, collapsed: !f.collapsed } : f));
 }

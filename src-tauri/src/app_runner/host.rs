@@ -166,9 +166,9 @@ fn disk_step(guest: GuestTarget, check: &Result<runtime::Runtime, RuntimeError>)
         Err(RuntimeError::Missing(runtime::GUEST_IMAGE)) => Step::missing(
             "guest-disk",
             label,
-            "Choose a bootable disk (.raw or .img, or .qcow2, .vmdk or .vdi to convert with qemu-img) for this computer's architecture. Dial copies it and throws away guest changes after each run.",
+            "Choose an already installed, bootable disk for this computer’s architecture, not an installer ISO. Dial copies raw disks (.raw, .img) and can convert .qcow2, .vmdk and .vdi with qemu-img. Changes during each run are discarded.",
             Some(Action {
-                label: "Choose disk…",
+                label: "Import guest disk…",
                 kind: "import",
                 admin: false,
                 cancellable: false,
@@ -225,7 +225,7 @@ fn mac_image_step(have_base: bool, can_prepare: bool, have_tools: bool) -> Step 
         Step::ready(ID, LABEL, "Installed.")
     } else if can_prepare && have_tools {
         Step::missing(ID, LABEL,
-            "Download macOS from Apple (about 15 GB) and install it into a private virtual Mac. A window opens for macOS setup; Dial imports the Mac when you shut it down.",
+            "Dial downloads macOS from Apple (about 15 GB) and installs it. Finish the guided steps inside the virtual Mac, then shut it down there so Dial can import it.",
             install("Download and install macOS", false))
     } else {
         Step::missing(ID, LABEL,
@@ -279,12 +279,8 @@ fn run_install(app: &AppHandle, runner: &AppRunner, step: &str) -> Result<(), St
         .dialog()
         .message(
             "Dial will download the latest macOS that this Mac supports from Apple (about 15 GB) and install it into a new private virtual Mac. This takes a while.\n\n\
-             When the install finishes, a window opens. In that window:\n\
-             1. Complete Setup Assistant with a local account (no Apple ID).\n\
-             2. In Terminal, run: sudo sh /Volumes/DIAL_TOOLS/install-dial-companion.sh\n\
-             3. Grant Screen Recording and Accessibility to /Library/Application Support/Dial/dial-guest, and turn on automatic login.\n\
-             4. Shut the virtual Mac down from the Apple menu.\n\n\
-             Dial then imports it. Closing the window cancels and removes the partial install.",
+             Keep the virtual Mac window open. Create a local account in Setup Assistant, then open DIAL_TOOLS in Finder and follow Start Here.txt. The disc includes the companion Installer package; no Terminal command is needed.\n\n\
+             Grant permissions inside the virtual Mac, enable automatic login there, and shut it down from its Apple menu so Dial can import it. Closing the window first cancels preparation."
         )
         .title("Install a macOS virtual Mac?")
         .buttons(MessageDialogButtons::OkCancelCustom("Download and install".into(), "Cancel".into()))
@@ -327,7 +323,7 @@ fn run_install(app: &AppHandle, runner: &AppRunner, step: &str) -> Result<(), St
         0 => {}
         130 => {
             let _ = std::fs::remove_dir_all(&dest);
-            return Err("The macOS install was cancelled. Nothing was kept.".into());
+            return Err("The virtual Mac setup was cancelled. No guest was imported. Dial can reuse the restore image if it finished downloading.".into());
         }
         _ => return Err("The macOS install did not finish. See the lines above for the reason.".into()),
     }

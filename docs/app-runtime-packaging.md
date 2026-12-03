@@ -8,7 +8,11 @@ The App panel shows the hypervisor built into the computer Dial runs on, as a ch
 | Windows | QEMU with the Windows Hypervisor Platform (Hyper-V) | Turn on the `HypervisorPlatform` feature (UAC, then a restart), and install QEMU machine-wide with winget (`SoftwareFreedomConservancy.QEMU`). |
 | Linux | QEMU with KVM | Add you to the `kvm` group or load the KVM module through `pkexec`, and install QEMU and OVMF with apt-get, dnf, pacman or zypper through `pkexec`. |
 
-The macOS guest still needs the steps only you can do inside it: Setup Assistant, the companion installer, its Screen Recording and Accessibility grants, and automatic login (see [preparing a virtual Mac](../packaging/macos-guest/prepare/README.md)). On Windows and Linux, the guest disk is imported, not downloaded: choose a bootable raw disk for this machine's architecture.
+The checklist highlights the recommended next step. Follow the native administrator prompts, restart Windows or log back in to Linux when instructed, then return to **App** and check again. QEMU can fall back to slower software emulation when hardware acceleration is unavailable. Windows and Linux require a bootable disk with the OS already installed, for the host's architecture; an installer ISO is not a guest disk. Dial imports its own copy and discards changes made during private runs.
+
+On macOS, finish Setup Assistant with a guest-local account, open **DIAL_TOOLS** in the guest's Finder, and follow **Start Here.txt**. The companion installs through Installer.app, not Terminal. Screen Recording, Accessibility, and automatic login are configured in the virtual Mac, not on the host (see [preparing a virtual Mac](../packaging/macos-guest/prepare/README.md)). Shut down from the guest's Apple menu to finish the import.
+
+When you start the imported virtual Mac from the App panel, a **Virtual Mac Startup** window shows the native guest display before the Dial Guest Companion connects. If it shows a login prompt, sign in there. The window closes once the companion connects and the guest display moves to the App panel. Use **Stop** in the App panel to cancel startup. Agent-started runs do not open a native window.
 
 When a build bundles no QEMU runtime, Dial uses a machine-wide QEMU instead, and only from admin-owned locations: `%ProgramFiles%\qemu` on Windows, or a root-owned, non-writable file under `/usr` on Linux (`runtime::system_qemu`). A bundled runtime is always preferred and still checked against its manifest.
 

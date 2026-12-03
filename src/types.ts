@@ -52,6 +52,8 @@ export interface Session {
 }
 
 export type ToolState = "running" | "succeeded" | "failed" | "unknown";
+export type ToolActivity = "read" | "inspect" | "search" | "write" | "edit" | "run" | "jobs"
+  | "verify" | "verifyPlan" | "web" | "webSearch" | "image" | "plan" | "workers" | "ask" | "other";
 
 export interface Block {
   caption: string;
@@ -62,6 +64,7 @@ export interface ToolEntry {
   kind: "tool";
   key: string;
   label: string;
+  activity: ToolActivity;
   target: string;
   tone: string | null;
   check: boolean;
@@ -279,13 +282,20 @@ export interface CollabProposal {
   detail: string;
 }
 
+export interface CollabFinding {
+  id: number;
+  goal: string;
+  result: string;
+  failed: boolean;
+}
+
 export interface CollabMind {
   tasks: CollabTask[];
   delegations: CollabDelegation[];
   notes: CollabNote[];
   leads: CollabLead[];
   proposals: CollabProposal[];
-  unread: number;
+  findings: CollabFinding[];
   checkInAt: number | null;
   held: boolean;
   stepsLeft: number;
@@ -307,6 +317,8 @@ export interface Snapshot {
   localLoadFailure?: { sessionId: string; provider: string; modelId: string; error: string } | null;
   sessionId: string | null;
   collabSessionId?: string | null;
+  /** Sessions Collab ran for itself (research, delegated work, earlier Collab chats). */
+  collabSessions?: string[];
   /** Populated only when the active session on screen is the project's Collab chat. */
   collabMind?: CollabMind | null;
   startupDraftKey?: string | null;
@@ -501,7 +513,8 @@ export interface DiffView {
   path: string;
   /** Unified diff; empty without uncommitted changes. */
   diff: string;
-  base: "head" | "index" | "untracked";
+  /** `checkpoint`: no Git repository; compared with Dial's saved copy from before its edits. */
+  base: "head" | "index" | "untracked" | "checkpoint";
   deleteOnRevert: boolean;
   nested?: boolean;
   conflicted?: boolean;

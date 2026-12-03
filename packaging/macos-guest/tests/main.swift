@@ -453,6 +453,7 @@ struct SessionResult {
     let exitCode: Int32?
     let lines: [[String: Any]]
     let errors: [String]
+    let startupPhases: [HostStartupPhase]
 }
 
 /// Run a session on its own thread. `events` are queued before the run starts; `keepPosting`
@@ -478,6 +479,7 @@ func runSession(
     }
     let output = NSMutableData()
     let errors = NSMutableArray()
+    var startupPhases: [HostStartupPhase] = []
     let lock = NSLock()
     let session = HostSession(
         machine: machine,
@@ -487,7 +489,8 @@ func runSession(
         errorOutput: { message in lock.lock(); errors.add(message); lock.unlock() },
         bootTimeout: bootTimeout,
         retryInterval: 0.02,
-        replyTimeoutSeconds: 5)
+        replyTimeoutSeconds: 5,
+        startupPhase: { phase in lock.lock(); startupPhases.append(phase); lock.unlock() })
     let finished = DispatchSemaphore(value: 0)
     var exitCode: Int32?
     let stopFeeding = NSLock()
@@ -511,11 +514,12 @@ func runSession(
     lock.lock()
     let text = String(decoding: output as Data, as: UTF8.self)
     let errorTexts = errors.map { $0 as? String ?? "" }
+    let phases = startupPhases
     lock.unlock()
     let lines = text.split(separator: "\n").compactMap { line -> [String: Any]? in
         (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
     }
-    return SessionResult(exitCode: completed ? exitCode : nil, lines: lines, errors: errorTexts)
+    return SessionResult(exitCode: completed ? exitCode : nil, lines: lines, errors: errorTexts, startupPhases: phases)
 }
 
 func returnsOnly(_ lines: [[String: Any]]) -> Int {
@@ -546,6 +550,7 @@ func testSession(_ harness: Harness) {
         harness.check(returnsOnly(result.lines) == 3, "three successful replies: \(returnsOnly(result.lines))")
         harness.check((try? Data(contentsOf: URL(fileURLWithPath: screen))) == ppm, "screendump file holds the guest PPM")
         harness.check(machine.backend.screendumps == 1 && machine.backend.gestures.count == 1, "guest saw one screendump and one click")
+        harness.check(result.startupPhases == [.waitingForCompanion, .companionConnected], "boot and companion connection are separate, ordered phases")
         harness.check(machine.stopCount == 1, "machine stopped once")
     }
 
@@ -558,6 +563,7 @@ func testSession(_ harness: Harness) {
         ])
         harness.check(result.exitCode == 0, "EOF during pending boot exits 0")
         harness.check(result.lines.count == 1 && result.lines.first?["QMP"] != nil, "only the greeting before EOF")
+        harness.check(!result.startupPhases.contains(.companionConnected), "EOF before connection does not hand off the display")
         harness.check(machine.stopCount == 1, "EOF during boot stops the machine")
     }
 
@@ -570,6 +576,7 @@ func testSession(_ harness: Harness) {
         harness.check(result.exitCode == 4, "boot timeout exits 4, got \(String(describing: result.exitCode))")
         harness.check(result.errors.first?.contains("dial-guest --serve") == true, "boot message names the companion")
         harness.check(result.errors.first?.contains("vsock port 49152") == true, "boot message names the port")
+        harness.check(result.startupPhases == [.waitingForCompanion], "timeout does not signal companion connection")
         harness.check(elapsed < 3, "boot deadline held under event load: \(String(format: "%.2f", elapsed))s")
         harness.check(machine.stopCount == 1, "boot timeout stops the machine")
     }
@@ -581,6 +588,7 @@ func testSession(_ harness: Harness) {
         let result = runSession(machine, runDirectory: run, events: [.machineStarted(machine.startError)])
         harness.check(result.exitCode == 4, "start failure exits 4")
         harness.check(result.errors.first?.hasPrefix("could not start the virtual machine") == true, "start failure is reported")
+        harness.check(result.startupPhases.isEmpty, "failed VM start never reports waiting for the companion")
         harness.check(machine.stopCount == 1, "start failure stops the machine")
     }
 

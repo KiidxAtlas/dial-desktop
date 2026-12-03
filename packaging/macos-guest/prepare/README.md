@@ -209,10 +209,11 @@ Then prepare the base with the ISO attached:
 Do this in the prep VM after Setup Assistant. Use a local account with no Apple ID or personal data.
 The import dialog asks for a guest "with no personal accounts". Networking is not needed.
 
-1. Open Terminal. The ISO should mount at `/Volumes/DIAL_TOOLS`. If it does not appear, open the USB
-   volume in Finder.
-2. Run the installer as an admin user. It asks for the password and for the explicit `yes`:
-   `sudo sh "/Volumes/DIAL_TOOLS/install-dial-companion.sh"`
+1. Open the `DIAL_TOOLS` volume in Finder. The packaged disc includes **Start Here.txt**.
+2. On the disc from Dial's packaged setup, open **Dial Guest Companion.pkg** and approve installation
+   with the guest's administrator account. The package refuses physical Macs and non-startup volumes.
+   If you built the offline disc manually below, use its shell fallback instead:
+   `sudo sh "/Volumes/DIAL_TOOLS/install-dial-companion.sh"` (it asks for an explicit `yes`).
 3. Grant the permissions in "Guest TCC permissions", then set up automatic login.
 4. Verify in the guest:
    - `sysctl -n kern.hv_vmm_present` prints `1`.
@@ -229,8 +230,8 @@ The import dialog asks for a guest "with no personal accounts". Networking is no
   each logged-in user. It is a LaunchAgent rather than a LaunchDaemon because ScreenCaptureKit and event
   posting need the user's GUI session.
 - Log: `/tmp/dial-guest.log`.
-- Opt-in: the companion is installed only when the user runs the installer and types `yes`. The base
-  does not start it by default. To remove it later:
+- Opt-in: the companion is installed only when you approve the package or confirm the shell fallback.
+  To remove it later:
 
 ```sh
 sudo launchctl bootout "gui/$(stat -f %u /dev/console)" /Library/LaunchAgents/com.dial.guest-companion.plist

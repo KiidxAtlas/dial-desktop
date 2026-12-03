@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Pick one value from a long list (models, themes, providers) by clicking or by filtering.
 // `custom` also accepts a value that is not listed, typed into the filter.
+// `collapsible` folds each group under a heading that opens it; a search shows every match.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "../Icon.vue";
 
@@ -20,6 +21,7 @@ const props = defineProps<{
   custom?: boolean;
   placeholder?: string;
   disabled?: boolean;
+  collapsible?: boolean;
 }>();
 const emit = defineEmits<{ "update:modelValue": [value: string] }>();
 
@@ -29,6 +31,9 @@ const active = ref(0);
 const root = ref<HTMLElement | null>(null);
 const input = ref<HTMLInputElement | null>(null);
 const list = ref<HTMLElement | null>(null);
+/** Groups opened by the user; on opening, only the selected value's group. */
+const expanded = ref(new Set<string>());
+const searching = computed(() => query.value.trim() !== "");
 
 const current = computed(() => props.options.find((o) => o.value === props.modelValue));
 const shown = computed(() => {
@@ -44,23 +49,41 @@ const filtered = computed<ComboOption[]>(() => {
   });
   const out: ComboOption[] = [];
   if (props.emptyLabel !== undefined && !terms.length) out.push({ value: "", label: props.emptyLabel });
-  out.push(...hits.slice(0, 300));
+  out.push(...(props.collapsible ? hits : hits.slice(0, 300)));
   const typed = query.value.trim();
   if (props.custom && typed && !props.options.some((o) => o.value === typed))
     out.push({ value: typed, label: `Use “${typed}”`, group: "\u0000custom" });
   return out;
 });
-const more = computed(() => Math.max(0, props.options.length - 300));
+const more = computed(() => props.collapsible ? 0 : Math.max(0, props.options.length - 300));
 
-/** Rows with a heading before the first option of each group. */
+const folds = (group?: string) => !!props.collapsible && !searching.value && !!group && !group.startsWith("\u0000");
+/** The options a click or arrow key can reach: everything outside a closed group. */
+const visible = computed(() => filtered.value.filter((o) => !folds(o.group) || expanded.value.has(o.group!)));
+const counts = computed(() => {
+  const by = new Map<string, number>();
+  for (const o of filtered.value) if (o.group) by.set(o.group, (by.get(o.group) ?? 0) + 1);
+  return by;
+});
+
+/** Rows with a heading before the first option of each group; a closed group shows only it. */
 const rows = computed(() => {
   let last: string | undefined;
-  return filtered.value.map((o, index) => {
+  const reachable = new Map(visible.value.map((o, index) => [o, index]));
+  return filtered.value.flatMap((o) => {
     const heading = o.group && o.group !== last && !o.group.startsWith("\u0000") ? o.group : "";
     last = o.group;
-    return { o, index, heading };
+    const index = reachable.get(o);
+    if (index === undefined) return heading ? [{ o, index: -1, heading }] : [];
+    return [{ o, index, heading }];
   });
 });
+function toggleGroup(group: string) {
+  const next = new Set(expanded.value);
+  if (!next.delete(group)) next.add(group);
+  expanded.value = next;
+  active.value = Math.max(0, visible.value.findIndex((o) => o.group === group));
+}
 
 function toggle() {
   if (props.disabled) return;
@@ -69,7 +92,8 @@ function toggle() {
 watch(open, async (now) => {
   if (!now) return;
   query.value = "";
-  active.value = Math.max(0, filtered.value.findIndex((o) => o.value === props.modelValue));
+  expanded.value = new Set(current.value?.group ? [current.value.group] : []);
+  active.value = Math.max(0, visible.value.findIndex((o) => o.value === props.modelValue));
   await nextTick();
   input.value?.focus();
   scrollActive();
@@ -84,7 +108,7 @@ function scrollActive() {
   nextTick(() => list.value?.querySelector<HTMLElement>(".opt.active")?.scrollIntoView({ block: "nearest" }));
 }
 function key(event: KeyboardEvent) {
-  const n = filtered.value.length;
+  const n = visible.value.length;
   if (event.key === "ArrowDown" && n) {
     active.value = (active.value + 1) % n;
     scrollActive();
@@ -92,7 +116,7 @@ function key(event: KeyboardEvent) {
     active.value = (active.value - 1 + n) % n;
     scrollActive();
   } else if (event.key === "Enter") {
-    const o = filtered.value[active.value];
+    const o = visible.value[active.value];
     if (o) pick(o);
   } else if (event.key === "Escape") {
     open.value = false;
@@ -129,8 +153,20 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", outside, true));
       </label>
       <div ref="list" class="list" role="listbox" :aria-label="label">
         <template v-for="r in rows" :key="`${r.o.group ?? ''}:${r.o.value}`">
-          <div v-if="r.heading" class="heading">{{ r.heading }}</div>
           <button
+            v-if="r.heading && folds(r.o.group)"
+            type="button"
+            class="heading fold"
+            :aria-expanded="expanded.has(r.heading)"
+            @click="toggleGroup(r.heading)"
+          >
+            <Icon :name="expanded.has(r.heading) ? 'chevronDown' : 'chevronRight'" :size="12" />
+            <span class="truncate">{{ r.heading }}</span>
+            <span class="count">{{ counts.get(r.heading) }}</span>
+          </button>
+          <div v-else-if="r.heading" class="heading">{{ r.heading }}</div>
+          <button
+            v-if="r.index >= 0"
             class="opt"
             role="option"
             :aria-selected="r.o.value === modelValue"
@@ -205,6 +241,23 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", outside, true));
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-faint);
+}
+.heading.fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  text-align: left;
+}
+.heading.fold:hover {
+  background: var(--active);
+  color: var(--text-muted);
+}
+.count {
+  margin-left: auto;
+  font-weight: 400;
 }
 .opt {
   display: flex;

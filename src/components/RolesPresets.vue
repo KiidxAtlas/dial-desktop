@@ -7,8 +7,9 @@ import { ui } from "../ui";
 import { readable } from "../engineTools";
 import { embeddingCatalog, isOllamaModelListed, setupEmbeddingModel } from "../embeddingModels";
 import { imageModelLabel, type RoleModel } from "../imageModels";
-import { roleOptionLabel, roleSelectable, verifyModelRole, withReadiness, type ModelRole } from "../roleInventory";
+import { readinessLabel, roleOffered, roleSelectable, verifyModelRole, withReadiness, type ModelRole, type Readiness } from "../roleInventory";
 import ModelReadiness from "./ModelReadiness.vue";
+import { displayModelName, modelRowName } from "../modelName";
 import {
   ROLES, applyPreset, assignChatRole, assignDecisionModel, assignListedRole, deletePreset, loadRoleModels, presetsIn, readSettings, readinessRole, renamePreset, rolesIn, savePreset, unassignRole, validPresetName,
   type DecisionModel, type ListedRoleModel, type Preset, type Selection,
@@ -16,6 +17,7 @@ import {
 import SPage from "./settings/SPage.vue";
 import SGroup from "./settings/SGroup.vue";
 import SRow from "./settings/SRow.vue";
+import SCombo, { type ComboOption } from "./settings/SCombo.vue";
 
 const props = defineProps<{ snap: OpenSnapshot }>();
 
@@ -32,7 +34,8 @@ const decision = ref<{ rows: DecisionModel[]; notice: string; error: string }>({
 const embeddingError = ref("");
 const inventoryNotice = ref("");
 const verifying = ref("");
-const verificationError = ref<{ role: ModelRole; text: string } | null>(null);
+/** `id` names the role row that was being assigned, when the check came from picking a model. */
+const verificationError = ref<{ role: ModelRole; text: string; id?: string } | null>(null);
 const setupReport = ref<{ text: string; failed: boolean } | null>(null);
 const downloadId = Symbol("download-embedding");
 let loadVersion = 0;
@@ -105,7 +108,9 @@ function browseEmbeddings() {
 }
 
 const key = (provider: string, model: string) => JSON.stringify([provider, model]);
-const chatChoices = (role: string) => role === "decision" ? decision.value.rows : listed.value;
+/** Only models that suit the role and are reachable now: downloaded, installed or provider-listed. */
+const offered = <T extends RoleModel>(role: string, rows: T[]) => rows.filter(row => roleOffered(row, readinessRole(role)));
+const chatChoices = (role: string) => offered(role, role === "decision" ? decision.value.rows : listed.value);
 function findChat(role: string, s?: Selection | null) {
   return s ? chatChoices(role).find(m => m.provider === s.provider && m.model_id === s.model) : undefined;
 }
@@ -114,26 +119,45 @@ const levels = (role: string, s?: Selection | null) => {
   return row && roleSelectable(row, readinessRole(role)) ? (row.thinking_levels ?? []) : [];
 };
 const shortName = (s?: Selection | null) => (s ? findChat("", s)?.label ?? findChat("decision", s)?.label ?? findFor(s)?.label ?? s.model : "");
-const statusRows = (role: string) => (role === 'decision' ? decision.value.rows : role === 'image' || role === 'embedding' ? forRole.value[role] ?? [] : listed.value)
+const statusRows = (role: string) => (role === 'image' || role === 'embedding' ? choicesFor(role) : chatChoices(role))
   .filter(row => row.role_readiness?.[readinessRole(role)] || row.setup_hint);
 const showStatus = (id: string) => ['small', 'decision', 'image', 'embedding'].includes(id);
 
-async function verify(role: ModelRole, row: RoleModel) {
-  if (verifying.value || loading.value || busy.value) return;
+async function verify(role: ModelRole, row: RoleModel): Promise<Readiness | null> {
+  if (verifying.value || loading.value || busy.value) return null;
   const version = loadVersion;
   verifying.value = key(row.provider, row.model_id);
   verificationError.value = null;
   try {
     const result = await verifyModelRole(role, row, root.value);
-    if (!result || version !== loadVersion) return;
+    if (!result || version !== loadVersion) return null;
     if (role === 'chat') listed.value = withReadiness(listed.value, row, role, result);
     else if (role === 'decision') decision.value.rows = withReadiness(decision.value.rows, row, role, result);
     else forRole.value[role] = withReadiness(forRole.value[role] ?? [], row, role, result);
+    return result;
   } catch (e) {
     if (version === loadVersion) verificationError.value = { role, text: readable(e) };
+    return null;
   } finally {
     verifying.value = "";
   }
+}
+
+/** A compatible model that has not been checked on its route is verified when picked. */
+async function readyToAssign<T extends RoleModel>(id: string, row: T): Promise<T | null> {
+  const role = readinessRole(id);
+  if (roleSelectable(row, role)) return row;
+  if (row.role_readiness?.[role]?.state !== "unverified") return null;
+  const result = await verify(role, row);
+  if (!result) {
+    if (verificationError.value?.role === role) verificationError.value.id = id;
+    return null;
+  }
+  if (result.state !== "ready") {
+    verificationError.value = { role, id, text: `${modelRowName(row)} didn't pass the ${role} check${result.detail ? `: ${result.detail}` : "."}` };
+    return null;
+  }
+  return { ...row, role_readiness: { ...row.role_readiness, [role]: result } };
 }
 
 function groups<T extends RoleModel>(rows: T[]) {
@@ -141,8 +165,9 @@ function groups<T extends RoleModel>(rows: T[]) {
   for (const m of rows) by.set(m.provider_label ?? m.provider, [...(by.get(m.provider_label ?? m.provider) ?? []), m]);
   return [...by.entries()].sort(([a], [b]) => a.localeCompare(b));
 }
+const choicesFor = (role: string) => offered(role, forRole.value[role] ?? []);
 function groupsFor(role: string) {
-  return groups(forRole.value[role] ?? []);
+  return groups(choicesFor(role));
 }
 function findFor(s: Selection) {
   return Object.values(forRole.value).flat().find((m) => m.provider === s.provider && m.model_id === s.model);
@@ -150,7 +175,7 @@ function findFor(s: Selection) {
 /** Whether the assigned model is missing from the role's list, so the dropdown still shows it. */
 const offList = (role: string) => {
   const s = roles.value[role];
-  return !!s && !(forRole.value[role] ?? []).some((m) => m.provider === s.provider && m.model_id === s.model);
+  return !!s && !choicesFor(role).some((m) => m.provider === s.provider && m.model_id === s.model);
 };
 
 async function busyWith(id: string, work: () => Promise<unknown>) {
@@ -168,31 +193,51 @@ function savedModelKey(role: string) {
   const assigned = roles.value[role];
   return assigned ? key(assigned.provider, assigned.model) : "";
 }
-
-function pickRole(role: string, select: HTMLSelectElement, chat: boolean) {
-  const value = select.value;
-  // Keep the persisted choice visible until the write and reload succeed (or the user cancels).
-  select.value = savedModelKey(role);
+/** One role's choices, folded by provider; an assignment no longer offered stays visible. */
+function roleOptions(role: string, chat: boolean): ComboOption[] {
+  const s = roles.value[role];
+  const missing = s && (chat ? !findChat(role, s) : offList(role));
+  const state = readinessRole(role);
+  const detail = (m: RoleModel) => {
+    const label = readinessLabel(m.role_readiness?.[state]);
+    return label === "Unverified" ? "Checks when picked" : label || undefined;
+  };
+  return [
+    ...(missing ? [{ value: savedModelKey(role), label: `${displayModelName(s.model)} (${s.provider}, not listed)` }] : []),
+    ...(chat ? groups(chatChoices(role)) : groupsFor(role)).flatMap(([group, list]) => list.map((m: RoleModel) => ({
+      value: key(m.provider, m.model_id),
+      label: role === "image" ? imageModelLabel(m) : modelRowName(m),
+      group,
+      detail: detail(m),
+    }))),
+  ];
+}
+/** The combo keeps showing the saved choice until the write and reload succeed. */
+function pickRole(role: string, value: string, chat: boolean) {
+  if (value === savedModelKey(role)) return;
   return chat ? pickModel(role, value) : pickFor(role, value);
 }
 
-function pickModel(role: string, value: string) {
+async function pickModel(role: string, value: string) {
   const project = root.value;
   if (!value) return busyWith(role, () => unassignRole(role, project));
   const [provider, model] = JSON.parse(value) as [string, string];
-  const row = findChat(role, { provider, model });
+  const found = findChat(role, { provider, model });
+  const row = found && await readyToAssign(role, found);
   const current = roles.value[role];
   // A level only carries over when the new model offers it.
-  if (!row || !roleSelectable(row, readinessRole(role))) return;
+  if (!row || root.value !== project) return;
   const keep = current?.thinking && row.thinking_levels?.includes(current.thinking) ? current.thinking : null;
   return busyWith(role, () => role === "decision" ? assignDecisionModel(row, keep, project) : assignChatRole(role, row, keep, project));
 }
-function pickFor(role: string, value: string) {
+async function pickFor(role: string, value: string) {
   if (role === "embedding") setupReport.value = null;
   const project = root.value;
   if (!value) return busyWith(role, () => unassignRole(role, project));
-  const row = (forRole.value[role] ?? []).find((m) => key(m.provider, m.model_id) === value);
-  if (row && (role === "embedding" || role === "image")) return busyWith(role, () => assignListedRole(role, row, project));
+  if (role !== "embedding" && role !== "image") return;
+  const found = choicesFor(role).find((m) => key(m.provider, m.model_id) === value);
+  const row = found && await readyToAssign(role, found);
+  if (row && root.value === project) return busyWith(role, () => assignListedRole(role, row, project));
 }
 function pickLevel(role: string, level: string) {
   const s = roles.value[role];
@@ -279,19 +324,15 @@ function inUse(p: Preset) {
         <p v-if="inventoryNotice" class="s-note inventory-notice">{{ inventoryNotice }}</p>
         <SRow v-for="r in ROLES" :key="r.id" :label="r.label" :description="r.detail" :class="{ busy: busy === r.id }">
           <template v-if="r.chat">
-            <select
-              class="s-select"
-              :value="savedModelKey(r.id)"
+            <SCombo
+              collapsible
+              :model-value="savedModelKey(r.id)"
+              :options="roleOptions(r.id, true)"
+              :empty-label="r.id === 'decision' ? 'Unassigned (Small, then main)' : 'Unassigned'"
               :disabled="!!busy || loading || !!verifying"
-              :aria-label="`${r.label} model`"
-              @change="pickRole(r.id, $event.target as HTMLSelectElement, true)"
-            >
-              <option value="">{{ r.id === "decision" ? "Unassigned (Small, then main)" : "Unassigned" }}</option>
-              <option v-if="roles[r.id] && !findChat(r.id, roles[r.id])" disabled :value="key(roles[r.id].provider, roles[r.id].model)">{{ roles[r.id].model }} ({{ roles[r.id].provider }}, not listed)</option>
-              <optgroup v-for="[p, list] in groups(chatChoices(r.id))" :key="p" :label="p">
-                <option v-for="m in list" :key="key(m.provider, m.model_id)" :value="key(m.provider, m.model_id)" :disabled="!roleSelectable(m, readinessRole(r.id))">{{ roleOptionLabel(m, readinessRole(r.id)) }}</option>
-              </optgroup>
-            </select>
+              :label="`${r.label} model`"
+              @update:model-value="pickRole(r.id, $event, true)"
+            />
             <select
               v-if="levels(r.id, roles[r.id]).length"
               class="s-select level"
@@ -304,41 +345,37 @@ function inUse(p: Preset) {
               <option v-for="l in levels(r.id, roles[r.id])" :key="l" :value="l">{{ l }}</option>
             </select>
           </template>
-          <template v-else-if="r.id === 'embedding' || forRole[r.id]?.length">
-            <select
-              class="s-select"
-              :value="savedModelKey(r.id)"
+          <template v-else-if="r.id === 'embedding' || choicesFor(r.id).length">
+            <SCombo
+              collapsible
+              :model-value="savedModelKey(r.id)"
+              :options="roleOptions(r.id, false)"
+              :empty-label="r.id === 'image' ? 'Unassigned (main model, when it makes images)' : 'Unassigned'"
               :disabled="!!busy || loading || !!verifying"
-              :aria-label="`${r.label} model`"
-              @change="pickRole(r.id, $event.target as HTMLSelectElement, false)"
-            >
-              <option value="">{{ r.id === "image" ? "Unassigned (main model, when it makes images)" : "Unassigned" }}</option>
-              <option v-if="offList(r.id)" disabled :value="key(roles[r.id].provider, roles[r.id].model)">{{ roles[r.id].model }} · {{ roles[r.id].provider }} (not listed)</option>
-              <optgroup v-for="[p, list] in groupsFor(r.id)" :key="p" :label="p">
-                <option v-for="m in list" :key="key(m.provider, m.model_id)" :value="key(m.provider, m.model_id)" :disabled="!roleSelectable(m, readinessRole(r.id))">{{ roleOptionLabel(m, readinessRole(r.id), r.id === 'image' ? imageModelLabel(m) : undefined) }}</option>
-              </optgroup>
-            </select>
+              :label="`${r.label} model`"
+              @update:model-value="pickRole(r.id, $event, false)"
+            />
           </template>
           <template v-else>
             <span class="current">{{ roles[r.id] ? `${shortName(roles[r.id])} · ${roles[r.id].provider}` : "Unassigned" }}</span>
             <button v-if="roles[r.id]" class="s-link danger" :disabled="!!busy || loading" @click="busyWith(r.id, () => unassignRole(r.id, root))">Clear</button>
           </template>
-          <template v-if="showStatus(r.id)" #below-text>
+          <template v-if="showStatus(r.id) || verificationError?.id === r.id" #below-text>
             <p v-if="r.id === 'embedding' && embeddingError" class="s-desc bad">Could not list embedding models: {{ embeddingError }}</p>
             <p v-if="r.id === 'decision' && decision.error" class="s-desc bad">Could not list decision models: {{ decision.error }}</p>
             <p v-if="r.id === 'decision' && decision.notice && decision.notice !== inventoryNotice" class="s-desc">{{ decision.notice }}</p>
-            <p v-if="!r.chat && !loading && !forRole[r.id]?.length" class="s-desc">No {{ r.id }} models listed. Check &amp; refresh to discover models on configured providers.</p>
-            <details v-if="statusRows(r.id).length" class="role-status">
+            <p v-if="!r.chat && !loading && !choicesFor(r.id).length" class="s-desc">No compatible {{ r.id }} models downloaded or offered by your providers. Check &amp; refresh to discover them.</p>
+            <details v-if="showStatus(r.id) && statusRows(r.id).length" class="role-status">
               <summary>{{ r.id === 'small' ? 'Chat model status (all chat helper roles)' : `${r.label} model status` }}</summary>
               <ul>
                 <li v-for="m in statusRows(r.id)" :key="key(m.provider, m.model_id)">
-                  <strong>{{ m.label || m.model_id }}</strong> · {{ m.provider_label ?? m.provider }}
+                  <strong :title="m.model_id">{{ modelRowName(m) }}</strong> · {{ m.provider_label ?? m.provider }}
                   <ModelReadiness :model="m" :role="readinessRole(r.id)" :disabled="loading || !!busy || !!verifying || snap.turnRunning"
                     :verifying="verifying === key(m.provider, m.model_id)" @verify="verify(readinessRole(r.id), m)" />
                 </li>
               </ul>
             </details>
-            <p v-if="verificationError?.role === readinessRole(r.id)" class="s-desc bad" role="alert">{{ verificationError.text }}</p>
+            <p v-if="verificationError && (verificationError.id ? verificationError.id === r.id : verificationError.role === readinessRole(r.id))" class="s-desc bad" role="alert">{{ verificationError.text }}</p>
             <button v-if="r.id === 'decision'" class="s-link" @click="ui.modelLibrarySection = 'Decision models'; ui.settingsTab = 'library'">Browse decision models</button>
           </template>
         </SRow>

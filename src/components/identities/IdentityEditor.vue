@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { showToast, snapshot, trashPrompt } from "../../bridge";
+import { ui } from "../../ui";
 import {
   IDENTITY_ACCENTS,
   IDENTITY_ICONS,
@@ -52,6 +53,24 @@ function saveAgentsOnBlur() {
   if (agentsDirty.value) void saveAgentsMd();
 }
 
+/** True when focus leaves a group of fields, not when it moves between fields inside it. WebKit
+ * gives no related target for clicks on buttons, which counts as leaving. */
+function leftGroup(event: FocusEvent): boolean {
+  const next = event.relatedTarget as Node | null;
+  return !(next && (event.currentTarget as HTMLElement).contains(next));
+}
+
+/** Typing a URL and clicking away adds it, as pressing Return does. */
+function addLinkOnLeave(event: FocusEvent) {
+  if (leftGroup(event) && newLinkUrl.value.trim()) void addLink();
+}
+
+/** A new doc with a title and text is kept when focus leaves its form. A partial one stays as a
+ * draft until it has both. */
+function addDocOnLeave(event: FocusEvent) {
+  if (leftGroup(event) && newDocTitle.value.trim() && newDocContent.value.trim()) void addDoc();
+}
+
 function firstLine(text: string): string {
   return text.split("\n").map((line) => line.replace(/^[#>*\-\s]+/, "").trim()).find(Boolean) ?? "";
 }
@@ -87,8 +106,10 @@ watch(
 async function saveMeta(patch: { name?: string; description?: string; icon?: string; accent?: string }) {
   if (!full.value) return;
   savingMeta.value = true;
+  const id = props.id;
   try {
-    identities.current = await identityApi.update(props.id, patch);
+    const updated = await identityApi.update(id, patch);
+    if (ui.identityEditorId === id) identities.current = updated;
     await refreshIdentities();
   } catch (error) {
     showToast(String(error));
@@ -116,8 +137,11 @@ function commitDescription() {
 async function saveAgentsMd() {
   if (!full.value || savingAgents.value) return;
   savingAgents.value = true;
+  const id = props.id;
   try {
-    identities.current = await identityApi.update(props.id, { agentsMd: agentsDraft.value });
+    const updated = await identityApi.update(id, { agentsMd: agentsDraft.value });
+    // The editor may have closed while saving; keep it closed.
+    if (ui.identityEditorId === id) identities.current = updated;
     await refreshIdentities();
     showToast("Saved AGENTS.md");
   } catch (error) {
@@ -336,9 +360,17 @@ async function refetchLink(link: IdentityLinkFull) {
   }
 }
 
+const savingLinkId = ref<string | null>(null);
+
+function linkChanged(link: IdentityLinkFull): boolean {
+  const draft = linkDrafts.value[link.id];
+  return !!draft && (draft.title !== link.title || draft.usage !== link.usage || draft.content !== link.content);
+}
+
 async function saveLink(link: IdentityLinkFull) {
   const draft = linkDrafts.value[link.id];
-  if (!draft) return;
+  if (!draft || savingLinkId.value === link.id) return;
+  savingLinkId.value = link.id;
   try {
     await identityApi.updateLink(props.id, link.id, {
       title: draft.title,
@@ -349,7 +381,13 @@ async function saveLink(link: IdentityLinkFull) {
     showToast("Link saved");
   } catch (error) {
     showToast(String(error));
+  } finally {
+    savingLinkId.value = null;
   }
+}
+
+function saveLinkOnLeave(event: FocusEvent, link: IdentityLinkFull) {
+  if (leftGroup(event) && linkChanged(link)) void saveLink(link);
 }
 
 async function removeLink(link: IdentityLinkFull) {
@@ -430,9 +468,17 @@ async function toggleDocEnabled(doc: IdentityDocFull) {
   }
 }
 
+const savingDocId = ref<string | null>(null);
+
+function docChanged(doc: IdentityDocFull): boolean {
+  const draft = docDrafts.value[doc.id];
+  return !!draft && (draft.title !== doc.title || draft.topic !== doc.topic || draft.content !== doc.content);
+}
+
 async function saveDoc(doc: IdentityDocFull) {
   const draft = docDrafts.value[doc.id];
-  if (!draft) return;
+  if (!draft || savingDocId.value === doc.id) return;
+  savingDocId.value = doc.id;
   try {
     await identityApi.updateDoc(props.id, doc.id, {
       title: draft.title,
@@ -443,7 +489,13 @@ async function saveDoc(doc: IdentityDocFull) {
     showToast("Documentation saved");
   } catch (error) {
     showToast(String(error));
+  } finally {
+    savingDocId.value = null;
   }
+}
+
+function saveDocOnLeave(event: FocusEvent, doc: IdentityDocFull) {
+  if (leftGroup(event) && docChanged(doc)) void saveDoc(doc);
 }
 
 async function removeDoc(doc: IdentityDocFull) {
@@ -479,6 +531,8 @@ function onKeydown(event: KeyboardEvent) {
     }
     event.preventDefault();
     event.stopPropagation();
+    // Leaving with Esc keeps what the focused field holds, as clicking away does.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     if (focus.value) focus.value = null;
     else closeIdentityEditor();
   } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s" && (focus.value === "agents" || focus.value === null) && agentsDirty.value) {
@@ -690,7 +744,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
               </div>
               <span class="status-badge"><span class="spin" /> Fetching…</span>
             </div>
-            <form class="card-url" @submit.prevent="addLink">
+            <form class="card-url" @submit.prevent="addLink" @focusout="addLinkOnLeave">
               <input
                 ref="linkField"
                 v-model="newLinkUrl"
@@ -780,10 +834,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
           class="code-area"
           spellcheck="true"
           placeholder="# Role & Alignment&#10;Write instructions, principles, coding standards, tone, and how this Identity should approach tasks…"
+          @blur="saveAgentsOnBlur"
         />
         <div class="pane-foot">
           <span class="mono">{{ formatBytes(agentsBytes) }} / 64 KB</span>
-          <span v-if="agentsDirty" class="dirty-note">Unsaved changes · press ⌘S or Save</span>
+          <span v-if="savingAgents" class="dirty-note">Saving…</span>
+          <span v-else-if="agentsDirty" class="dirty-note">Unsaved · saves when you click away, or press ⌘S</span>
         </div>
       </section>
 
@@ -848,7 +904,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
           </div>
         </div>
 
-        <form class="add-card" @submit.prevent="addLink">
+        <form class="add-card" @submit.prevent="addLink" @focusout="addLinkOnLeave">
           <div class="form-row">
             <input
               v-model="newLinkUrl"
@@ -918,7 +974,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
               </button>
             </div>
             <p v-if="link.usage && expandedLinkId !== link.id" class="usage-line">{{ link.usage }}</p>
-            <div v-if="expandedLinkId === link.id && linkDrafts[link.id]" class="expand-box">
+            <div v-if="expandedLinkId === link.id && linkDrafts[link.id]" class="expand-box" @focusout="saveLinkOnLeave($event, link)">
               <div class="form-row">
                 <input v-model="linkDrafts[link.id].title" class="field-input flex-1" placeholder="Title" />
                 <input v-model="linkDrafts[link.id].usage" class="field-input flex-2" placeholder="How should the agent utilize this site?" />
@@ -936,7 +992,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
                 <pre class="mini-area sent-text">{{ linkSent[link.id].text || "Nothing: the snapshot is empty after cleanup." }}</pre>
               </details>
               <div class="expand-actions">
-                <button type="button" class="btn btn-primary btn-xs" @click="saveLink(link)">Save link</button>
+                <button type="button" class="btn btn-primary btn-xs" :disabled="!linkChanged(link) || savingLinkId === link.id" @click="saveLink(link)">{{ savingLinkId === link.id ? "Saving…" : linkChanged(link) ? "Save link" : "Saved" }}</button>
               </div>
             </div>
           </div>
@@ -954,13 +1010,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
             <button type="button" class="btn btn-secondary" @click="importDocs">
               <Icon name="file" :size="13" /> Import .md…
             </button>
-            <button type="button" class="btn btn-primary" @click="showNewDoc = !showNewDoc">
+            <button type="button" class="btn btn-primary" @mousedown.prevent @click="showNewDoc = !showNewDoc">
               <Icon name="plus" :size="13" /> {{ showNewDoc ? "Cancel" : "Add doc" }}
             </button>
           </div>
         </div>
 
-        <form v-if="showNewDoc" class="add-card" @submit.prevent="addDoc">
+        <form v-if="showNewDoc" class="add-card" @submit.prevent="addDoc" @focusout="addDocOnLeave">
           <div class="form-row">
             <input v-model="newDocTitle" class="field-input flex-2" placeholder="Doc title (e.g. State Management Patterns)" maxlength="120" />
             <input v-model="newDocTopic" class="field-input flex-1" placeholder="Stack / Topic (e.g. Vue 3, Rust, Postgres)" maxlength="80" />
@@ -1007,14 +1063,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
                 <Icon name="trash" :size="14" />
               </button>
             </div>
-            <div v-if="expandedDocId === doc.id && docDrafts[doc.id]" class="expand-box">
+            <div v-if="expandedDocId === doc.id && docDrafts[doc.id]" class="expand-box" @focusout="saveDocOnLeave($event, doc)">
               <div class="form-row">
                 <input v-model="docDrafts[doc.id].title" class="field-input flex-2" placeholder="Doc title" />
                 <input v-model="docDrafts[doc.id].topic" class="field-input flex-1" placeholder="Stack / Topic" />
               </div>
               <textarea v-model="docDrafts[doc.id].content" class="mini-area" rows="8" />
               <div class="expand-actions">
-                <button type="button" class="btn btn-primary btn-xs" @click="saveDoc(doc)">Save doc</button>
+                <button type="button" class="btn btn-primary btn-xs" :disabled="!docChanged(doc) || savingDocId === doc.id" @click="saveDoc(doc)">{{ savingDocId === doc.id ? "Saving…" : docChanged(doc) ? "Save doc" : "Saved" }}</button>
               </div>
             </div>
           </div>
@@ -1049,21 +1105,21 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 16px 20px 14px;
-  border-bottom: 1px solid var(--border);
+  padding: 18px 22px 16px;
+  border-bottom: var(--edge) solid var(--border);
   flex: none;
 }
 .id-badge-wrap { position: relative; flex: none; }
 .id-badge {
-  width: 42px;
-  height: 42px;
+  width: 48px;
+  height: 48px;
   display: grid;
   place-items: center;
-  border-radius: 11px;
-  font-size: 20px;
-  color: var(--id-accent);
-  background: color-mix(in srgb, var(--id-accent) 15%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent) 32%, transparent);
+  border-radius: var(--radius-sm);
+  font-size: 22px;
+  color: color-mix(in srgb, var(--id-accent), var(--ink) var(--glyph-shade));
+  background: color-mix(in srgb, var(--id-accent) 18%, var(--raised));
+  box-shadow: inset 0 0 0 var(--edge) var(--ink);
   transition: transform 120ms var(--ease);
 }
 .id-badge:hover { transform: scale(1.04); }
@@ -1128,8 +1184,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   outline: 0;
   background: transparent;
   color: var(--text);
-  font-size: 17px;
+  font-size: 22px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   padding: 2px 4px;
   border-radius: 6px;
 }
@@ -1140,7 +1197,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   outline: 0;
   background: transparent;
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: var(--text-md);
   padding: 2px 4px;
   border-radius: 6px;
 }
@@ -1152,25 +1209,39 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   gap: 6px;
   flex: none;
 }
+/* Header actions read like stamped labels: wide mono on an ink outline. */
+.head-actions .btn {
+  font-family: var(--font-label);
+  font-weight: 700;
+  border-radius: var(--radius-sm);
+}
+.head-actions .btn-primary {
+  background: transparent;
+  color: var(--text);
+  box-shadow: inset 0 0 0 var(--edge) var(--ink);
+}
+.head-actions .btn-primary:hover:not(:disabled) {
+  background: var(--hover);
+}
 .btn-active-id {
-  background: color-mix(in srgb, var(--id-accent) 18%, transparent);
-  color: var(--id-accent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--id-accent) 22%, transparent);
+  color: var(--text);
+  box-shadow: inset 0 0 0 var(--edge) var(--id-accent);
 }
 .btn-active-id:hover {
-  background: color-mix(in srgb, var(--id-accent) 26%, transparent);
+  background: color-mix(in srgb, var(--id-accent) 30%, transparent);
 }
 
-/* Overview: four cards in a 2×2 grid, as on the site. A card lifts and takes the accent while
-   it is being filled (typing, attaching, fetching). */
+/* Overview: four cards in a 2×2 grid, as on the site. A card takes the accent outline while it
+   is being filled (typing, attaching, fetching). */
 .cards {
   flex: 1;
   min-height: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(2, minmax(220px, 1fr));
-  gap: 14px;
-  padding: 16px 20px 18px;
+  gap: 18px;
+  padding: 22px 24px 24px;
   overflow-y: auto;
 }
 @media (max-width: 720px) {
@@ -1180,23 +1251,22 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 13px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
+  gap: 12px;
+  padding: 14px 15px;
+  border-radius: 3px;
+  border: var(--edge) solid var(--ink);
   background: var(--surface);
   overflow: hidden;
-  transition: transform 260ms var(--ease), box-shadow 260ms var(--ease), border-color 260ms var(--ease);
+  transition: border-color 220ms var(--ease);
 }
+/* The card being filled takes the Identity's colour. No shadow or lift. */
 .card:focus-within,
 .card.live {
-  transform: translate(-2px, -2px);
   border-color: var(--id-accent);
-  box-shadow: 4px 4px 0 color-mix(in srgb, var(--id-accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
   .card { transition: none; }
-  .card:focus-within, .card.live { transform: none; }
+  .card:focus-within, .card.live { border-color: var(--id-accent); }
 }
 .card-head {
   display: flex;
@@ -1205,18 +1275,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   flex: none;
   color: var(--text);
 }
-.card-head > svg { color: var(--id-accent); }
+.card-head > svg { color: color-mix(in srgb, var(--id-accent), var(--ink) var(--glyph-shade)); }
 .card-title {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-label);
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
 }
 .card-hint {
   margin-left: auto;
-  font-size: var(--text-xs);
-  color: var(--text-faint);
+  font: var(--text-xs) / 1 var(--font-label);
+  color: var(--text-muted);
 }
 .card-open {
   display: grid;
@@ -1233,17 +1303,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   min-height: 0;
   width: 100%;
   resize: none;
-  padding: 9px 11px;
+  padding: 10px 12px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  background: #1f1e1d;
-  color: #f3f2ec;
+  border-radius: 4px;
+  /* Ink-dark in both themes, like code. */
+  background: #121a16;
+  color: #f0e9d8;
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.6;
   outline: none;
 }
-.agents-inline::placeholder { color: #8b8981; font-style: italic; }
+.agents-inline::placeholder { color: #8f978f; font-style: italic; }
 .agents-inline:focus { border-color: var(--id-accent); }
 
 .card-drop,
@@ -1252,14 +1323,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   display: grid;
   place-items: center;
   padding: 12px;
-  border-radius: 8px;
+  border-radius: 4px;
   font-size: var(--text-sm);
   font-style: italic;
   color: var(--text-faint);
   text-align: center;
   transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
 }
-.card-drop { border: 1.5px dashed var(--border-strong); }
+.card-drop { border: var(--edge) dashed color-mix(in srgb, var(--ink) 35%, transparent); }
 .card-empty { place-items: start; text-align: left; padding: 2px 0; }
 .card-drop:hover,
 .card.live .card-drop {
@@ -1283,9 +1354,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   flex-direction: column;
   align-items: flex-start;
   gap: 5px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
+  padding: 9px 11px;
+  border-radius: 2px;
+  border: var(--edge) solid var(--ink);
   background: var(--bg);
   animation: rise 260ms var(--ease) both;
 }
@@ -1302,6 +1373,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   min-width: 0;
   text-align: left;
   font-size: var(--text-sm);
+  font-size: var(--text-md);
   font-weight: 600;
   color: var(--text);
 }
@@ -1314,7 +1386,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   gap: 1px;
   text-align: left;
 }
-.card-item-col strong { font-size: var(--text-sm); font-weight: 600; color: var(--text); }
+.card-item-col strong { font-size: var(--text-md); font-weight: 600; color: var(--text); }
 .card-item-col .mono { font-size: 11px; color: var(--text-faint); }
 .card-item-col:hover strong { text-decoration: underline; }
 .card-item-sub {
@@ -1357,12 +1429,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   place-items: center;
   width: 15px;
   height: 15px;
-  border-radius: 4px;
-  border: 1.5px solid var(--border-strong);
+  border-radius: 3px;
+  border: var(--edge) solid var(--ink);
   color: var(--on-accent);
 }
 .doc-check.on {
-  border-color: var(--id-accent);
+  border-color: var(--ink);
   background: var(--id-accent);
 }
 .card-url { flex: none; }
@@ -1370,8 +1442,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   width: 100%;
   height: 30px;
   padding: 0 9px;
-  border-radius: 7px;
-  border: 1px dashed var(--border-strong);
+  border-radius: 3px;
+  border: 1.5px dashed color-mix(in srgb, var(--ink) 35%, transparent);
   background: transparent;
   color: var(--text);
   font-size: var(--text-sm);
@@ -1385,9 +1457,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   display: flex;
   align-items: center;
   gap: 8px;
-  font-family: var(--font-mono);
+  font-family: var(--font-label);
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .card-foot > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-add-pair { margin-left: auto; display: flex; gap: 6px; }
@@ -1396,13 +1468,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px dashed var(--border-strong);
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 2px;
+  border: 1.5px dashed var(--ink);
   color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-label);
+  font-size: 11.5px;
   transition: background 120ms var(--ease), border-color 120ms var(--ease);
 }
 .card-foot > .card-add { margin-left: auto; }
@@ -1563,7 +1635,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   gap: 8px;
   min-width: 0;
 }
-.item-icon { flex: none; color: var(--id-accent); }
+.item-icon { flex: none; color: color-mix(in srgb, var(--id-accent), var(--ink) var(--glyph-shade)); }
 .item-title {
   flex: 1;
   min-width: 0;
@@ -1591,36 +1663,35 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 }
 .kind-badge {
   flex: none;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 5px;
+  font: 700 10px / 1 var(--font-label);
+  padding: 4px 6px;
+  border-radius: 2px;
   background: var(--hover);
   color: var(--text-muted);
 }
 .kind-badge.pdf {
-  background: color-mix(in srgb, #ef4444 16%, transparent);
-  color: #ef4444;
+  background: #d23b30;
+  color: #fff;
 }
 .topic-pill {
   flex: none;
-  font-size: 11px;
-  padding: 1px 7px;
+  font: 11px / 1.3 var(--font-label);
+  padding: 1px 8px;
   border-radius: 999px;
-  color: var(--id-accent);
-  background: color-mix(in srgb, var(--id-accent) 14%, transparent);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1.5px var(--ink);
 }
 .status-badge {
   flex: none;
-  font-size: 11px;
-  padding: 2px 7px;
+  font: 700 11px / 1.3 var(--font-label);
+  padding: 3px 9px;
   border-radius: 999px;
   background: var(--hover);
   color: var(--text-faint);
 }
 .status-badge.ok {
-  background: color-mix(in srgb, #10b981 15%, transparent);
-  color: #10b981;
+  background: color-mix(in srgb, var(--success) 22%, transparent);
+  color: var(--text);
 }
 .status-badge.err {
   background: color-mix(in srgb, #ef4444 15%, transparent);

@@ -67,7 +67,8 @@ test('video and audio go natively only to a model that takes that kind', () => {
     { key: 'c', name: 'old.mkv', url: null, path: '/x/old.mkv', data: null },
     { key: 'd', name: 'skip.wav', url: null, path: '/x/skip.wav', data: null, skipMedia: true },
   ], acceptsImages, native).documents.map(d => d.prepare);
-  assert.deepEqual(docs({ acceptsAudio: true, acceptsVideo: true }), ['native', 'native', 'frames', undefined]);
+  // mkv goes too: the desktop re-encodes it (and anything too large) to a copy the engine sends.
+  assert.deepEqual(docs({ acceptsAudio: true, acceptsVideo: true }), ['native', 'native', 'native', undefined]);
   assert.deepEqual(docs({ acceptsAudio: true, acceptsVideo: false }), ['frames', 'native', 'frames', undefined]);
   assert.deepEqual(docs(undefined, false), ['transcript', 'transcript', 'transcript', undefined]);
 });

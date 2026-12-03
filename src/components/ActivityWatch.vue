@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue
 import { activityWatchApi, showToast } from '../bridge';
 import { canAddress, checkPeerReceipt, checkWorkerReceipt, MESSAGE_LIMIT, messageTooLong, resolveRecipient, workerDraftDetail, workerQueued, workerStatus, type WatchPeer, type WatchTarget, type WatchWorker } from '../activityWatch';
 import { paneError } from '../paneErrors';
+import { displayModelName } from '../modelName';
 import { openTaskTerminal } from '../commandRunner';
 import Icon from './Icon.vue';
 
@@ -96,8 +97,8 @@ async function send() {
 <template>
   <section class="watch" :aria-label="heading">
     <header>
-      <strong>{{ heading }} <small v-if="count">{{ count }}</small></strong>
-      <button class="icon-btn" :aria-label="`Refresh ${group}`" :title="`Refresh ${group}`" :disabled="loading" @click="refresh"><Icon name="refresh" :size="14" /></button>
+      <span class="section-label">{{ heading }}<small v-if="count" class="count">{{ count }}</small></span>
+      <button class="icon-btn" :aria-label="`Refresh ${group}`" :title="`Refresh ${group}`" :disabled="loading" @click="refresh"><Icon name="refresh" :size="13" /></button>
     </header>
     <div v-show="!detail">
       <p v-if="rosterError" role="status">{{ rosterError }}</p>
@@ -124,13 +125,13 @@ async function send() {
       <button ref="backButton" class="back" :disabled="sending" @click="back"><Icon name="chevronLeft" :size="12" /> All {{ group }}</button>
       <b>{{ label(detail) }}</b><small class="mono">{{ detail.row.id }}</small>
       <template v-if="detail.kind === 'worker'">
-        <p>{{ [workerStatus(detail.row), detail.row.phase !== workerStatus(detail.row) && detail.row.phase, detail.row.role || detail.row.agent, detail.row.model].filter(Boolean).join(' · ') }}<template v-if="detail.row.steps != null"> · {{ detail.row.steps }} steps</template></p>
+        <p>{{ [workerStatus(detail.row), detail.row.phase !== workerStatus(detail.row) && detail.row.phase, detail.row.role || detail.row.agent, detail.row.model && displayModelName(detail.row.model)].filter(Boolean).join(' · ') }}<template v-if="detail.row.steps != null"> · {{ detail.row.steps }} steps</template></p>
         <p v-if="workerDraftDetail(detail.row)" role="status">{{ workerDraftDetail(detail.row) }}</p>
         <div v-if="detail.row.task"><h3>Assignment</h3><p class="block">{{ detail.row.task }}</p></div>
         <details v-if="detail.row.result"><summary>Worker result</summary><p class="block">{{ detail.row.result }}</p></details>
       </template>
       <template v-else>
-        <p>{{ [detail.row.phase, detail.row.model, ...detail.row.scopes].filter(Boolean).join(' · ') }}</p>
+        <p>{{ [detail.row.phase, detail.row.model && displayModelName(detail.row.model), ...detail.row.scopes].filter(Boolean).join(' · ') }}</p>
         <p v-if="detail.row.overlapping.length">Overlapping files: {{ detail.row.overlapping.join(', ') }}</p>
       </template>
       <p v-if="rosterError" role="status">{{ rosterError }} Refresh before sending.</p>
@@ -161,11 +162,13 @@ async function send() {
 <style scoped>
 .watch { font-size: var(--text-sm); overflow-wrap: anywhere; }
 header, .row, .back { display: flex; align-items: center; gap: 6px; }
-header { justify-content: space-between; margin-bottom: 8px; }
+header { justify-content: space-between; margin-bottom: 6px; }
+header .icon-btn { width: 24px; height: 24px; }
+.count { margin-left: 6px; font: inherit; color: var(--text-muted); }
 h3, label, small { color: var(--text-faint); font-size: var(--text-xs); font-weight: 500; }
 h3 { margin: 9px 0 3px; }
 p { margin: 4px 0; color: var(--text-muted); }
-.row { width: 100%; padding: 6px; border-radius: var(--radius-sm); text-align: left; color: var(--text-muted); }
+.row { width: calc(100% + 16px); margin: 0 -8px; padding: 6px 8px; border-radius: var(--radius-sm); text-align: left; color: var(--text-muted); transition: background 120ms var(--ease); }
 .row:hover:not(:disabled), .back:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .row-label { flex: 1; min-width: 0; } .row-label b, .row-label small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-label b, .detail > b { color: var(--text); font-weight: 500; } .pill { max-width: 40%; overflow: hidden; text-overflow: ellipsis; }

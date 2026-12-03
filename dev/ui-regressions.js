@@ -26,6 +26,8 @@ const button = (root, text) => [...(root?.querySelectorAll('button') ?? [])].fin
 async function click(root, text) {
   (await until(() => button(root, text), text)).click();
 }
+// Settings opens from the gear in the sidebar's window bar, which has no visible label.
+const openSettings = async () => (await until(() => document.querySelector('.sidebar button[aria-label="Settings"]'), 'Settings')).click();
 
 export async function providerScenarios() {
   const { state, ipc, original } = preview();
@@ -57,7 +59,7 @@ export async function providerScenarios() {
   const count = method => calls.filter(c => c.args?.method === method || c.command === method).length;
   const results = [];
   try {
-    if (!document.querySelector('.settings')) await click(document, 'Settings');
+    if (!document.querySelector('.settings')) await openSettings();
     await click(document, 'Providers');
     await put('global-check', 'global', { base_url: 'https://global.example/v1', label: 'Global check' });
     await put('project-check', 'project', { base_url: 'https://project.example/v1', label: 'Project check' });
@@ -607,5 +609,61 @@ export async function checkpointScenarios() {
     return ['unsafe diff hides writes', 'cancel and disable competing writes', 'hunk restore uses correct token and refreshes', 'conflict clears stale controls', 'whole-file restore keeps chat', 'late diff and confirmation cannot retarget', 'same-session worker replacement invalidates confirmation'];
   } finally {
     ipc.invoke = original;
+  }
+}
+
+/** The editor displays the Shell family without translating or widening a command-prefix rule. */
+export async function permissionScenarios() {
+  const { ipc, original } = preview();
+  const rules = [{ index: 0, effect: 'allow', tool: 'bash', command_prefix: ['git', 'status'], paths: [] }];
+  const writes = [];
+  ipc.invoke = async (command, args) => {
+    if (command !== 'engine_call') return original(command, args);
+    if (args.method === 'list_permission_rules') return { rules };
+    if (args.method === 'list_dirs') return { root: args.workspaceRoot, dirs: [] };
+    if (args.method !== 'add_permission_rule') return original(command, args);
+    writes.push(args.params);
+    rules.push({ index: rules.length, ...args.params });
+    return { count: rules.length };
+  };
+  try {
+    if (!document.querySelector('.settings')) await openSettings();
+    await click(document, 'Permissions');
+    const id = await until(() => document.querySelector('input[aria-label="Engine permission ID"]'), 'permission editor');
+    const form = id.form;
+    assert(id.value === 'bash' && document.querySelector('.settings').textContent.includes('bash git status'), 'The editor hid the persisted permission ID');
+    const add = form.querySelector('button[type="submit"], button.btn-primary');
+    assert(add.disabled, 'A command-prefix rule can be submitted without a prefix');
+    const fill = (input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    fill(form.querySelector('input[aria-label="Command starts with"]'), 'npm test');
+    await click(form, 'Add rule');
+    await until(() => writes.length === 1 && add.disabled, 'saved command-prefix rule');
+    const [saved] = writes;
+    assert(saved.tool === 'bash' && saved.command_prefix.join(' ') === 'npm test' && saved.paths.length === 0, 'The rule did not retain its exact owner and command prefix');
+    return ['command rule preserves engine ID and requires a prefix'];
+  } finally {
+    ipc.invoke = original;
+  }
+}
+
+/** A numerical progress receipt isn't itself verification evidence. */
+export async function toolProgressScenarios() {
+  const { state } = preview();
+  const entries = state.snap.entries;
+  const check = entries.find(entry => entry.kind === 'tool' && entry.state === 'running' && entry.check);
+  assert(check, 'Use the running check preview fixture');
+  const currentRun = () => document.querySelector('.run.running');
+  try {
+    await until(() => currentRun()?.querySelector('.meter.results'), 'colored check meter');
+    assert(currentRun().textContent.includes('Verifying') && currentRun().textContent.includes('8 passed'), 'Check progress is not labeled distinctly');
+    state.patch({ entries: entries.map(entry => entry === check ? { ...entry, activity: 'run', check: false } : entry) });
+    await until(() => currentRun()?.textContent.includes('Running commands'), 'ordinary shell progress');
+    assert(currentRun().querySelector('.meter:not(.results)') && !currentRun().querySelector('.meter.results'), 'Ordinary command output was styled as evidence of a check');
+    return ['check activity alone enables result coloring'];
+  } finally {
+    state.patch({ entries });
   }
 }

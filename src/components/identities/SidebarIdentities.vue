@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { showToast, snapshot } from "../../bridge";
 import { openMenu, ui } from "../../ui";
 import {
@@ -16,10 +16,11 @@ import {
 } from "../../identities";
 import Icon from "../Icon.vue";
 
+// Folded or open survives restarts, however it changed (the heading, or + opening it).
 const open = ref(localStorage.getItem("dial.sidebar-identities") !== "closed");
+watch(open, (value) => localStorage.setItem("dial.sidebar-identities", value ? "open" : "closed"));
 function toggle() {
   open.value = !open.value;
-  localStorage.setItem("dial.sidebar-identities", open.value ? "open" : "closed");
 }
 
 const activeId = computed(() => activeIdentityId());
@@ -127,7 +128,7 @@ function menu(event: MouseEvent, item: IdentitySummary) {
 <template>
   <section class="identities" aria-label="Identities">
     <div class="head">
-      <button class="fold" :aria-expanded="open" @click="toggle">
+      <button class="fold rail-head" :aria-expanded="open" @click="toggle">
         Identities
         <Icon :name="open ? 'chevronDown' : 'chevronRight'" :size="11" />
       </button>
@@ -208,9 +209,6 @@ function menu(event: MouseEvent, item: IdentitySummary) {
 /* The rule ends the session list: these headings look like its date groups otherwise. */
 .identities {
   flex: none;
-  margin: 8px 0 4px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
 }
 .head {
   display: flex;
@@ -226,9 +224,6 @@ function menu(event: MouseEvent, item: IdentitySummary) {
   height: 24px;
   padding: 0 4px 0 0;
   border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-faint);
   transition: color 120ms var(--ease);
 }
 .fold:hover { color: var(--text-muted); }
@@ -256,17 +251,21 @@ function menu(event: MouseEvent, item: IdentitySummary) {
   position: relative;
   display: flex;
   align-items: center;
-  border-radius: var(--radius-sm);
+  margin: 2px 0;
+  border-radius: var(--radius-md);
+  /* Each Identity reads as a card, as in the editor; on and editing deepen it. */
+  background: var(--hover);
   transition: background 120ms var(--ease);
 }
 .row-wrap:hover {
-  background: var(--hover);
+  background: var(--active);
 }
 .row-wrap.active {
-  background: color-mix(in srgb, var(--id-accent) 13%, transparent);
+  background: color-mix(in srgb, var(--id-accent) 14%, var(--active));
 }
+/* The Identity open in the editor wears its accent as an outline, tying the row to the sheet. */
 .row-wrap.editing {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent) 45%, transparent);
+  box-shadow: inset 0 0 0 var(--edge) var(--id-accent);
 }
 
 .row {
@@ -275,11 +274,12 @@ function menu(event: MouseEvent, item: IdentitySummary) {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 30px;
+  height: 42px;
   min-height: 24px;
-  padding: 0 8px 0 10px;
-  border-radius: var(--radius-sm);
-  font-size: 13px;
+  padding: 0 8px 0 12px;
+  border-radius: var(--radius-md);
+  font-size: calc(var(--text-ui) + 2px);
+  font-weight: 500;
   color: var(--text-muted);
   text-align: left;
   transition: color 120ms var(--ease), background 120ms var(--ease);
@@ -294,25 +294,24 @@ function menu(event: MouseEvent, item: IdentitySummary) {
   flex: none;
   width: 16px;
   text-align: center;
-  font-size: 13px;
+  font-size: 17px;
   line-height: 1;
   color: var(--id-accent, var(--accent));
 }
 .name { flex: 1; min-width: 0; }
 .count {
   flex: none;
-  font-size: 11px;
+  font: var(--text-xs) / 1 var(--font-label);
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
 }
 .active-badge {
   flex: none;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 6px;
+  font: 700 10px / 1 var(--font-label);
+  padding: 3px 7px;
   border-radius: 999px;
-  color: var(--id-accent, var(--accent));
-  background: color-mix(in srgb, var(--id-accent, var(--accent)) 18%, transparent);
+  color: var(--on-accent);
+  background: var(--id-accent, var(--accent));
 }
 .edit-btn {
   flex: none;

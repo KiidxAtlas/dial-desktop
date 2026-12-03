@@ -92,8 +92,8 @@ h2 {
   align-items: center;
   gap: 14px;
   margin: 0;
-  font: 400 34px/1.2 ui-serif, "Iowan Old Style", "Palatino Linotype", Georgia, serif;
-  letter-spacing: -0.01em;
+  font: 500 32px/1.2 var(--font-ui);
+  letter-spacing: -0.02em;
   color: var(--text);
   text-shadow: var(--hero-shadow);
 }
@@ -103,7 +103,7 @@ p {
   margin: 0;
   padding: 3px 10px;
   border-radius: 999px;
-  font-size: var(--text-sm);
+  font: var(--text-xs) / 1.5 var(--font-label);
   color: var(--text-muted);
   background: var(--glass-soft);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -157,21 +157,20 @@ p {
   background: var(--hover);
   color: var(--text);
 }
+/* The session's Identity, announced like a title card: its glyph above, the sentence below. */
 .identity {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 5px 12px;
-  border-radius: 999px;
-  font-size: var(--text-sm);
+  gap: 10px;
+  padding: 6px 14px;
+  border-radius: var(--radius-md);
+  font-size: 17px;
   color: var(--text-muted);
-  background: var(--glass-soft);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent) 40%, transparent);
+  text-shadow: var(--hero-shadow);
   animation: rise 360ms var(--ease) both;
 }
-.identity:hover { color: var(--text); }
+.identity:hover { color: var(--text); background: var(--glass-soft); }
 .identity b { font-weight: 600; color: var(--text); }
-.identity .glyph { font-size: 15px; line-height: 1; color: var(--id-accent); }
+.identity .glyph { font-size: 30px; line-height: 1; color: color-mix(in srgb, var(--id-accent), var(--ink) var(--glyph-shade)); }
 </style>

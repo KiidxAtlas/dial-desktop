@@ -25,6 +25,7 @@ import { readable } from "../engineTools";
 import { assignDecisionModel, assignListedRole, listDecisionModels, type DecisionModel } from "../roles";
 import { roleSelectable, verifyModelRole, withReadiness, type ModelRole } from "../roleInventory";
 import ModelReadiness from "./ModelReadiness.vue";
+import { displayModelName, modelRowName } from "../modelName";
 import AvailableModels from "./AvailableModels.vue";
 const props = defineProps<{ preview: boolean }>();
 const query = ref(""),
@@ -739,8 +740,8 @@ onBeforeUnmount(() => {
       <p v-else-if="embeddingRows.length && !availableEmbeddings.length">No available embedding models match.</p>
       <article v-for="model in availableEmbeddings" :key="embeddingKey(model)">
         <div>
-          <strong>{{ model.label }}</strong>
-          <p>{{ model.provider_label }}<template v-if="model.label !== model.model_id"> · {{ model.model_id }}</template></p>
+          <strong :title="model.model_id">{{ modelRowName(model) }}</strong>
+          <p>{{ model.provider_label }}<template v-if="displayModelName(model.model_id) !== modelRowName(model)"> · {{ displayModelName(model.model_id) }}</template></p>
           <ModelReadiness :model="model" role="embedding" :disabled="embeddingLoading || !!embeddingBusy || !!roleVerifying || !!snapshot?.turnRunning"
             :verifying="roleVerifying === embeddingKey(model)" @verify="verifyRole('embedding', model)" />
         </div>

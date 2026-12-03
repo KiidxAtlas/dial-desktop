@@ -74,6 +74,29 @@ pub fn read_image(path: &Path) -> Result<ImageFile, String> {
     })
 }
 
+pub(crate) const MAX_TRANSCRIPT_VIDEO_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Return bounded bytes for the webview's media decoder, never HTML or a file URL.
+pub(crate) fn read_transcript_video(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    let mime = match extension.as_deref() {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        _ => return Err("Unsupported video type".into()),
+    };
+    validate_path(path)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_TRANSCRIPT_VIDEO_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("Could not read the video: {e}"))?;
+    if bytes.len() as u64 > MAX_TRANSCRIPT_VIDEO_BYTES {
+        return Err("Video previews are limited to 32 MiB".into());
+    }
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
 /// Check the combined count and on-disk attachments. `save_pasted` validates inline bytes.
 pub fn check_paths(images: &[String], inline_count: usize) -> Result<(), String> {
     if images.len() + inline_count > MAX_IMAGES {

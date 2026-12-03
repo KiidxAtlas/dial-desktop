@@ -9,13 +9,15 @@ import { applySaved, engineCall, engineTooOld, readable } from "../engineTools";
 import { assignListedRole, unassignRole } from "../roles";
 import { imageModelLabel, matchesImageRoute, type ImageModelsChecked, type RoleModel } from "../imageModels";
 import { discoverImageModels } from "../imageModelDiscovery";
-import { roleOptionLabel, roleSelectable, verifyModelRole, withReadiness } from "../roleInventory";
+import { modelRowName } from "../modelName";
+import { readinessLabel, roleOffered, roleSelectable, verifyModelRole, withReadiness } from "../roleInventory";
 import ModelReadiness from "./ModelReadiness.vue";
 import { ui } from "../ui";
 import Icon from "./Icon.vue";
 import SPage from "./settings/SPage.vue";
 import SGroup from "./settings/SGroup.vue";
 import SRow from "./settings/SRow.vue";
+import SCombo, { type ComboOption } from "./settings/SCombo.vue";
 import SNumber from "./settings/SNumber.vue";
 import SSegmented from "./settings/SSegmented.vue";
 
@@ -82,14 +84,27 @@ const entry = computed<Entry>(() => page.value?.entry ?? { model: page.value?.mo
 const key = (provider: string, model: string) => `${provider}\u0000${model}`;
 const groups = computed(() => {
   const by = new Map<string, RoleModel[]>();
-  for (const m of models.value) {
+  for (const m of models.value.filter((row) => roleOffered(row, "image"))) {
     const name = m.provider_label ?? m.provider;
     by.set(name, [...(by.get(name) ?? []), m]);
   }
   return [...by.entries()].sort(([a], [b]) => a.localeCompare(b));
 });
 const chosen = computed(() => (page.value?.role ? key(page.value.role.provider, page.value.role.model) : ""));
-const offList = computed(() => !!page.value?.role && !models.value.some((m) => key(m.provider, m.model_id) === chosen.value));
+const offList = computed(() => !!page.value?.role && !groups.value.some(([, list]) => list.some((m) => key(m.provider, m.model_id) === chosen.value)));
+/** Image generators folded by provider; an assignment no longer offered stays visible. */
+const options = computed<ComboOption[]>(() => [
+  ...(offList.value && page.value?.role ? [{ value: chosen.value, label: `${shortModel(page.value.role.model)} · ${page.value.role.provider} (not listed)` }] : []),
+  ...groups.value.flatMap(([group, list]) => list.map((m) => {
+    const state = readinessLabel(m.role_readiness?.image);
+    return {
+      value: key(m.provider, m.model_id),
+      label: imageModelLabel(m, shortModel(m.model_id)),
+      group,
+      detail: state === "Unverified" ? "Checks when picked" : state || undefined,
+    };
+  })),
+]);
 const shortModel = (id: string) => (id.startsWith("/") ? id.split("/").filter(Boolean).slice(-3).join("/") : id);
 /** The listing's name for the route's model, else the tail of its id. */
 const routeName = computed(() => {
@@ -97,7 +112,7 @@ const routeName = computed(() => {
   return models.value.find((m) => matchesImageRoute(m, page.value ?? undefined))?.label || shortModel(id);
 });
 const cacheHint = computed(() => {
-  if (!inventoryNotice.value) return "Only Ready models can be assigned. Unassigned follows the conversation model when it can generate images.";
+  if (!inventoryNotice.value) return "Image generators on your providers and downloads. Unchecked ones are verified when picked. Unassigned follows the conversation model when it can generate images.";
   if (checking.value) return "Checking configured providers and caching capable image models…";
   if (!models.value.length) return "No image generators cached yet. Click Check models to probe configured providers.";
   const verified = models.value.filter((m) => m.image_capability_source === "verified").length;
@@ -112,15 +127,15 @@ const cacheHint = computed(() => {
     : base;
 });
 
-async function pickModel(select: HTMLSelectElement) {
-  const value = select.value;
-  select.value = chosen.value;
+async function pickModel(value: string) {
+  if (value === chosen.value) return;
   busy.value = true;
   try {
     if (!value) await unassignRole("image", props.snap.workspace.root);
     else {
       const [provider, model] = value.split("\u0000");
-      const row = models.value.find((m) => m.provider === provider && m.model_id === model);
+      const found = models.value.find((m) => m.provider === provider && m.model_id === model);
+      const row = found && await readyToAssign(found);
       if (row) await assignListedRole("image", row, props.snap.workspace.root);
     }
     await load();
@@ -129,17 +144,33 @@ async function pickModel(select: HTMLSelectElement) {
   }
 }
 
-async function verify(row: RoleModel) {
-  if (loading.value || busy.value || verifying.value || props.snap.turnRunning) return;
+/** A compatible model not yet checked on its route is verified when picked. */
+async function readyToAssign(row: RoleModel): Promise<RoleModel | null> {
+  if (roleSelectable(row, "image")) return row;
+  if (row.role_readiness?.image?.state !== "unverified") return null;
+  const result = await verify(row, true);
+  if (!result) return null;
+  if (result.state !== "ready") {
+    verificationError.value = `${modelRowName(row)} didn't pass the image check${result.detail ? `: ${result.detail}` : "."}`;
+    return null;
+  }
+  return { ...row, role_readiness: { ...row.role_readiness, image: result } };
+}
+
+async function verify(row: RoleModel, picking = false) {
+  if (loading.value || (busy.value && !picking) || verifying.value || props.snap.turnRunning) return null;
   const { workspace, engineId, sessionId } = props.snap;
   const here = () => workspace.root === props.snap.workspace.root && engineId === props.snap.engineId && sessionId === props.snap.sessionId;
   verifying.value = key(row.provider, row.model_id);
   verificationError.value = "";
   try {
     const result = await verifyModelRole('image', row, workspace.root);
-    if (result && here()) models.value = withReadiness(models.value, row, 'image', result);
+    if (!result || !here()) return null;
+    models.value = withReadiness(models.value, row, 'image', result);
+    return result;
   } catch (e) {
     if (here()) verificationError.value = readable(e);
+    return null;
   } finally {
     verifying.value = "";
   }
@@ -217,20 +248,15 @@ async function test() {
           </button>
         </div>
         <SRow label="Image model" :description="cacheHint">
-          <select class="s-select" :value="chosen" :disabled="busy || loading || !!verifying" aria-label="Image model" @change="pickModel($event.target as HTMLSelectElement)">
-            <option value="">Unassigned</option>
-            <option v-if="offList && page.role" disabled :value="chosen">{{ shortModel(page.role.model) }} · {{ page.role.provider }} (not listed)</option>
-            <optgroup v-for="[p, list] in groups" :key="p" :label="p">
-              <option v-for="m in list" :key="key(m.provider, m.model_id)" :value="key(m.provider, m.model_id)" :disabled="!roleSelectable(m, 'image')">{{ roleOptionLabel(m, 'image', imageModelLabel(m, shortModel(m.model_id))) }}</option>
-            </optgroup>
-          </select>
+          <SCombo collapsible :model-value="chosen" :options="options" empty-label="Unassigned" label="Image model"
+            :disabled="busy || loading || !!verifying" @update:model-value="pickModel" />
           <template #below-text>
             <p v-if="inventoryNotice" class="s-desc">{{ inventoryNotice }}</p>
             <p v-if="verificationError" class="s-desc bad" role="alert">{{ verificationError }}</p>
-            <details v-if="models.some(m => m.role_readiness?.image)">
+            <details v-if="groups.length">
               <summary>Image model status</summary>
-              <div v-for="m in models" :key="key(m.provider, m.model_id)" class="s-desc">
-                <strong>{{ m.label || m.model_id }}</strong> · {{ m.provider_label ?? m.provider }}
+              <div v-for="m in groups.flatMap(([, list]) => list)" :key="key(m.provider, m.model_id)" class="s-desc">
+                <strong :title="m.model_id">{{ modelRowName(m) }}</strong> · {{ m.provider_label ?? m.provider }}
                 <ModelReadiness :model="m" role="image" :disabled="loading || busy || !!verifying || snap.turnRunning"
                   :verifying="verifying === key(m.provider, m.model_id)" @verify="verify(m)" />
               </div>

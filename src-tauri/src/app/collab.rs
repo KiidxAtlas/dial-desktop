@@ -4,6 +4,7 @@ use super::{Command, Inner, Model, PREVIEW_NOTICE, Shared, Tab, Tabs, launcher};
 use serde::{Deserialize, Serialize};
 use dial_collab::mind::{Board, Mind, SELF_STEPS};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -59,14 +60,9 @@ fn greeting(returning: bool, hour: u32) -> String {
 }
 
 /// What Collab did or still needs since the user last looked, in one or two plain sentences.
-fn news(unread: &[String], board: &Board) -> Option<String> {
+fn news(board: &Board) -> Option<String> {
     let mut parts = Vec::new();
-    match unread {
-        [] => {}
-        [_] => parts.push("Got something back while you were gone. Want the gist?".to_owned()),
-        _ => parts.push("Got a few things back while you were gone. Want the rundown?".to_owned()),
-    }
-    if unread.is_empty() && board.tasks.iter().any(|task| task.state == "running") {
+    if board.tasks.iter().any(|task| task.state == "running") {
         parts.push("Still digging on something in the background.".to_owned());
     }
     match board.proposals.len() {
@@ -101,24 +97,14 @@ fn opening_greeting(shared: &Shared, root: &str) -> (String, bool) {
     });
     let Some(chat) = chat else { return (greeting(false, local_hour()), voice_active) };
     let returning = chat.session.is_some();
-    let unread: Vec<String> = chat
-        .mind()
-        .and_then(|mind| mind.unread().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|finding| !finding.failed)
-        .map(|finding| finding.goal)
-        .collect();
-    let board = chat.board();
-    let text = match news(&unread, &board) {
+    let text = match news(&chat.board()) {
         Some(news) => format!("Hey! {news}"),
         None => greeting(returning, local_hour()),
     };
     (text, voice_active)
 }
 
-/// The companion is showing, so finished research can be brought straight to the user. Wake the
-/// loop now and then so the board stays current while nobody types.
+/// Keep the board current while the companion is visible, even when nobody types.
 fn companion_opened(app: &AppHandle, root: &str) {
     let shared = app.state::<Shared>();
     let generation = {
@@ -215,12 +201,15 @@ pub(super) struct Chat {
     delegations: Vec<DelegatedRunner>,
     /// The check-in a wake-up is already scheduled for.
     wake_for: Option<u64>,
+    /// Sessions Collab started for itself: research workers, delegated work and earlier Collab
+    /// chats. Everything Collab does stays inside the Collab chat, so these never list as chats.
+    owned: BTreeSet<String>,
 }
 
 type DelegationUpdate = (i64, Option<String>, Option<(String, Option<String>)>, bool);
 
-/// A real Dial session Collab spun up for concrete work. Uses the user's normal approvals and
-/// shows up in the Sessions sidebar so they can jump in or steer it anytime.
+/// A real Dial session Collab spun up for concrete work. Uses the user's normal approvals; it is
+/// reached from the Collab chat's strip, not listed among the user's chats.
 struct DelegatedRunner {
     tab: u64,
     delegation_id: i64,
@@ -325,16 +314,16 @@ impl Chat {
 
     /// Give a conversation turn Collab's persona, how it works, everything it remembers,
     /// and a live snapshot of what is happening in Dial right now.
-    /// Returns `(told_tasks, reported_delegations)` to mark delivered once the turn is sent.
+    /// Returns delegated updates to mark reported once the turn is sent.
     pub(super) fn attach_identity(
         &mut self,
         command: &mut Command,
         supported: bool,
         live_summary: Option<String>,
-    ) -> (Vec<i64>, Vec<i64>) {
+    ) -> Vec<i64> {
         use crate::engine::{IdentityContext, IdentityDocRef};
         if !supported {
-            return (vec![], vec![]);
+            return vec![];
         }
         let mut briefing = self
             .mind()
@@ -349,7 +338,7 @@ impl Chat {
             Command::Send { identity_context, .. }
             | Command::Retry { identity_context, .. }
             | Command::LiveListen { identity_context, .. } => identity_context,
-            _ => return (vec![], vec![]),
+            _ => return vec![],
         };
         *slot = Some(IdentityContext {
             id: "collab".into(),
@@ -365,17 +354,12 @@ impl Chat {
                 .map(|(title, content)| IdentityDocRef { title, topic: None, content, cache_path: None })
                 .collect(),
         });
-        (briefing.told_tasks, briefing.reported_delegations)
+        briefing.reported_delegations
     }
 
-    pub(super) fn mark_delivered(&mut self, told_tasks: &[i64], reported_delegations: &[i64]) {
-        if let Some(mind) = self.mind() {
-            if !told_tasks.is_empty() {
-                let _ = mind.mark_told(told_tasks);
-            }
-            if !reported_delegations.is_empty() {
-                let _ = mind.mark_delegations_reported(reported_delegations);
-            }
+    pub(super) fn mark_delivered(&mut self, reported_delegations: &[i64]) {
+        if !reported_delegations.is_empty() && let Some(mind) = self.mind() {
+            let _ = mind.mark_delegations_reported(reported_delegations);
         }
     }
 
@@ -435,7 +419,9 @@ impl Chat {
     /// next promised check-in.
     fn drive_research(&mut self, tabs: &mut Tabs, host: &Host) {
         if let Some(worker) = &mut self.worker {
-            let outcome = match tabs.position(|tab| tab.id == worker.tab).and_then(|index| tabs.get_mut(index)) {
+            let tab = tabs.position(|tab| tab.id == worker.tab).and_then(|index| tabs.get_mut(index));
+            let seen = tab.as_ref().and_then(|tab| tab.session()).map(str::to_owned);
+            let outcome = match tab {
                 None => Some(Err("the research worker closed before it finished".to_owned())),
                 Some(tab) if host.allow_work || worker.stage == Stage::Running => step_worker(worker, tab),
                 Some(_) => None,
@@ -446,6 +432,9 @@ impl Chat {
                 if let Some(mind) = self.mind() {
                     let _ = mind.finish_task(task, outcome.as_deref().map_err(String::as_str), now());
                 }
+            }
+            if let Some(id) = seen {
+                self.own(&id);
             }
         }
         if host.allow_work && self.worker.is_none() {
@@ -474,7 +463,9 @@ impl Chat {
         }
         let Some(mind) = self.mind() else { return };
         let Some(task) = mind.start_task().ok().flatten() else { return };
-        let context = mind.worker_briefing().unwrap_or_default();
+        let context = mind.worker_briefing().unwrap_or_else(|_| {
+            "Saved context was unavailable. Do not claim to have audited it.\n\n".into()
+        });
         let Some(engine) = (host.spawn)() else {
             let _ = mind.requeue(task.id);
             return;
@@ -556,6 +547,10 @@ impl Chat {
         }
         let mut finished_ids = Vec::new();
         let ts = now();
+        let bound: Vec<String> = updates.iter().filter_map(|update| update.1.clone()).collect();
+        for id in &bound {
+            self.own(id);
+        }
         if let Some(mind) = self.mind() {
             for (id, sid, state_update, done) in updates {
                 if let Some(sid) = sid {
@@ -606,7 +601,7 @@ impl Chat {
             notes: board.notes,
             leads: board.leads,
             proposals: board.proposals,
-            unread: board.unread,
+            findings: board.findings,
             check_in_at: board.check_in_at,
             held,
             steps_left: SELF_STEPS.saturating_sub(self.self_steps),
@@ -672,7 +667,7 @@ fn final_reply(entries: &[dial_client::Entry]) -> Option<String> {
         .rev()
         .take_while(|entry| !matches!(entry, Entry::User(_)))
         .find_map(|entry| match entry {
-            Entry::Assistant(reply) if !reply.text.trim().is_empty() => Some(reply.text.clone()),
+            Entry::Assistant(reply) if !reply.abandoned && !reply.streaming && !reply.text.trim().is_empty() => Some(reply.text.clone()),
             _ => None,
         })
 }
@@ -682,6 +677,8 @@ fn final_reply(entries: &[dial_client::Entry]) -> Option<String> {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Prefs {
     pub speak_replies: bool,
+    /// The user folded the widget; it opens folded until they unfold it.
+    pub collapsed: bool,
 }
 
 fn prefs_path(dir: &Path) -> PathBuf {
@@ -719,6 +716,23 @@ fn binding_path(dir: &Path, root: &str) -> PathBuf {
         .join(format!("{:x}.json", Sha256::digest(root.as_bytes())))
 }
 
+fn owned_path(binding: &Path) -> PathBuf {
+    binding.with_extension("sessions.json")
+}
+
+fn read_owned(path: &Path) -> BTreeSet<String> {
+    fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn write_owned(path: &Path, ids: &BTreeSet<String>) -> io::Result<()> {
+    fs::create_dir_all(path.parent().expect("binding directory"))?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("binding directory"))?;
+    serde_json::to_writer(&mut file, ids)?;
+    file.flush()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn read_binding(path: &Path) -> io::Result<Option<String>> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(Into::into),
@@ -740,7 +754,35 @@ impl Chat {
     pub(super) fn load(home: Option<&Path>, root: &str) -> Self {
         let binding = launcher::app_dir(home).map(|dir| binding_path(&dir, root));
         let session = binding.as_deref().and_then(|path| read_binding(path).ok().flatten());
-        Self { restored: session.is_some(), session, binding, ..Self::default() }
+        let owned = binding.as_deref().map(|path| read_owned(&owned_path(path))).unwrap_or_default();
+        Self { restored: session.is_some(), session, binding, owned, ..Self::default() }
+    }
+
+    /// Remember a session Collab started for itself so it stays out of the chat list.
+    fn own(&mut self, id: &str) {
+        if !self.owned.insert(id.to_owned()) {
+            return;
+        }
+        if let Some(path) = &self.binding {
+            let _ = write_owned(&owned_path(path), &self.owned);
+        }
+    }
+
+    /// Every session that belongs inside the Collab chat rather than the chat list.
+    pub(super) fn hidden_sessions(&self) -> Vec<String> {
+        let delegated = self.shown_mind.iter()
+            .flat_map(|mind| &mind.delegations)
+            .filter_map(|delegation| delegation.session_id.clone());
+        let mut ids: BTreeSet<String> = self.owned.iter().cloned().chain(delegated).collect();
+        ids.extend(self.session.clone());
+        ids.into_iter().collect()
+    }
+
+    /// Tabs working for Collab in the background: their news is Collab's to report.
+    pub(super) fn background_tabs(&self) -> Vec<u64> {
+        self.worker.iter().map(|worker| worker.tab)
+            .chain(self.delegations.iter().map(|delegation| delegation.tab))
+            .collect()
     }
 
     fn reserve(&mut self, home: Option<&Path>, root: &str) -> Result<(), String> {
@@ -781,8 +823,8 @@ pub(super) fn collab_open_chat(
     route(&shared, &workspace_root, Request::Open)
 }
 
-/// Leave the current Collab chat in Sessions as an ordinary chat and start the next message in
-/// a fresh one. The old journal is not deleted.
+/// Start the next message in a fresh Collab chat. The old journal is kept but, like everything
+/// Collab ran, stays out of the chat list.
 #[tauri::command]
 pub(super) fn collab_reset(
     app: AppHandle,
@@ -831,8 +873,12 @@ fn reset(app: &AppHandle, shared: &Shared, root: &str) -> Result<(), String> {
         delegations: previous.delegations,
         companion_open: previous.companion_open,
         companion_generation: previous.companion_generation,
+        owned: previous.owned,
         ..Chat::default()
     };
+    if let Some(old) = previous.session {
+        chat.own(&old);
+    }
     drop(inner);
     shared.poke();
     deliver(app, Some((root.to_owned(), Update { clear: true, ..Update::default() })));
@@ -905,49 +951,45 @@ pub(super) fn is_active(inner: &Inner) -> bool {
 }
 
 /// If the active tab is the project's Collab chat, attach Collab's context, persona, memory,
-/// and live session awareness to `commands`. Returns `(told_tasks, reported_delegations)` to
-/// pass to [`mark_active_delivered`] once the commands are queued.
+/// and live session awareness to `commands`. Returns delegated updates to mark once queued.
 pub(super) fn prepare_active_commands(
     inner: &mut Inner,
     commands: &mut [Command],
     user_spoke: bool,
-) -> (Vec<i64>, Vec<i64>) {
+) -> Vec<i64> {
     let Some(root) = inner.sessions.workspace().map(|w| w.root.clone()) else {
-        return (vec![], vec![]);
+        return vec![];
     };
     let client_supported = inner.sessions.tabs().active().model.client_context_supported;
     let identity_supported = inner.sessions.tabs().active().model.identity_context_supported;
     let Inner { sessions, collab_chats, .. } = inner;
     let tabs = sessions.tabs_mut();
     let Some(chat) = collab_chats.get_mut(&root) else {
-        return (vec![], vec![]);
+        return vec![];
     };
     if !chat.matches(tabs.active()) {
-        return (vec![], vec![]);
+        return vec![];
     }
     if user_spoke {
         chat.user_spoke();
     }
     let live_summary = chat.live_sessions_summary(tabs);
-    let mut told = Vec::new();
     let mut reported = Vec::new();
     for command in commands {
         attach_context(command, client_supported);
-        let (t, r) = chat.attach_identity(command, identity_supported, live_summary.clone());
-        told.extend(t);
-        reported.extend(r);
+        reported.extend(chat.attach_identity(command, identity_supported, live_summary.clone()));
     }
-    (told, reported)
+    reported
 }
 
-pub(super) fn mark_active_delivered(inner: &mut Inner, told: &[i64], reported: &[i64]) {
-    if told.is_empty() && reported.is_empty() {
+pub(super) fn mark_active_delivered(inner: &mut Inner, reported: &[i64]) {
+    if reported.is_empty() {
         return;
     }
     if let Some(root) = inner.sessions.workspace().map(|w| w.root.clone())
         && let Some(chat) = inner.collab_chats.get_mut(&root)
     {
-        chat.mark_delivered(told, reported);
+        chat.mark_delivered(reported);
     }
 }
 
@@ -1145,9 +1187,7 @@ fn start_research_topic(shared: &Shared, root: &str, topic: Option<String>) -> R
     }
     inner.sessions.allow_work()?;
     let home = shared.home.as_deref().map(Path::new);
-    let Inner { sessions, collab_chats, .. } = &mut *inner;
-    let tabs = sessions.tabs_mut();
-    let chat = collab_chats.entry(root.into()).or_default();
+    let chat = inner.collab_chats.entry(root.into()).or_default();
     if chat.binding.is_none() {
         chat.binding = launcher::app_dir(home).map(|dir| binding_path(&dir, root));
     }
@@ -1158,30 +1198,6 @@ fn start_research_topic(shared: &Shared, root: &str, topic: Option<String>) -> R
             .map_err(|error| error.to_string())?;
     }
     chat.self_steps = 0;
-    // Keep a background Collab chat tab ready so completed research can report back and update memory.
-    if chat.pending.is_none()
-        && tabs.position(|tab| chat.matches(tab)).is_none()
-    {
-        let can_open = if chat.session.is_none() {
-            chat.reserve(home, root).is_ok()
-        } else {
-            true
-        };
-        let routable = chat.session.as_deref().is_none_or(|id| {
-            !matches!(
-                tabs.route_resume(id),
-                crate::tabs::Route::Closing | crate::tabs::Route::Elsewhere
-            )
-        });
-        if can_open && routable && let Some(engine) = shared.spawn(Path::new(root)) {
-            let mut tab = Tab::new(Model::starting(), Some(engine));
-            if let Some(id) = &chat.session {
-                let _ = tab.enqueue(Command::Resume(id.clone()));
-            }
-            chat.tab = tab.id;
-            tabs.add_background(tab);
-        }
-    }
     drop(inner);
     shared.poke();
     Ok(())
@@ -1267,9 +1283,9 @@ fn route_with_browser(
                     *client_context = super::build_client_context(false, ui_focus, browser);
                 }
                 attach_context(&mut prompt, tab.model.client_context_supported);
-                let (told, reported) = chat.attach_identity(&mut prompt, tab.model.identity_context_supported, live_summary);
+                let reported = chat.attach_identity(&mut prompt, tab.model.identity_context_supported, live_summary);
                 tab.enqueue(prompt)?;
-                chat.mark_delivered(&told, &reported);
+                chat.mark_delivered(&reported);
             }
             Request::Voice => {
                 if chat.pending.is_some() {
@@ -1285,8 +1301,9 @@ fn route_with_browser(
                 chat.speech.request(text);
             }
             Request::Model(provider, model_id) => {
+                let label = session::model_label(tabs, &provider, &model_id);
                 let tab = tabs.get_mut(index).ok_or("Collab chat closed")?;
-                chat.model.choose(tab, provider, model_id)?;
+                chat.model.choose(tab, provider, model_id, label)?;
             }
         }
     } else {
@@ -1334,7 +1351,8 @@ fn route_with_browser(
                 tabs.add_background(tab);
             }
             Request::Model(provider, model_id) => {
-                chat.model.request(provider, model_id);
+                let label = session::model_label(tabs, &provider, &model_id);
+                chat.model.request(provider, model_id, label);
                 tabs.add_background(tab);
             }
         }
@@ -1360,8 +1378,7 @@ impl Chat {
             || self.creation.is_some()
             || self.voice.retains_tab()
             || self.speech.retains_tab()
-            || self.model.retains_tab()
-            || self.worker.is_some();
+            || self.model.retains_tab();
         retain
             .then_some(self.tab)
             .into_iter()
@@ -1414,17 +1431,14 @@ impl Chat {
             live_now
         });
         let model = self.model.observe(tab.as_deref_mut(), ready && host.allow_work);
-        let mut delivered: Option<(Vec<i64>, Vec<i64>)> = None;
+        let mut delivered = Vec::new();
         let mut voice_state = std::mem::take(&mut self.voice);
         let voice = voice_state.observe(tab.as_deref_mut(), ready, host.allow_work, &mut |command, tab| {
             attach_context(command, tab.model.client_context_supported);
-            let pair = self.attach_identity(command, tab.model.identity_context_supported, live_summary.clone());
-            delivered = Some(pair);
+            delivered = self.attach_identity(command, tab.model.identity_context_supported, live_summary.clone());
         });
         self.voice = voice_state;
-        if let Some((told, reported)) = delivered {
-            self.mark_delivered(&told, &reported);
-        }
+        self.mark_delivered(&delivered);
         let speech_problem = self.speech.observe(tab, ready, host.allow_work, self.voice.retains_tab());
         let (reply, problem) = match reply {
             Ok(reply) => (reply, speech_problem),
@@ -1552,9 +1566,9 @@ impl Chat {
                 *client_context = None;
             }
             attach_context(&mut prompt, tab.model.client_context_supported);
-            let (told, reported) = self.attach_identity(&mut prompt, tab.model.identity_context_supported, live_summary);
+            let reported = self.attach_identity(&mut prompt, tab.model.identity_context_supported, live_summary);
             tab.enqueue(prompt)?;
-            self.mark_delivered(&told, &reported);
+            self.mark_delivered(&reported);
         } else if !restored
             && (self.companion_open || collab_on_screen)
             && tab.model.conversation.question().is_none()
@@ -1564,23 +1578,15 @@ impl Chat {
             && matches!(tab.model.approval.as_deref(), None | Some("ask" | READ_ONLY))
         {
             let unreported = self.mind().and_then(|mind| mind.unreported_delegations().ok()).unwrap_or_default();
-            let findings = self.mind().and_then(|mind| mind.unread().ok()).unwrap_or_default();
-            let auto_text = if !unreported.is_empty() {
-                Some(dial_collab::mind::delegation_report_prompt(&unreported))
-            } else if !findings.is_empty() {
-                Some(dial_collab::mind::report_prompt(&findings))
-            } else {
-                None
-            };
-            if let Some(text) = auto_text {
-                let mut prompt = text_command(text);
+            if !unreported.is_empty() {
+                let mut prompt = text_command(dial_collab::mind::delegation_report_prompt(&unreported));
                 attach_context(&mut prompt, tab.model.client_context_supported);
-                let (told, reported) = self.attach_identity(&mut prompt, tab.model.identity_context_supported, live_summary);
-                if told.is_empty() && reported.is_empty() {
+                let reported = self.attach_identity(&mut prompt, tab.model.identity_context_supported, live_summary);
+                if reported.is_empty() {
                     return Ok(reply);
                 }
                 tab.enqueue(prompt)?;
-                self.mark_delivered(&told, &reported);
+                self.mark_delivered(&reported);
             }
         }
         Ok(reply)
@@ -1907,12 +1913,10 @@ done
     fn greetings_are_short_and_news_is_plain() {
         assert_eq!(super::greeting(false, 9), "Morning! What are we working on?");
         assert_eq!(super::greeting(true, 14), "Hey! Good to see you.");
-        let board = dial_collab::mind::Board::default();
-        assert_eq!(super::news(&[], &board), None);
-        assert_eq!(
-            super::news(&["Compare posting rules".into()], &board).as_deref(),
-            Some("Got something back while you were gone. Want the gist?")
-        );
+        let mut board = dial_collab::mind::Board::default();
+        assert_eq!(super::news(&board), None);
+        board.tasks.push(dial_collab::mind::Task { id: 1, goal: "Compare posting rules".into(), state: "running".into() });
+        assert_eq!(super::news(&board).as_deref(), Some("Still digging on something in the background."));
     }
 
     #[test]
@@ -1960,6 +1964,39 @@ done
         chat.record_plan("watching\n```collab\n{\"research\":[],\"check_in\":{\"minutes\":30,\"what\":\"replies\"}}\n```".into());
         chat.drive_research(&mut tabs, &host);
         assert!(woken.get().is_some());
+    }
+
+    #[test]
+    fn settled_worker_publishes_a_result_without_a_conversation_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat { binding: Some(dir.path().join("project.json")), ..Chat::default() };
+        let id = chat.mind().unwrap().queue_research(Some("session recovery"), 1).unwrap().id;
+        assert_eq!(chat.mind().unwrap().start_task().unwrap().unwrap().id, id);
+
+        let mut model = Model::starting();
+        model.approval = Some(super::READ_ONLY.into());
+        model.conversation.load_history(Some("worker"), &[
+            json!({"role":"user", "content":"Research session recovery"}),
+            json!({"role":"assistant", "content":"See client-contracts.md for recovery."}),
+        ]);
+        let worker_tab = Tab::new(model, None);
+        chat.worker = Some(super::Worker {
+            tab: worker_tab.id, task: id, prompt: String::new(), stage: super::Stage::Running,
+            since: std::time::Instant::now(),
+        });
+        let mut tabs = Tabs::new(Tab::new(Model::starting(), None));
+        tabs.add_background(worker_tab);
+        let host = super::Host { spawn: &|| panic!("research completion must not spawn a conversation"), wake_at: &|_| {}, allow_work: true };
+        let update = chat.observe(&mut tabs, &host).unwrap().unwrap();
+        assert!(update.reply.is_none());
+        assert!(chat.worker.is_none());
+        let mind = update.mind.unwrap();
+        assert!(mind.tasks.is_empty());
+        assert_eq!(mind.findings.len(), 1);
+        assert_eq!(mind.findings[0].id, id);
+        assert_eq!(mind.findings[0].result, "See client-contracts.md for recovery.");
+        assert!(!mind.findings[0].failed);
+        assert!(chat.observe(&mut tabs, &host).unwrap().is_none());
     }
 
     #[test]
@@ -2079,10 +2116,13 @@ done
     fn companion_preferences_round_trip_and_default_off() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(load_prefs(Some(home.path())), Prefs::default());
-        save_prefs(Some(home.path()), Prefs { speak_replies: true }).unwrap();
+        save_prefs(Some(home.path()), Prefs { speak_replies: true, collapsed: false }).unwrap();
         assert!(load_prefs(Some(home.path())).speak_replies);
-        save_prefs(Some(home.path()), Prefs { speak_replies: false }).unwrap();
-        assert!(!load_prefs(Some(home.path())).speak_replies);
+        save_prefs(Some(home.path()), Prefs { speak_replies: false, collapsed: true }).unwrap();
+        assert_eq!(load_prefs(Some(home.path())), Prefs { speak_replies: false, collapsed: true });
+        // Preferences saved before folding was remembered still load.
+        std::fs::write(super::prefs_path(&super::launcher::app_dir(Some(home.path())).unwrap()), r#"{"speakReplies":true}"#).unwrap();
+        assert_eq!(load_prefs(Some(home.path())), Prefs { speak_replies: true, collapsed: false });
     }
 
     #[test]
@@ -2166,7 +2206,7 @@ done
         })));
         let mut tabs = Tabs::new(Tab::new(model, None));
         let mut chat = Chat { session: Some("collab".into()), ..Chat::default() };
-        chat.model.request("test".into(), "new".into());
+        chat.model.request("test".into(), "new".into(), "New".into());
         let host = super::Host { spawn: &|| None, wake_at: &|_| {}, allow_work: false };
         chat.observe(&mut tabs, &host).unwrap();
         assert!(chat.model.retains_tab());
@@ -2175,6 +2215,46 @@ done
         chat.observe(&mut tabs, &super::Host { allow_work: true, ..host }).unwrap();
         assert!(!chat.model.retains_tab());
         assert_eq!(tabs.active().model.toast.as_deref(), Some("Collab could not switch models: Dial is not connected"));
+    }
+
+    #[test]
+    fn a_collab_model_pick_shows_at_once_and_keeps_its_tab_until_reported() {
+        let mut tabs = Tabs::new(Tab::new(Model::starting(), None));
+        let mut chat = Chat { session: Some("collab".into()), ..Chat::default() };
+        chat.tab = tabs.active().id;
+        // The chat is not ready yet: the pick waits, but the chip already names it.
+        chat.model.request("mlx".into(), "/m/models--org--name/snapshots/a".into(), "org/name".into());
+        let host = super::Host { spawn: &|| None, wake_at: &|_| {}, allow_work: false };
+        let update = chat.observe(&mut tabs, &host).unwrap().unwrap();
+        assert_eq!(update.model, Some(Some("org/name".into())));
+        assert!(chat.model.retains_tab());
+        // The chat reports the new model: from then on its own label is shown.
+        let mut session = super::session::ModelPick::default();
+        session.request("p".into(), "m".into(), "M".into());
+        let mut tab = Tab::new(Model::starting(), None);
+        assert_eq!(session.observe(Some(&mut tab), false), Some(Some("M".into())));
+        tab.model.current_model = Some(crate::model::CurrentModel { provider: "p".into(), model_id: "m".into(), ..Default::default() });
+        assert_eq!(session.observe(Some(&mut tab), false), Some(Some("m".into())));
+        assert!(session.retains_tab(), "the pick is still queued for the session");
+        // Without any chat tab, the surface keeps the last label rather than reverting.
+        assert_eq!(session.observe(None, false), None);
+    }
+
+    #[test]
+    fn sessions_collab_runs_for_itself_stay_out_of_the_chat_list_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let binding = super::binding_path(dir.path(), "/project");
+        std::fs::create_dir_all(binding.parent().unwrap()).unwrap();
+        let mut chat = Chat { binding: Some(binding.clone()), session: Some("collab".into()), ..Chat::default() };
+        chat.own("research-1");
+        chat.own("research-1");
+        chat.own("delegated-2");
+        assert_eq!(chat.hidden_sessions(), ["collab", "delegated-2", "research-1"]);
+        let saved = super::read_owned(&super::owned_path(&binding));
+        assert_eq!(saved.into_iter().collect::<Vec<_>>(), ["delegated-2", "research-1"]);
+        // A missing or damaged list hides nothing rather than failing.
+        std::fs::write(super::owned_path(&binding), b"not json").unwrap();
+        assert!(super::read_owned(&super::owned_path(&binding)).is_empty());
     }
 
     #[test]

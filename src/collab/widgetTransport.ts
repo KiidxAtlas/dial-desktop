@@ -1,3 +1,5 @@
+import type { CollabFinding } from '../types';
+
 export type Approval = { id: string; tool: string; summary: string };
 /** A question Collab asked. `answerable` ones are answered right in the companion. */
 export type Question = { id: string; text: string; options: string[]; answerable: boolean };
@@ -24,7 +26,7 @@ export type Mind = {
   notes?: Note[];
   leads: Lead[];
   proposals: Proposal[];
-  unread: number;
+  findings: CollabFinding[];
   checkInAt: number | null;
   held: boolean;
   stepsLeft: number;
@@ -65,7 +67,8 @@ export type Transport = {
   subscribe: (update: (view: View) => void) => Promise<() => void>;
   /** `images` are supported raster image bytes in base64 without a data: prefix. */
   send: (generation: number, text: string, images?: string[]) => Promise<void>;
-  expand: (generation: number, expanded: boolean) => Promise<void>;
+  /** `remember` saves the folded state for the next time the widget opens. */
+  expand: (generation: number, expanded: boolean, remember?: boolean) => Promise<void>;
   drag: (generation: number) => Promise<void>;
   abort: (generation: number) => Promise<void>;
   approve: (generation: number, approvalId: string, decision: 'allow' | 'deny') => Promise<void>;
@@ -110,6 +113,7 @@ export function statusLine(view: View, local: string): string {
 export function asideLine(mind: Mind | null | undefined): string {
   if (!mind) return '';
   const running = mind.tasks.find((task) => task.state === 'running');
+  const queued = mind.tasks.find((task) => task.state === 'queued');
   const delegations = mind.delegations ?? [];
   const blocked = delegations.find((d) => d.state === 'needs_approval' || d.state === 'needs_answer');
   const working = delegations.find((d) => d.state === 'running' || d.state === 'queued');
@@ -118,7 +122,8 @@ export function asideLine(mind: Mind | null | undefined): string {
     blocked ? `${blocked.state === 'needs_approval' ? 'needs your ok' : 'waiting on you'}: ${blocked.goal}` : '',
     working ? `working on: ${working.goal}` : '',
     running ? `researching: ${running.goal}` : '',
-    !running && mind.held && mind.tasks.length ? 'paused' : '',
+    !running && queued ? (mind.held ? 'research paused' : mind.stepsLeft === 0 ? 'research waiting to resume' : `queued: ${queued.goal}`) : '',
+    !running && !queued && mind.findings?.length ? `${mind.findings.length} research ${mind.findings.length === 1 ? 'result' : 'results'}` : '',
     waiting ? `${waiting === 1 ? 'one thing' : `${waiting} things`} waiting on your ok` : '',
   ].filter(Boolean);
   return parts.join(' · ');

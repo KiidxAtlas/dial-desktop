@@ -1,23 +1,22 @@
-//! Instant session previews: the saved conversation of a session shown while its engine opens it.
+//! Read-only previews of recent messages, independent of the live engine opening a session.
 //!
-//! Opening a session waits for an engine to `resume` it and replay its history. Meanwhile the
-//! window shows the last copy Desktop kept on this computer, or on a miss the copy the running
-//! engine reads with `session_messages`. The preview is read-only: the snapshot stays
-//! `history_loading` until the engine has recovered the live conversation.
-//!
-//! Copies live in Desktop's private folder, one file per session under a folder per project,
-//! and hold the engine's message records as JSON. They are bounded in size and count and are
-//! removed when the session is deleted permanently.
+//! Keep a bounded suffix on disk and reuse recently prepared models in memory. The engine's
+//! authoritative recovery still replaces the preview, even when the recovered chat is empty.
 
 use crate::engine::Update;
 use crate::model::Model;
 use dial_client::{Event, Message};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Larger conversations are not kept; they still preview from the running engine.
-const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 128 * 1024;
+const MAX_MESSAGE_BYTES: usize = 120 * 1024; // Leave room for the file envelope.
+const MAX_ROWS: usize = 80;
+const MAX_WARM: usize = 12;
 /// Kept copies per project; the least recently written go first.
 const MAX_FILES: usize = 200;
 
@@ -25,7 +24,7 @@ const MAX_FILES: usize = 200;
 pub struct Shown {
     pub root: String,
     pub id: String,
-    pub model: Model,
+    pub model: Arc<Model>,
 }
 
 /// Kept copies and the preview on screen.
@@ -33,22 +32,59 @@ pub struct Shown {
 pub struct Previews {
     /// `None` keeps nothing on disk (tests, or no per-user folder).
     dir: Option<PathBuf>,
+    warm: VecDeque<Shown>,
     shown: Option<Shown>,
 }
 
 impl Previews {
     pub fn new(app_dir: Option<PathBuf>) -> Self {
-        Self { dir: app_dir.map(|dir| dir.join("session-previews")), shown: None }
+        Self { dir: app_dir.map(|dir| dir.join("session-previews")), ..Self::default() }
     }
 
-    /// Show the kept copy. A hit needs no separate `session_messages` RPC before resume:
-    /// recovery will supply the authoritative rows and update the copy.
+    /// A hit needs no separate `session_messages` RPC before resume.
     pub fn begin(&mut self, root: &str, id: &str) -> bool {
-        let messages = self.load(root, id);
-        let model = preview_model(messages.as_deref().unwrap_or_default());
-        let cached = !model.conversation.entries().is_empty();
+        if let Some(index) = self.warm.iter().position(|s| s.root == root && s.id == id) {
+            let found = self.warm.remove(index).unwrap();
+            self.select(root, id, Arc::clone(&found.model));
+            self.warm.push_front(found);
+        } else if let Some(messages) = self.load(root, id) {
+            let model = Arc::new(preview_model(&recent_messages(&messages)));
+            self.select(root, id, Arc::clone(&model));
+            self.remember(root, id, model);
+        } else {
+            self.select(root, id, Arc::new(Model::default()));
+        }
+        self.shown.as_ref().is_some_and(|s| !s.model.conversation.entries().is_empty())
+    }
+
+    /// Start previewing `id` for `root`, requesting recent messages from `tab` on a cache miss.
+    pub fn begin_for_tab(&mut self, root: &str, tab: &crate::tabs::Tab, id: &str) {
+        if !self.begin(root, id)
+            && tab.model.session_messages_supported
+            && matches!(tab.model.connection(), crate::model::Connection::Live { .. })
+            && let Some(engine) = &tab.engine
+        {
+            engine.send(crate::engine::Command::SessionMessages(id.to_owned()));
+        }
+    }
+
+    /// Keep (and show, when it is opening) each saved conversation the project's engines read.
+    pub fn ingest_reads(&mut self, root: &str, tabs: &mut crate::tabs::Tabs) {
+        for tab in tabs.iter_mut() {
+            for (id, messages) in std::mem::take(&mut tab.model.read_sessions) {
+                self.update(root, &id, &messages);
+            }
+        }
+    }
+
+    fn select(&mut self, root: &str, id: &str, model: Arc<Model>) {
         self.shown = Some(Shown { root: root.to_owned(), id: id.to_owned(), model });
-        cached
+    }
+
+    fn remember(&mut self, root: &str, id: &str, model: Arc<Model>) {
+        self.warm.retain(|s| s.root != root || s.id != id);
+        self.warm.push_front(Shown { root: root.to_owned(), id: id.to_owned(), model });
+        self.warm.truncate(MAX_WARM);
     }
 
     /// The engine read session `id`: keep the copy and show it if that session is being opened.
@@ -56,10 +92,13 @@ impl Previews {
         if crate::model::has_compaction_truncation(messages) {
             return;
         }
-        self.save(root, id, messages);
-        if let Some(shown) = self.shown.as_mut().filter(|s| s.root == root && s.id == id) {
-            shown.model = preview_model(messages);
+        let messages = recent_messages(messages);
+        self.save(root, id, &messages);
+        let model = Arc::new(preview_model(&messages));
+        if self.shown.as_ref().is_some_and(|s| s.root == root && s.id == id) {
+            self.select(root, id, Arc::clone(&model));
         }
+        self.remember(root, id, model);
     }
 
     /// The preview for session `id` of `root` while it is being opened; `None` clears any other.
@@ -72,6 +111,7 @@ impl Previews {
 
     /// Remove the kept copies of sessions deleted permanently.
     pub fn forget(&mut self, root: &str, ids: &[String]) {
+        self.warm.retain(|s| s.root != root || !ids.contains(&s.id));
         for id in ids {
             if let Some(file) = self.file(root, id) {
                 let _ = fs::remove_file(file);
@@ -91,7 +131,12 @@ impl Previews {
     }
 
     fn load(&self, root: &str, id: &str) -> Option<Vec<Value>> {
-        let bytes = fs::read(self.file(root, id)?).ok()?;
+        let mut bytes = Vec::new();
+        fs::File::open(self.file(root, id)?).ok()?.take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes).ok()?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return None;
+        }
         #[derive(serde::Deserialize)]
         struct Saved { root: String, session_id: String, messages: Vec<Value> }
         let saved: Saved = serde_json::from_slice(&bytes).ok()?;
@@ -100,9 +145,11 @@ impl Previews {
             .filter(|messages| !crate::model::has_compaction_truncation(messages))
     }
 
-    fn save(&self, root: &str, id: &str, messages: &[Value]) {
+    fn save(&self, root: &str, id: &str, messages: &[&Value]) {
         let Some(file) = self.file(root, id) else { return };
-        let Ok(bytes) = serde_json::to_vec(&json!({"root": root, "session_id": id, "messages": messages})) else { return };
+        #[derive(serde::Serialize)]
+        struct Saved<'a> { root: &'a str, session_id: &'a str, messages: &'a [&'a Value] }
+        let Ok(bytes) = serde_json::to_vec(&Saved { root, session_id: id, messages }) else { return };
         if bytes.len() > MAX_FILE_BYTES {
             let _ = fs::remove_file(&file);
             return;
@@ -119,11 +166,36 @@ impl Previews {
     }
 }
 
+/// Select recent records without serializing an unbounded tool result or the whole chat.
+fn recent_messages(messages: &[Value]) -> Vec<&Value> {
+    struct Budget(usize);
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| io::Error::other("preview budget"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let mut rows = Vec::new();
+    let mut remaining = MAX_MESSAGE_BYTES;
+    for message in messages.iter().rev().take(MAX_ROWS) {
+        let Some(limit) = remaining.checked_sub(1) else { break };
+        let mut budget = Budget(limit);
+        if serde_json::to_writer(&mut budget, message).is_ok() {
+            remaining = budget.0;
+            rows.push(message);
+        }
+    }
+    rows.reverse();
+    rows
+}
+
 /// A scratch model holding `messages` as a resumed session's replay would.
-pub fn preview_model(messages: &[Value]) -> Model {
+pub fn preview_model(messages: &[impl std::borrow::Borrow<Value>]) -> Model {
     let mut model = Model::default();
     for message in messages {
-        model.apply(Update::Message(Message::Event(Event { kind: "replay_message".into(), body: json!({ "message": message }) })));
+        model.apply(Update::Message(Message::Event(Event { kind: "replay_message".into(), body: json!({ "message": message.borrow() }) })));
     }
     model
 }
@@ -160,7 +232,6 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

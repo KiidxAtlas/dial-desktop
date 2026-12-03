@@ -28,7 +28,8 @@ export type ChatApp = Base & (
   | { kind: 'guide'; steps: GuideStep[] }
   | { kind: 'compare'; tabs: CompareTab[] }
   | { kind: 'calculator'; inputs: CalcInput[]; outputs: CalcOutput[] }
-  | { kind: 'explore'; diagram: string; intro?: string; nodes: Record<string, ExploreNode> }
+  | { kind: 'explore'; diagram: string; intro?: string; nodes: Record<string, ExploreNode>; playback?: string[] }
+  | { kind: 'demo'; html: string }
 );
 export type ChatAppKind = ChatApp['kind'];
 
@@ -130,10 +131,18 @@ function explore(v: Record<string, unknown>) {
     const n = record(raw[key]);
     nodes[key] = { title: optText(n.title, LABEL), text: text(n.text, TEXT), ask: optText(n.ask, PROMPT) };
   }
-  return { kind: 'explore' as const, diagram, intro: optText(v.intro, TEXT), nodes };
+  const playback = v.playback === undefined ? undefined : list(v.playback, 2, 40).map(value => {
+    const id = text(value, 64);
+    return Object.hasOwn(nodes, id) ? id : fail();
+  });
+  return { kind: 'explore' as const, diagram, intro: optText(v.intro, TEXT), nodes, playback };
 }
 
-const KINDS = { screens, guide, compare, calculator, explore };
+function demo(v: Record<string, unknown>) {
+  return { kind: 'demo' as const, html: text(v.html, 12000) };
+}
+
+const KINDS = { screens, guide, compare, calculator, explore, demo };
 
 /** The card described by `source`, or `null` when it is not a valid `dial-app` block. */
 export function parseChatApp(source: string): ChatApp | null {

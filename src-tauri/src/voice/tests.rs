@@ -251,6 +251,31 @@ fn a_recording_without_speech_pauses_with_a_hint_and_adds_no_error_row() {
 }
 
 #[test]
+fn hands_free_listens_again_after_silence_once_until_requested() {
+    let mut model = connected();
+    let listen = listening(&mut model, 2);
+    respond(&mut model, listen, "live_listen", failure(None, "no speech detected in audio from cpal"));
+    let again = Command::LiveListen { client_context: None, identity_context: None };
+    assert_eq!(model.voice.listen_again(), Some(again.clone()));
+    assert!(model.voice.problem.is_none());
+    // Queued but not yet requested: no second listen.
+    assert_eq!(model.voice.listen_again(), None);
+    let listen = requested(&mut model, again, 3);
+    assert_eq!(model.voice.phase, Phase::Listening);
+    respond(&mut model, listen, "live_listen", failure(None, "no speech detected in audio from cpal"));
+    assert!(model.voice.listen_again().is_some());
+}
+
+#[test]
+fn hands_free_waits_for_the_user_after_a_setup_problem() {
+    let mut model = connected();
+    let listen = listening(&mut model, 2);
+    respond(&mut model, listen, "live_listen", failure(None, "speech recognition is disabled (set voice.stt.enabled = true)"));
+    assert_eq!(model.voice.phase, Phase::Paused);
+    assert_eq!(model.voice.listen_again(), None);
+}
+
+#[test]
 fn dictation_turned_off_says_where_to_turn_it_on() {
     let mut model = connected();
     let listen = listening(&mut model, 2);

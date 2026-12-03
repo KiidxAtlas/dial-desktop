@@ -24,6 +24,25 @@ fn a_kept_copy_shows_at_once_and_the_engine_copy_replaces_it() {
 }
 
 #[test]
+fn a_large_conversation_reopens_with_only_its_recent_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut previews = Previews::new(Some(dir.path().to_owned()));
+    let mut history = vec![json!({"role": "user", "content": "x".repeat(4 * 1024 * 1024)})];
+    history.extend((0..200).map(|i| json!({"role": "user", "content": format!("older {i}")})));
+    history.extend(messages("most recent"));
+    previews.update("/p", "s1", &history);
+
+    let mut later = Previews::new(Some(dir.path().to_owned()));
+    assert!(later.begin("/p", "s1"), "large chats should still have a disk preview");
+    let bytes = fs::read(later.file("/p", "s1").unwrap()).unwrap();
+    assert!(bytes.len() < 128 * 1024);
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    let saved = saved["messages"].as_array().unwrap();
+    assert!(saved.len() < history.len());
+    assert_eq!(saved.last(), history.last());
+}
+
+#[test]
 fn copies_stay_within_their_project_and_go_with_permanent_deletion() {
     let dir = tempfile::tempdir().unwrap();
     let mut previews = Previews::new(Some(dir.path().to_owned()));

@@ -12,6 +12,7 @@ import { isLongPrompt, withQuote } from "../quote";
 import type { OpenSnapshot } from "../types";
 import Markdown from "./Markdown.vue";
 import ToolRun from "./ToolRun.vue";
+import ReasoningDisclosure from './ReasoningDisclosure.vue';
 import EmptyState from "./EmptyState.vue";
 import Icon from "./Icon.vue";
 import { pendingSave, saveMenu } from "../savedTypes";
@@ -19,26 +20,27 @@ import WorkingIndicator from "./WorkingIndicator.vue";
 import { keepReviews, turnReviews, type Review } from "../turnReview";
 import RecordedTurns from './RecordedTurns.vue';
 import TurnSummary from "./TurnSummary.vue";
-import { keepRuns, phaseOf, toolRuns, type ToolRun as Run } from "../toolFolds";
+import { bookkeeping, keepRuns, phaseOf, toolRuns, type ToolRun as Run } from "../toolFolds";
 import { cacheHitState, formatLastInference, turnProgress } from "../turnProgress";
 import { findOccurrences, transcriptCandidates } from '../chatFind';
 import FindText from './FindText.vue';
 import { viewAttachment } from '../imageViewer';
 import { identityTurnsFor, openIdentityEditor, identities } from "../identities";
 import { identityMarks, type TurnSource } from "../identityTurns";
-import { estimatedHeight, readingOffsetChange, renderLazily, rememberScroll, savedAnchor, savedScroll, scrollKey, type ScrollAnchor } from "../chatScroll";
+import { HISTORY_BATCH, readingOffsetChange, rememberScroll, savedAnchor, savedScroll, scrollKey, type ScrollAnchor } from "../chatScroll";
 import { chatMoveProposal } from '../chatMoveProposal';
 import { moveChatToProject } from '../sessionActions';
 
 const props = defineProps<{ snap: OpenSnapshot }>();
 const recorded = ref<InstanceType<typeof RecordedTurns> | null>(null);
-// Folds/receipts depend on row kinds, tools, received messages and notices, not on the contents
-// of a streaming answer. The bridge shares unchanged rows. Reuse the grouping input instead of
-// rebuilding every run and handing every historical ToolRun new props while only the last answer grows.
+// Folds/receipts depend on row kinds, tools, received messages, notices and the notes between
+// calls, not on the contents of the answer that is streaming at the end. The bridge shares
+// unchanged rows. Reuse the grouping input instead of rebuilding every run and handing every
+// historical ToolRun new props while only the last answer grows.
 const folds = (kind: string) => kind === 'tool' || kind === 'received' || kind === 'notice';
 const grouping = computed<OpenSnapshot['entries']>((previous) => {
   const entries = props.snap.entries;
-  return previous?.length === entries.length && entries.every((e, i) => e === previous[i] || (!folds(e.kind) && e.kind === previous[i].kind)) ? previous : entries;
+  return previous?.length === entries.length && entries.every((e, i) => e === previous[i] || (!folds(e.kind) && e.kind === previous[i].kind && (e.kind !== 'assistant' || i === entries.length - 1))) ? previous : entries;
 });
 // Runs and reviews that did not change keep their objects, so a new entry redraws only its own.
 const reviews = computed<Map<number, Review[]>>((previous) => keepReviews(previous, turnReviews(grouping.value, props.snap.turnRunning, props.snap.turnFiles, props.snap.workspace.root)));
@@ -61,7 +63,7 @@ function forkAt(index: number, prompt: string) {
   const snap = props.snap;
   if (!snap.sessionId) return;
   const { occurrence, matches } = promptOccurrence(snap.entries, index);
-  void engine.forkBefore(snap.workspace.root, snap.sessionId, prompt, occurrence, matches);
+  void engine.forkBefore(snap, prompt, occurrence, matches);
 }
 function evidence(index: number, key: string) {
   pinned.value = false;
@@ -71,16 +73,12 @@ function evidence(index: number, key: string) {
 function chooseCheckpoint(path: string) {
   recorded.value?.chooseCheckpoint(path);
 }
-/** The entry being scrolled to; it always renders fully (see `renderLazily`). */
-const revealing = ref(-1);
-/**
- * Reveal a search hit/receipt in the middle, or a prompt at the top. Older entries use
- * estimated heights off screen; align the actual target again once nearby rows lay out.
- */
+const requestedStart = ref(Infinity);
+/** Bring the destination into the rendered history before aligning it. */
 let revealVersion = 0;
 function revealEntry(index: number, kind: 'row' | 'occurrence' | 'prompt' = 'row') {
   const version = ++revealVersion;
-  revealing.value = index;
+  showFrom(index);
   const align = () => {
     if (version !== revealVersion) return;
     const row = scroller.value?.querySelector<HTMLElement>(`[data-entry="${index}"]`);
@@ -180,6 +178,14 @@ function stepPrompt(step: 1 | -1) {
     ? rows.filter((row) => row.getBoundingClientRect().top < top - 4).at(-1)
     : rows.find((row) => row.getBoundingClientRect().top > top + 4);
   if (!target) {
+    if (step < 0) {
+      for (let i = firstEntry.value - 1; i >= 0; i--) {
+        if (props.snap.entries[i].kind !== 'user') continue;
+        pinned.value = false;
+        revealEntry(i, 'prompt');
+        break;
+      }
+    }
     if (step > 0) jumpToEnd();
     return;
   }
@@ -190,7 +196,7 @@ function stepPrompt(step: 1 | -1) {
   target.classList.add("flash");
 }
 
-// ── Quoting into the prompt box ──
+// ── Quoting into the prompt box, or saving the selection to a type ──
 function quote(text: string) {
   const draft = draftFor(props.snap);
   draft.text = withQuote(draft.text, text);
@@ -198,7 +204,14 @@ function quote(text: string) {
   selection.value = null;
   focusComposer();
 }
-/** Selected conversation text, with where to show its "Quote" button (window coordinates). */
+/** Offer the selected text to a type, as the Save under an answer does for the whole answer. */
+function saveSelection(event: MouseEvent, text: string) {
+  // At the pointer: the selection's buttons go away once the menu is open.
+  saveMenu(event, pendingSave(text, [], props.snap.workspace.root, props.snap.sessionId));
+  window.getSelection()?.removeAllRanges();
+  selection.value = null;
+}
+/** Selected conversation text, with where to show its Quote and Save buttons (window coordinates). */
 const selection = ref<{ text: string; x: number; y: number } | null>(null);
 function onSelect() {
   // After the click lands, so a click that clears the selection hides the button.
@@ -289,7 +302,10 @@ function onWheel(event: WheelEvent) {
   revealVersion++; // A pending second centering pass must yield to the reader.
   const inner = event.target instanceof Element && event.target.closest<HTMLElement>('.code-viewport, .search-block pre');
   if (inner && inner.scrollTop > 0 && event.deltaY < 0) return;
-  if (event.deltaY < 0 && (scroller.value?.scrollTop ?? 0) > 0) pinned.value = false;
+  if (event.deltaY < 0 && (scroller.value?.scrollTop ?? 0) > 0) {
+    pinned.value = false;
+    stopFollowing();
+  }
 }
 function onScrollKey(event: KeyboardEvent) {
   if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) revealVersion++;
@@ -312,29 +328,65 @@ const unseen = computed(() => {
   if (pinned.value) return 0;
   return props.snap.entries.slice(seen.value).filter((e) => e.kind === "assistant" && e.text.trim() && !e.streaming).length;
 });
-watch(pinned, (now) => { if (!now) seen.value = Math.min(seen.value || props.snap.entries.length, props.snap.entries.length); });
+watch(pinned, (now) => {
+  if (now) return;
+  seen.value = Math.min(seen.value || props.snap.entries.length, props.snap.entries.length);
+  if (props.snap.entries.length) showFrom(firstEntry.value);
+});
 
-/** Keep following the end when content grows or the view shrinks without new entries
- * (images and highlighting finishing, an approval card opening below). */
-let resizeObserver: ResizeObserver | null = null;
-watch(scroller, (el) => {
-  resizeObserver?.disconnect();
-  resizeObserver = null;
+/** Follow actual layout growth, not each token. Retarget the same glide when several lines,
+ * images or cards arrive together, so streaming never queues up scroll animations. */
+let followFrame = 0;
+let followTarget = 0;
+let followTime = 0;
+const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+function stopFollowing() {
+  cancelAnimationFrame(followFrame);
+  followFrame = 0;
+}
+function setScrollTop(el: HTMLElement, top: number) {
+  el.scrollTop = top;
+  lastTop = el.scrollTop;
+}
+function followEnd(el: HTMLElement, immediate = false) {
+  followTarget = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (immediate || reducedMotion()) {
+    stopFollowing();
+    setScrollTop(el, followTarget);
+    return;
+  }
+  if (followFrame || Math.abs(followTarget - el.scrollTop) <= 1) return;
+  followTime = performance.now();
+  function step(now: number) {
+    followFrame = 0;
+    if (scroller.value !== el || !pinned.value || matches.value.length) return;
+    const from = el.scrollTop;
+    const delta = followTarget - from;
+    const elapsed = Math.max(1, now - followTime);
+    followTime = now;
+    if (Math.abs(delta) <= 1 || reducedMotion()) setScrollTop(el, followTarget);
+    else {
+      // Advance at least a pixel (some webviews round scrollTop writes to integers).
+      setScrollTop(el, from + Math.sign(delta) * Math.max(1, Math.abs(delta) * -Math.expm1(-elapsed / 45)));
+      followFrame = requestAnimationFrame(step);
+    }
+  }
+  followFrame = requestAnimationFrame(step);
+}
+watch(scroller, (el, _, onCleanup) => {
   if (!el) return;
-  resizeObserver = new ResizeObserver(() => {
+  if (pinned.value && !matches.value.length) followEnd(el, true);
+  const observer = new ResizeObserver(() => {
     if (restoreTop !== null) return applyRestore();
-    if (pinned.value && !matches.value.length) el.scrollTop = el.scrollHeight;
+    if (pinned.value && !matches.value.length) followEnd(el);
   });
-  resizeObserver.observe(el);
-  if (el.firstElementChild) resizeObserver.observe(el.firstElementChild);
-}, { flush: "post" });
-onBeforeUnmount(() => resizeObserver?.disconnect());
+  observer.observe(el);
+  if (el.firstElementChild) observer.observe(el.firstElementChild);
+  onCleanup(() => { observer.disconnect(); stopFollowing(); });
+}, { flush: 'post' });
 
-/**
- * Older entries skip rendering off screen and start at an estimated height (`renderLazily`), so
- * one above the view can change height when it first comes near. Where the web view does not keep
- * the reader's place by itself (`overflow-anchor`), shift the scroll by the change.
- */
+/** Keep the reader's place when already-rendered rows resize (e.g. an image loads)
+ * on webviews without native scroll anchoring. */
 const nativeAnchoring = typeof CSS !== "undefined" && CSS.supports("overflow-anchor", "auto");
 const heights = new WeakMap<Element, number>();
 let lazyObserver: ResizeObserver | null = null;
@@ -388,7 +440,7 @@ function jumpToEnd() {
   const el = scroller.value;
   if (!el) return;
   pinned.value = true;
-  el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  followEnd(el);
 }
 
 /** Index of the last entry that matches, or -1. */
@@ -410,9 +462,10 @@ function editMarked(id: string) {
   if (identities.list.some((item) => item.id === id)) void openIdentityEditor(id);
   else showToast("That Identity was deleted");
 }
-const undoable = computed(() => props.snap.connection.state === "live" && canUndo(props.snap));
+const liveTranscript = computed(() => !props.snap.historyLoading && props.snap.connection.state === 'live');
+const undoable = computed(() => liveTranscript.value && canUndo(props.snap));
 /** The last turn failed: its error row offers to send the prompt again. */
-const lastError = computed(() => (canRetry(props.snap) ? lastIndex((e) => e.kind === "error") : -1));
+const lastError = computed(() => (liveTranscript.value && canRetry(props.snap) ? lastIndex((e) => e.kind === "error") : -1));
 /** The latest finished answer keeps its actions in view; earlier ones show them on hover. */
 const lastAnswer = computed(() =>
   props.snap.turnRunning ? -1 : lastIndex((e) => e.kind === "assistant" && !!e.text.trim()),
@@ -420,7 +473,7 @@ const lastAnswer = computed(() =>
 const proposedMove = computed(() => {
   const index = lastAnswer.value;
   const entry = props.snap.entries[index];
-  if (index < lastUser.value || entry?.kind !== 'assistant' || entry.streaming || entry.abandoned || props.snap.connection.state !== 'live') return null;
+  if (!liveTranscript.value || index < lastUser.value || entry?.kind !== 'assistant' || entry.streaming || entry.abandoned) return null;
   const proposal = chatMoveProposal(entry.text);
   if (!proposal) return null;
   const sessions = props.snap.sessions;
@@ -459,30 +512,28 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let restoreTop = transcriptHit.value ? null : savedScroll(positionKey.value);
 let restoreAnchor = restoreTop === null ? null : savedAnchor(positionKey.value);
 if (restoreTop !== null) pinned.value = false;
-function savePosition(key: string | null) {
+function savePosition(key: string | null, loading = props.snap.historyLoading) {
   // Flushed on session change, trailing scroll, unmount and window close.
   clearTimeout(saveTimer);
   const el = scroller.value;
-  // Don't replace a valid anchor with measurements from a hidden view or a partial restore.
-  if (!key || !el?.clientHeight || restoreTop !== null) return;
+  // Preview indices start at zero, not at their positions in the full transcript.
+  if (!key || !el?.clientHeight || restoreTop !== null || loading) return;
   rememberScroll(key, el.scrollTop, pinned.value, pinned.value ? null : topAnchor(el));
 }
 function saveReadingPosition() { savePosition(positionKey.value); }
 function applyRestore() {
   const el = scroller.value;
-  if (restoreTop === null || !el?.clientHeight || !props.snap.entries.length) return;
+  if (restoreTop === null || !el?.clientHeight || !props.snap.entries.length || props.snap.historyLoading) return;
   el.scrollTop = restoreTop;
   lastTop = el.scrollTop;
   restoreTop = null;
-  // Entries above may be drawn at an estimated height, so the pixel offset alone can land
-  // elsewhere: put the entry that was at the top back there, again once heights settle.
+  // The entry anchor survives changes to the rendered window and row heights.
   const anchor = restoreAnchor;
   restoreAnchor = null;
   if (anchor && placeAnchor(el, anchor)) {
     const key = positionKey.value, version = revealVersion;
     requestAnimationFrame(() => requestAnimationFrame(() => {
-      // Lazy layout may itself have changed scrollTop. Only intervening navigation or user
-      // input cancels the correction, not the browser's own scroll anchoring.
+      // Only intervening navigation or user input cancels the correction.
       if (!pinned.value && key === positionKey.value && version === revealVersion && scroller.value === el) placeAnchor(el, anchor);
     }));
   }
@@ -490,61 +541,54 @@ function applyRestore() {
 
 // The ResizeObserver follows actual content growth (including image loads). Reading scrollHeight
 // after each token flushes layout even when the current line hasn't changed height.
-watch([() => props.snap.entries.length, scroller, () => props.snap.historyLoading], () => {
+watch([() => props.snap.entries.length, scroller, () => props.snap.historyLoading], ([, el, loading], [, , wasLoading]) => {
   if (restoreTop !== null) applyRestore();
+  else if (el && wasLoading && !loading && pinned.value && !matches.value.length) followEnd(el, true);
 }, { flush: 'post' });
 
 watch(
-  positionKey,
-  (key, previous) => {
-    // Before Vue patches the DOM for the next session, this still measures the old one.
-    savePosition(previous);
+  [positionKey, () => props.snap.historyLoading],
+  ([key, loading], [previous, wasLoading]) => {
+    if (key === previous) {
+      // Never carry the preview's requested start (often zero) into full history.
+      if (wasLoading && !loading) {
+        requestedStart.value = restoreAnchor?.entry ?? Infinity;
+        if (restoreTop === null) pinned.value = true;
+        seen.value = props.snap.entries.length;
+      }
+      return;
+    }
+    // Before Vue patches the DOM, this still measures the previous session.
+    savePosition(previous, wasLoading);
     revealVersion++;
     conversationFindOpen.value = false;
     query.value = "";
     activeMatch.value = -1;
     restoreTop = transcriptHit.value ? null : savedScroll(key);
     restoreAnchor = restoreTop === null ? null : savedAnchor(key);
-    revealing.value = -1;
+    requestedStart.value = restoreAnchor?.entry ?? Infinity;
     pinned.value = restoreTop === null;
     seen.value = props.snap.entries.length;
     selection.value = null;
     void nextTick(() => {
       if (key !== positionKey.value) return;
       if (restoreTop !== null) applyRestore();
-      else if (pinned.value && scroller.value) {
-        scroller.value.scrollTop = scroller.value.scrollHeight;
-        lastTop = scroller.value.scrollTop;
-      }
+      else if (pinned.value && scroller.value) followEnd(scroller.value, true);
     });
   },
 );
 
 // A tool call ends a streaming row, not the reader's choice to see its reasoning.
 const thoughtOverrides = ref(new Map<number, boolean>());
-watch([positionKey, () => props.snap.showThinking], () => thoughtOverrides.value.clear());
+watch(positionKey, () => thoughtOverrides.value.clear());
 function reasoningOpen(index: number) {
   if (current.value?.entry === index && current.value.field === 'reasoning') return true;
-  const override = thoughtOverrides.value.get(index);
-  if (override !== undefined) return override;
-  if (props.snap.showThinking === false) return false;
-  if (props.snap.model?.local) return false;
-  return true;
+  return thoughtOverrides.value.get(index) ?? false;
 }
 function toggleThought(index: number) {
   thoughtOverrides.value.set(index, !reasoningOpen(index));
 }
 
-/** Words of reasoning, for the "Thought" label. */
-function words(text: string) {
-  const n = text.trim().split(/\s+/).filter(Boolean).length;
-  return n >= 1000 ? `${(n / 1000).toFixed(1)}k words` : n === 1 ? "1 word" : `${n} words`;
-}
-/** Short one-line snippet of reasoning when collapsed on a local model. */
-function thoughtPreview(text: string) {
-  const line = text.trim().split(/\n+/).map(s => s.trim()).filter(Boolean).at(-1) ?? "";
-  return line.length > 76 ? `${line.slice(0, 75)}…` : line;
-}
 const lastInferenceLabel = computed(() =>
   !props.snap.turnRunning ? formatLastInference(props.snap.lastInference) : "",
 );
@@ -600,7 +644,15 @@ const inRun = computed(() => {
   for (const run of runs.value.values()) for (let i = run.start; i <= run.end; i++) out.add(i);
   return out;
 });
-/** Where a row of a run keeps its own open state; status lines have none. */
+/** An Identity's name for a run whose folded notes include the answer it would have marked. */
+function runMark(run: Run) {
+  for (const { index } of run.items) {
+    const mark = idMarks.value.get(index);
+    if (mark?.label) return mark;
+  }
+  return null;
+}
+/** Where a row of a run keeps its own open state; status lines and notes have none. */
 function rowKey({ index, entry }: Run['items'][number]) {
   return entry.kind === 'tool' ? entry.key : entry.kind === 'received' ? entryKey(props.snap.sessionId, 'received', index) : '';
 }
@@ -631,25 +683,60 @@ function toggleFold(run: Run, event: MouseEvent) {
 }
 /** The entry a search highlights, or -1. */
 const highlighted = computed(() => current.value?.entry ?? transcriptMatch.value);
-/** Entries a search or jump is taking the reader to: drawn fully even when old. */
-const targets = computed(() => [highlighted.value, revealing.value]);
-/** Older entries render only near the view (see `renderLazily`). */
-function lazy(index: number) {
-  return renderLazily(index, props.snap.entries.length, targets.value);
+// Mount only the readable suffix; unrendered rows never contribute estimated scroll height.
+// Keep transcript indices absolute for search, reviews, disclosures and saved positions.
+if (restoreAnchor) showFrom(restoreAnchor.entry);
+// Keep already drawn rows mounted as the conversation grows. Sliding the start forward on
+// every append removes height above the viewport just as new height is added below it.
+const historyWindow = computed<{ key: string | null; start: number; loading: boolean }>((previous) => {
+  const key = positionKey.value;
+  const loading = props.snap.historyLoading;
+  let start = Math.min(loading ? Infinity : requestedStart.value, Math.max(0, props.snap.entries.length - HISTORY_BATCH));
+  if (previous?.key === key && previous.loading === loading) start = Math.min(start, previous.start);
+  while (inRun.value.has(start) && !runs.value.has(start)) start--;
+  return { key, start, loading };
+});
+const firstEntry = computed(() => historyWindow.value.start);
+const renderedEntries = computed(() => props.snap.entries.slice(firstEntry.value)
+  .map((entry, offset) => ({ entry, index: firstEntry.value + offset })));
+function showFrom(index: number) {
+  requestedStart.value = Math.min(requestedStart.value, index);
 }
-function lazyRun(run: Run) {
-  return lazy(run.end) && !targets.value.some((t) => t >= run.start && t <= run.end);
-}
-/** A lazy message's height before it is first laid out; entries keep their objects, so each is
- * measured once however often the transcript redraws. */
-const rowHeights = new WeakMap<object, string>();
-function rowHeight(entry: OpenSnapshot["entries"][number]) {
-  if (entry.kind !== "user" && entry.kind !== "assistant" && entry.kind !== "received") return undefined;
-  let height = rowHeights.get(entry);
-  if (!height) rowHeights.set(entry, height = `${estimatedHeight(entry.text)}px`);
-  return height;
-}
+
+const historyEdge = ref<HTMLElement | null>(null);
+const drawingOlder = ref(false);
+watch([scroller, historyEdge, firstEntry, () => props.snap.historyLoading], ([el, edge, first, loading], _, onCleanup) => {
+  if (!el || !edge || first === 0 || loading) return;
+  let frame = 0;
+  let active = true;
+  const observer = new IntersectionObserver(([entry]) => {
+    if (!active || !entry?.isIntersecting || drawingOlder.value) return;
+    // A coalesced scroll event can still leave us marked as following the end.
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > 2) pinned.value = false;
+    drawingOlder.value = true;
+    // Make the loading status paint before asking Vue to draw the next batch.
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(async () => {
+        if (!active || scroller.value !== el || firstEntry.value !== first) return;
+        // If the reader scrolled down during the wait, preserve where they are now.
+        const anchor = pinned.value ? null : topAnchor(el);
+        showFrom(Math.max(0, first - HISTORY_BATCH));
+        await nextTick();
+        if (anchor && scroller.value === el && !pinned.value) placeAnchor(el, anchor);
+      });
+    });
+  }, { root: el });
+  observer.observe(edge);
+  onCleanup(() => {
+    active = false;
+    cancelAnimationFrame(frame);
+    observer.disconnect();
+    drawingOlder.value = false;
+  });
+}, { flush: 'post' });
 /** "Regenerate" on the last answer: why not, or `""` when it can. */
+const resultsSlot = computed(() => props.snap.connection.state === 'live' ? props.snap.sessionId : null);
+const reserveResultsSlot = computed(() => resultsSlot.value || (props.snap.connection.state === 'starting' && props.snap.sessionId));
 const regenerateNote = computed(() => regenerateBlocker(props.snap));
 </script>
 
@@ -673,13 +760,24 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
     <button v-if="candidates.length > 1" class="btn btn-secondary" @click="nextCandidate">{{ transcriptMatch < 0 ? 'Show first' : `Next (${candidates.indexOf(transcriptMatch) + 1}/${candidates.length})` }}</button>
     <button class="btn btn-secondary" @click="ui.transcriptJump = null">Dismiss</button>
   </div>
-  <div v-if="!empty" :key="positionKey ?? undefined" ref="scroller" class="scroller" tabindex="-1" @scroll.passive="onScroll" @wheel.passive="onWheel" @keydown="onScrollKey" @pointerdown.capture="revealVersion++" @click.capture="onDisclosure" @mouseup="onSelect" @keyup.shift="onSelect">
+  <div v-if="!empty" :key="positionKey ?? undefined" ref="scroller" class="scroller" :class="{ following: pinned }" tabindex="-1" @scroll.passive="onScroll" @wheel.passive="onWheel" @keydown="onScrollKey" @pointerdown.capture="revealVersion++" @click.capture="onDisclosure" @mouseup="onSelect" @keyup.shift="onSelect">
     <div class="column">
-      <template v-for="(entry, index) in snap.entries" :key="entry.kind === 'tool' ? entry.key : index">
-        <div v-if="runs.get(index)" v-anchor-row class="row k-run" :data-run="index" :class="{ lazy: lazyRun(runs.get(index)!) }">
-          <ToolRun :run="runs.get(index)!" :open="openRuns.has(index)" :session="snap.sessionId" :match="highlighted" :occurrence="current" :stalled="stalled" @toggle="toggleFold" />
+      <div v-if="firstEntry > 0 && !snap.historyLoading" ref="historyEdge" class="older-history"
+        :role="drawingOlder ? 'status' : undefined">
+        <span v-if="drawingOlder">Loading older messages…</span>
+      </div>
+      <template v-for="{ entry, index } in renderedEntries" :key="entry.kind === 'tool' ? entry.key : index">
+        <div v-if="runs.get(index)" v-anchor-row class="row k-run" :data-run="index">
+          <button
+            v-if="runMark(runs.get(index)!)"
+            class="id-mark"
+            :style="{ '--id-accent': runMark(runs.get(index)!)!.turn.accent || 'var(--accent)' }"
+            :title="`Answered as ${runMark(runs.get(index)!)!.turn.name}. Edit this Identity`"
+            @click="editMarked(runMark(runs.get(index)!)!.turn.id)"
+          ><span class="glyph">{{ runMark(runs.get(index)!)!.turn.icon || "✦" }}</span>{{ runMark(runs.get(index)!)!.turn.name }}</button>
+          <ToolRun :run="runs.get(index)!" :open="openRuns.has(index)" :session="snap.sessionId" :match="highlighted" :occurrence="current" :stalled="stalled" :preview-reasoning="snap.showThinking !== false" :reasoning-open="reasoningOpen" @toggle="toggleFold" @toggle-thought="toggleThought" />
         </div>
-        <div v-else-if="!inRun.has(index)" v-anchor-row class="row" :class="[`k-${entry.kind}`, { 'current-match': index === highlighted, lazy: lazy(index) }]" :style="lazy(index) ? { '--row-height': rowHeight(entry) } : undefined" :data-entry="index">
+        <div v-else-if="!inRun.has(index) && !bookkeeping(entry)" v-anchor-row class="row" :class="[`k-${entry.kind}`, { 'current-match': index === highlighted }]" :data-entry="index">
           <div v-if="entry.kind === 'user'" class="user">
             <div class="speaker">You</div>
             <div class="bubble">
@@ -697,7 +795,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
               <button class="act" title="Copy" aria-label="Copy prompt" @click="copyText(entry.text)">
                 <Icon name="copy" :size="14" />
               </button>
-              <button v-if="snap.sessionId && !snap.turnRunning && snap.connection.state === 'live'" class="act" title="Fork conversation before this prompt (files unchanged)" aria-label="Fork conversation before this prompt" @click="forkAt(index, entry.text)"><Icon name="duplicate" :size="14" /></button>
+              <button v-if="snap.sessionId && !snap.turnRunning && liveTranscript" class="act" title="Fork conversation before this prompt (files unchanged)" aria-label="Fork conversation before this prompt" @click="forkAt(index, entry.text)"><Icon name="duplicate" :size="14" /></button>
               <template v-if="index === lastUser && undoable">
                 <button class="act" title="Edit: undo this turn and put the prompt back in the box" aria-label="Edit prompt" @click="editLastPrompt(snap)">
                   <Icon name="pencil" :size="14" />
@@ -707,7 +805,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
                 </button>
               </template>
               <button
-                v-else-if="snap.sessionId && !snap.turnRunning && snap.connection.state === 'live'"
+                v-else-if="snap.sessionId && !snap.turnRunning && liveTranscript"
                 class="act"
                 title="Edit from here: copy the conversation before this prompt and put the prompt in the box (files unchanged)"
                 aria-label="Edit from here in a copy"
@@ -727,19 +825,12 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
               @click="editMarked(idMarks.get(index)!.turn.id)"
             ><span class="glyph">{{ idMarks.get(index)!.turn.icon || "✦" }}</span>{{ idMarks.get(index)!.turn.name }}</button>
             <div v-else-if="closingAnswers.has(index) && !entry.abandoned" class="speaker answer-mark"><span aria-hidden="true" />Dial</div>
-            <div v-if="entry.reasoning" class="reasoning">
-              <button class="thinking" :aria-expanded="reasoningOpen(index)" @click="toggleThought(index)">
-                <span>{{ entry.streaming && !entry.text ? "Thinking…" : `Thought · ${words(entry.reasoning)}` }}</span>
-                <span v-if="!reasoningOpen(index) && snap.model?.local && snap.showThinking !== false" class="thought-preview">{{ thoughtPreview(entry.reasoning) }}</span>
-                <Icon class="thought-chevron" name="chevronRight" :size="12" />
-              </button>
-              <Transition name="thought-reveal"><div v-if="reasoningOpen(index)" class="thought-frame"><div class="thought">
-                <FindText v-if="current?.entry === index && current.field === 'reasoning'" :text="entry.reasoning" :match="current" /><template v-else>{{ entry.reasoning }}</template>
-              </div></div></Transition>
-            </div>
+            <ReasoningDisclosure v-if="entry.reasoning" :text="entry.reasoning" :open="reasoningOpen(index)"
+              :active="entry.streaming && !entry.text" :preview="snap.showThinking !== false"
+              :match="current?.entry === index && current.field === 'reasoning' ? current : undefined" @toggle="toggleThought(index)" />
             <div v-if="entry.abandoned" class="aside">Discarded attempt</div>
             <div v-if="current?.entry === index && current.field === 'text'" class="search-source"><small>Markdown source · Find match</small><FindText :text="entry.text" :match="current" /></div>
-            <Markdown v-show="current?.entry !== index || current.field !== 'text'" :class="{ abandoned: entry.abandoned }" :text="proposedMove?.index === index ? proposedMove.before : entry.text" :streaming="entry.streaming" :workspace-root="snap.workspace.root" :defer="lazy(index)" />
+            <Markdown v-show="current?.entry !== index || current.field !== 'text'" :class="{ abandoned: entry.abandoned }" :text="proposedMove?.index === index ? proposedMove.before : entry.text" :streaming="entry.streaming" :workspace-root="snap.workspace.root" />
             <div v-if="proposedMove?.index === index" class="chat-move-proposal">
               <p>Proposed move: <strong>{{ proposedMove.session?.title ?? proposedMove.chat ?? 'Current chat' }}</strong> → <span class="mono">{{ proposedMove.path }}</span></p>
               <button v-if="proposedMove.session" class="btn btn-secondary" @click="moveChatToProject(snap.workspace.root, proposedMove.session, proposedMove.path)">Review move…</button>
@@ -786,7 +877,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
                 <Icon name="refresh" :size="14" />
               </button>
               <button
-                v-if="snap.connection.state === 'live'"
+                v-if="liveTranscript"
                 class="act"
                 :title="readingEntry === index && snap.voice.reading ? 'Stop reading' : 'Read aloud'"
                 :aria-label="readingEntry === index && snap.voice.reading ? 'Stop reading' : 'Read aloud'"
@@ -845,9 +936,12 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
         />
       </template>
 
-      <RecordedTurns ref="recorded" v-if="snap.connection.state === 'live' && snap.sessionId && !snap.turnRunning && !snap.historyLoading" :key="JSON.stringify([snap.workspace.root, snap.sessionId, snap.engineId])" :root="snap.workspace.root" :session="snap.sessionId" :engine-id="snap.engineId" />
-      <!-- While Dial waits on you, the request card under the conversation says so; no second line here. -->
-      <WorkingIndicator v-if="progress && !progress.waiting && !stalled" :key="JSON.stringify([snap.workspace.root, snap.sessionId])" :label="progressLabel" :detail="progress.detail" :meta="progress.meta" :fraction="progress.fraction" :waiting="progress.waiting" :can-wrap-up="progress.thinking && snap.connection.state === 'live'" :wrapping-up="wrappingUp" :cache-state="progress.cacheState" @wrap-up="wrapUpThinking" />
+      <!-- Reserve one footer slot through session hydration and the working/results handoff. -->
+      <div v-if="reserveResultsSlot || (progress && !progress.waiting && !stalled)" class="transcript-footer">
+        <RecordedTurns ref="recorded" v-if="resultsSlot && !snap.turnRunning && !snap.historyLoading" :key="JSON.stringify([snap.workspace.root, snap.sessionId, snap.engineId])" :root="snap.workspace.root" :session="resultsSlot" :engine-id="snap.engineId" />
+        <!-- While Dial waits on you, the request card under the conversation says so. -->
+        <WorkingIndicator v-if="progress && !progress.waiting && !stalled" :key="positionKey ?? undefined" :label="progressLabel" :detail="progress.detail" :meta="progress.meta" :fraction="progress.fraction" :waiting="progress.waiting" :can-wrap-up="progress.thinking && snap.connection.state === 'live'" :wrapping-up="wrappingUp" :cache-state="progress.cacheState" @wrap-up="wrapUpThinking" />
+      </div>
     </div>
     <div v-if="!pinned && !matches.length" class="jump">
       <button :class="{ wide: unseen }" :title="unseen ? 'Jump to the new replies' : 'Jump to the latest message'" aria-label="Jump to the latest message" @click="jumpToEnd">
@@ -857,16 +951,19 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
     </div>
   </div>
   <Teleport to="body">
-    <button
+    <div
       v-if="selection"
       class="quote-pop"
       :style="{ left: `${selection.x}px`, top: `${selection.y}px` }"
-      title="Quote the selection in your reply"
       @mousedown.prevent
-      @click="quote(selection.text)"
     >
-      <Icon name="quote" :size="13" /> Quote
-    </button>
+      <button title="Quote the selection in your reply" @click="quote(selection.text)">
+        <Icon name="quote" :size="13" /> Quote
+      </button>
+      <button title="Save the selection to a type…" @click="saveSelection($event, selection.text)">
+        <Icon name="bookmark" :size="13" /> Save to type
+      </button>
+    </div>
   </Teleport>
 </template>
 
@@ -930,6 +1027,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   overscroll-behavior-y: none;
   scrollbar-gutter: stable both-edges;
 }
+.scroller.following { overflow-anchor: none; }
 /* Focused only from code (closing find), to keep arrow-key scrolling; no ring needed. */
 .scroller:focus { outline: none; }
 /* Text scrolling under the title bar fades out instead of being cut mid-line. At the very top
@@ -948,6 +1046,7 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 }
 .has-backdrop .scroller::before { display: none; }
 .column {
+  position: relative;
   max-width: var(--content);
   margin: 0 auto;
   padding: var(--space-lg) var(--space-xl) var(--space-xxl);
@@ -957,24 +1056,24 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 }
 /* Leave the same inset that the previous/next prompt shortcuts measure. */
 .row.k-user { scroll-margin-top: 8px; }
-/* Older entries render only near the view; `auto` keeps the height they had once seen (before
-   that, a message's estimate from its text), and the newest ones (where streaming, scroll-to-end
-   and editing happen) always render. */
-.row.lazy {
-  content-visibility: auto;
-  contain-intrinsic-size: auto var(--row-height, 120px);
-  /* Skipped rows clip their paint; leave room for the action buttons that hang out to the left. */
-  margin-inline: -8px;
-  padding-inline: 8px;
+.older-history {
+  min-height: 28px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  overflow-anchor: none;
 }
+.transcript-footer { display: flow-root; min-height: 56px; }
 .row:first-child {
   margin-top: 0;
 }
+/* The work of a turn (calls and the notes between them) is one quiet line between the prompt
+   and the answer. */
 .row.k-run {
-  margin-top: 10px;
-  padding: 4px 12px;
-  border-inline-start: 2px solid var(--border-strong);
+  margin-top: 14px;
 }
+.row.k-run + .row:not(.k-run):not(.k-user) { margin-top: 12px; }
 .row.k-run:first-child {
   margin-top: 0;
 }
@@ -995,10 +1094,10 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 .k-notice > .user { margin-inline-start: auto; }
 .bubble {
   max-width: 100%;
-  padding: 11px 16px;
-  border-radius: 16px 5px 16px 16px;
-  background: color-mix(in srgb, var(--bubble) 94%, var(--accent));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 80%, var(--accent));
+  padding: 10px 16px;
+  border-radius: var(--radius-md);
+  background: var(--user-bubble);
+  font-size: 15px;
   user-select: text;
   -webkit-user-select: text;
   cursor: text;
@@ -1009,9 +1108,9 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   gap: 7px;
   margin-bottom: 5px;
   color: var(--text-muted);
-  font-size: var(--text-xs);
-  font-weight: 650;
-  letter-spacing: .04em;
+  font: 700 var(--text-xs) / 1.3 var(--font-label);
+  letter-spacing: .08em;
+  text-transform: uppercase;
 }
 .user > .speaker { padding-inline-end: 4px; }
 .answer-mark > span { width: 10px; height: 10px; border: 2px solid var(--accent); border-radius: 50%; }
@@ -1128,17 +1227,24 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   z-index: 60;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
+  gap: 2px;
+  padding: 2px;
   translate: -50% calc(-100% - 8px);
   border-radius: 999px;
   background: var(--raised);
   box-shadow: var(--shadow-pop);
-  color: var(--text);
-  font-size: var(--text-sm);
   animation: rise 120ms var(--ease) both;
 }
-.quote-pop:hover { background: var(--hover); }
+.quote-pop button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+.quote-pop button:hover { background: var(--hover); }
 .user-text.clamped {
   max-height: calc(1.5em * 10);
   overflow: hidden;
@@ -1178,41 +1284,6 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   font-size: var(--text-sm);
   color: var(--text-faint);
 }
-.reasoning {
-  margin-bottom: 4px;
-}
-.thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 100%;
-  min-height: 26px;
-  padding: 2px 9px;
-  border-radius: 8px;
-  background: var(--glass-soft);
-  font-size: var(--text-sm);
-  color: var(--text-muted);
-  transition: color 140ms var(--ease), background 140ms var(--ease);
-}
-.thinking > span:first-child { flex: none; }
-.thought-chevron { flex: none; transition: transform 180ms var(--ease); }
-.thinking[aria-expanded="true"] .thought-chevron { transform: rotate(90deg); }
-.thought-frame { display: grid; grid-template-rows: 1fr; }
-.thought-reveal-enter-active, .thought-reveal-leave-active { transition: grid-template-rows 200ms var(--ease), opacity 160ms var(--ease); }
-.thought-reveal-enter-from, .thought-reveal-leave-to { grid-template-rows: 0fr; opacity: 0; }
-.thinking:hover {
-  background: var(--hover);
-  color: var(--text-muted);
-}
-.thought-preview {
-  max-width: 44ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-faint);
-  opacity: 0.8;
-  font-weight: 400;
-}
 .inference-stat {
   margin-left: auto;
   font-size: var(--text-xs);
@@ -1221,19 +1292,6 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
 }
 .inference-stat.cache-low {
   color: var(--warning);
-}
-.thought {
-  min-height: 0;
-  overflow: hidden;
-  margin: 4px 0 8px 8px;
-  padding-inline-start: 12px;
-  border-inline-start: 1px solid var(--border-strong);
-  font-size: var(--text-sm);
-  line-height: 1.65;
-  color: var(--text-muted);
-  white-space: pre-wrap;
-  user-select: text;
-  -webkit-user-select: text;
 }
 .abandoned {
   color: var(--text-faint);
@@ -1301,23 +1359,23 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   align-items: center;
   gap: 6px;
   margin-bottom: 6px;
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-label);
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .id-mark:hover { color: var(--text); }
-.id-mark .glyph { font-size: 13px; color: var(--id-accent); letter-spacing: 0; }
+.id-mark .glyph { font-size: 13px; color: color-mix(in srgb, var(--id-accent), var(--ink) var(--glyph-shade)); letter-spacing: 0; }
 .drew-on {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-top: 10px;
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-label);
+  font-size: 11.5px;
 }
 .drew-label { color: var(--text-faint); }
 .drew-chip {
@@ -1325,25 +1383,25 @@ const regenerateNote = computed(() => regenerateBlocker(props.snap));
   align-items: center;
   gap: 4px;
   max-width: 220px;
-  padding: 2px 7px;
-  border-radius: 6px;
+  padding: 3px 8px;
+  border-radius: 2px;
   color: var(--text);
-  background: color-mix(in srgb, var(--id-accent) 16%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent) 40%, transparent);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 var(--edge) var(--ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   animation: rise 300ms var(--ease) both;
 }
-.drew-chip svg { flex: none; color: var(--id-accent); }
-.drew-chip.read { box-shadow: inset 0 0 0 1.5px var(--id-accent); }
+.drew-chip svg { flex: none; color: var(--text-muted); }
+.drew-chip.read { box-shadow: inset 0 0 0 var(--edge) var(--id-accent), 3px 3px 0 color-mix(in srgb, var(--id-accent) 45%, transparent); }
 @media (prefers-reduced-motion: no-preference) {
   .row:not(.lazy):last-of-type { animation: transcript-arrive 180ms var(--ease); }
   @keyframes transcript-arrive { from { opacity: .6; transform: translateY(3px); } }
 }
 @media (prefers-reduced-motion: reduce) {
   .drew-chip { animation: none; }
-  .actions, .thinking, .thought-chevron, .thought-reveal-enter-active, .thought-reveal-leave-active { transition: none; }
+  .actions { transition: none; }
 }
 .chat-move-proposal { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); overflow-wrap: anywhere; }
 .chat-move-proposal p { margin: 0 0 6px; }

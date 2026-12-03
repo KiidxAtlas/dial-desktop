@@ -12,6 +12,22 @@ fn preflight_refuses_directories_and_oversized_regular_files() {
 }
 
 #[test]
+fn transcript_video_accepts_only_bounded_video_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.MP4");
+    std::fs::write(&clip, b"test bytes").unwrap();
+    assert_eq!(read_transcript_video(&clip).unwrap(), "data:video/mp4;base64,dGVzdCBieXRlcw==");
+    let text = dir.path().join("page.html");
+    std::fs::write(&text, b"test bytes").unwrap();
+    assert!(read_transcript_video(&text).is_err());
+    let folder = dir.path().join("folder.mov");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(read_transcript_video(&folder).is_err());
+    std::fs::File::create(&clip).unwrap().set_len(MAX_TRANSCRIPT_VIDEO_BYTES + 1).unwrap();
+    assert!(read_transcript_video(&clip).unwrap_err().contains("32 MiB"));
+}
+
+#[test]
 fn only_supported_image_types_are_accepted() {
     assert_eq!(image_mime(Path::new("a/shot.PNG")), Some("image/png"));
     assert_eq!(image_mime(Path::new("b.jpeg")), Some("image/jpeg"));

@@ -4,9 +4,10 @@
 import { computed, nextTick, ref, toRef, watch } from "vue";
 import type { LocalModelRemoval, ModelOption, OpenSnapshot } from "../types";
 import { engine, models, settings, settingsPage, showToast } from "../bridge";
-import { engineCall, loadModes, modes } from "../engineTools";
+import { engineCall, loadModes, modes, READ_ONLY_TOOLS_LABEL } from "../engineTools";
 import { focusComposer, ui } from "../ui";
 import { buildPickerGroups, pickerProviders, usableModels } from "../modelPicker";
+import { displayModelName } from "../modelName";
 import { engineName, engineOptionLabel, isCurrentConversationModel, useConversationModelChoice } from "../conversationModelChoice";
 import { lastRequestLabel, selectedRoute, type RequestObservation } from '../setupState';
 import { normalizeArrowKey } from "../macKeys";
@@ -34,7 +35,7 @@ defineExpose({ showModes });
 const activeModes = computed(() => {
   const m = props.snap.connection.state === "live" ? modes.value : null;
   if (!m) return [];
-  return [m.plan && "Plan", m.modes.vibe && "Vibe"].filter((x): x is string => !!x);
+  return [m.plan && "Plan", m.modes.vibe && READ_ONLY_TOOLS_LABEL].filter((x): x is string => !!x);
 });
 // Modes can change from the menu, a slash command or another client; re-read between turns.
 watch(
@@ -378,7 +379,7 @@ watch([query, filter], () => (active.value = 0));
                 @click="choose(m)"
               >
                 <span class="name truncate">{{ m.label }}</span>
-                <span class="id truncate">{{ m.provider }}/{{ m.modelId }}</span>
+                <span class="id truncate" :title="`${m.provider}/${m.modelId}`">{{ m.provider }}/{{ displayModelName(m.modelId) }}</span>
                 <span class="tags">
                   <span v-if="fitBadge(m)" class="tag fit" :class="fitBadge(m)!.tone" :title="fitBadge(m)!.tip">{{ fitBadge(m)!.label }}</span>
                   <span v-if="m.reasoning" class="tag" title="Supports reasoning"><Icon name="brain" :size="11" /></span>

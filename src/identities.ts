@@ -395,6 +395,10 @@ export async function openIdentityEditor(id: string) {
 }
 
 export function closeIdentityEditor() {
+  // Closing (outside click, ×, Esc) keeps what the focused field holds: blurring it first runs
+  // the field's save-on-leave while the editor is still open.
+  const focused = document.activeElement;
+  if (focused instanceof HTMLElement && focused.closest(".identity-sheet")) focused.blur();
   ui.identityEditorId = null;
   identities.current = null;
   identities.loadError = null;

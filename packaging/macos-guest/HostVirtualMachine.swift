@@ -110,20 +110,25 @@ func makeMachineConfiguration(_ request: RunRequest) throws -> VZVirtualMachineC
     return configuration
 }
 
-/// Virtualization.framework machine. All framework calls run on `queue`; callbacks post to the
-/// mailbox, so the session thread never touches framework objects.
+/// Virtualization.framework machine. All VM operations run on `queue`; callbacks post to the
+/// mailbox, so the session thread never touches framework objects. A native display uses the main
+/// queue, while headless runs keep their own serial queue.
 final class VirtualMachineHost: NSObject, GuestMachine, VZVirtualMachineDelegate {
-    private let queue = DispatchQueue(label: "dial.macos-guest.virtual-machine")
-    private let machine: VZVirtualMachine
+    private let queue: DispatchQueue
+    let machine: VZVirtualMachine
     private let mailbox: HostMailbox
 
-    init(configuration: VZVirtualMachineConfiguration, mailbox: HostMailbox) {
+    /// Called on the main thread. The VM view, when used, must also attach on the main thread.
+    init(configuration: VZVirtualMachineConfiguration, mailbox: HostMailbox, showDisplay: Bool) {
+        let queue = showDisplay ? DispatchQueue.main : DispatchQueue(label: "dial.macos-guest.virtual-machine")
+        self.queue = queue
         machine = VZVirtualMachine(configuration: configuration, queue: queue)
         self.mailbox = mailbox
         super.init()
-        // Virtualization requires every VM operation, including the delegate, on the VM's queue.
-        queue.sync {
-            self.machine.delegate = self
+        if showDisplay {
+            machine.delegate = self
+        } else {
+            queue.sync { self.machine.delegate = self }
         }
     }
 

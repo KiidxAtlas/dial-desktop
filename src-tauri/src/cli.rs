@@ -21,6 +21,7 @@ Options:
                       `question` or `empty`
   -h, --help          Show this help
 
+Chats use a private stdio engine.
 Arguments after `--` are passed to `dial rpc`, for example `-- --model local`.";
 
 /// Which fixture the design preview shows.

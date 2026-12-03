@@ -23,8 +23,8 @@ test("usableModels drops disabled catalog-only providers, stale bundled rows, an
     // Disabled provider with only static catalog rows (e.g. from older engine build)
     row({ provider: "copilot", modelId: "gpt-4o", catalogOnly: true }),
     // Account-scoped provider with stale bundled row + real listed row
-    row({ provider: "google-antigravity", modelId: "claude-opus-5-5", catalogOnly: true }),
-    row({ provider: "google-antigravity", modelId: "gemini-3-pro", listed: true }),
+    row({ provider: "chatgpt", modelId: "gpt-5-legacy", catalogOnly: true }),
+    row({ provider: "chatgpt", modelId: "gpt-6", listed: true }),
     // Provider with live listing + stale bundled row
     row({ provider: "anthropic", modelId: "claude-3-haiku-20240307", catalogOnly: true }),
     row({ provider: "anthropic", modelId: "claude-sonnet-4-6", listed: true }),
@@ -40,7 +40,7 @@ test("usableModels drops disabled catalog-only providers, stale bundled rows, an
   );
   const ids = clean.map((m) => `${m.provider}/${m.modelId}`);
   assert.deepEqual(ids, [
-    "google-antigravity/gemini-3-pro",
+    "chatgpt/gpt-6",
     "anthropic/claude-sonnet-4-6",
     "chatgpt/gemini-4-neon",
     "mlx/qwen-4bit",

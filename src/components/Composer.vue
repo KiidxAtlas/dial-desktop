@@ -17,7 +17,7 @@ import { sendInType, typeIdFor, typeSessionOnScreen, types } from "../savedTypes
 import { activeIdentityId } from "../identities";
 import { canUseTaskRecipes, RECORDING_INVESTIGATION, taskRecipes } from "../taskRecipes";
 import { engineCall, engineCommands, loadEngineCommands } from "../engineTools";
-import { matchSlash, slashCommands, type SlashCommand } from "../slashCommands";
+import { isManualSlash, matchSlash, slashCommands, type SlashCommand } from "../slashCommands";
 import { runTyped, typedCommand } from "../commandRunner";
 import CommandPanel from "./CommandPanel.vue";
 import { editQueued, enqueuePrompt, queueFor, removeQueued, sendQueuedNext, stopTurn } from "../queue";
@@ -139,11 +139,11 @@ const typedName = computed(() => {
 });
 /** Esc closed the menu for this text; typing again opens it. */
 const slashDismissed = ref(false);
-// Only a lone `/word` opens the menu; `/word ` (with a space) is text to send, so a custom
-// command or skill with its task goes to the engine, which expands it.
+// A lone `/word` or a partial hub action (`/review f`) opens suggestions. After a trailing
+// space, the user is filling in arguments; custom commands and skills still go to the engine.
 const slash = computed(() => {
   const text = draft.value.text;
-  if (slashDismissed.value || !draftReady(draft.value) || draft.value.attachments.length || !/^\/\S*$/.test(text)) return [];
+  if (slashDismissed.value || !draftReady(draft.value) || draft.value.attachments.length || !/^\/\S*(?: [\w-]+)?$/.test(text) || isManualSlash(text, engineCommands.value)) return [];
   return matchSlash(allCommands.value, text).slice(0, 60);
 });
 /** Voice misheard: the request was stopped, so put what was heard in the box to fix and send. */
@@ -185,23 +185,31 @@ async function sendToWorker() {
     finish(sent);
   }
 }
-/** While a turn runs, typed text goes to it as guidance (files cannot). */
-const steering = computed(
+/** In a type's own conversation, what is typed while Dial works waits for the next turn by default:
+ *  it is usually another thing to add, which a note would fold into the current one. */
+const queuesFirst = computed(() => props.snap.turnRunning && typeSessionOnScreen());
+/** While a turn runs, typed text can go to it as guidance (files cannot). */
+const canNote = computed(
   () => props.snap.turnRunning && props.snap.connection.state === "live" && !!draft.value.text.trim() && !draft.value.attachments.length,
 );
+/** Enter sends typed text to the running turn as a note. */
+const steering = computed(() => canNote.value && !queuesFirst.value);
+const voiceActive = computed(() => props.snap.voice.phase !== "off");
 const queueKey = computed(() => (props.snap.platform === "macos" ? "⌘ Enter" : "Ctrl+Enter"));
 /** What Enter does while a turn runs: a note now, or (with files, which a note cannot carry) a
  *  queued prompt. Kept short: the bar shows one hint; the rest is in its tooltip and the ⌘/ sheet. */
 const runningHint = computed(() => {
   if (!props.snap.turnRunning || draft.value.sending || !hasContent.value || slash.value.length || paths.value.length) return "";
-  if (draft.value.attachments.length) return canQueue.value ? "queue" : "";
+  if (draft.value.attachments.length || queuesFirst.value) return canQueue.value ? "queue" : "";
   return steering.value ? "add note" : "";
 });
 const runningTitle = computed(() => draft.value.attachments.length
   ? "Enter queues this for the next turn: files can't go in a note"
-  : `Enter adds a note to this turn; ${queueKey.value} queues it for the next turn instead`);
+  : queuesFirst.value
+    ? "Enter queues this for when Dial finishes; the arrow menu can add it to the current turn as a note"
+    : `Enter adds a note to this turn; ${queueKey.value} queues it for the next turn instead`);
 const starting = computed(() => props.snap.connection.state === 'starting' && !!props.snap.startupDraftKey && !ui.typeOpen);
-const canSend = computed(() => ready.value && (slash.value.length > 0 || steering.value || (
+const canSend = computed(() => ready.value && !props.snap.historyLoading && (slash.value.length > 0 || steering.value || (
   (props.snap.canSend || starting.value) && hasContent.value
 )));
 /** Files are being dragged over the window. */
@@ -210,6 +218,7 @@ const dropping = ref(false);
  *  down, the banner above the conversation says so once, with Reconnect; this stays quiet. */
 const caption = computed(() => {
   const c = props.snap.connection;
+  if (props.snap.historyLoading) return 'Connecting to conversation…';
   if (c.state === 'starting') return draft.value.pending ? 'Queued · sends when Dial is ready' : `Starting Dial in ${props.snap.workspace.display}…`;
   if (c.state === "preview") return "Design preview · prompts are not sent";
   return "";
@@ -246,9 +255,9 @@ function runCommand(command: SlashCommand) {
   if (!["/model", "/think", "/mode", "/approval", "/switch", "/effort"].includes(command.name)) focus();
 }
 
-async function send() {
+async function send(asNote = false) {
   const target = draft.value;
-  if (!canSend.value) return;
+  if (asNote ? !(ready.value && canNote.value) : !canSend.value) return;
   const original = target.text;
   const text = original.trim();
   if (slash.value.length) return runCommand(slash.value[selected.value] ?? slash.value[0]);
@@ -262,7 +271,7 @@ async function send() {
     return;
   }
   const attached = [...target.attachments];
-  const steer = steering.value;
+  const steer = asNote || steering.value;
   const finish = beginSend(target);
   focus();
   let accepted = false;
@@ -383,7 +392,7 @@ function onKey(event: KeyboardEvent) {
   }
   if (key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    if (props.snap.turnRunning && draft.value.attachments.length) queueDraft();
+    if (props.snap.turnRunning && !slash.value.length && (draft.value.attachments.length || queuesFirst.value)) queueDraft();
     else send();
   } else if (key === "Tab" && !event.shiftKey && slash.value.length) {
     event.preventDefault();
@@ -504,8 +513,8 @@ function remember(decision: "project" | "always") {
 /** While a turn runs: the note goes now by default; queueing and independent workers wait in this menu. */
 function noteMenu(event: MouseEvent) {
   openMenu(event, [
-    { label: "Send note now", hint: "Enter", disabled: !canSend.value, run: () => void send() },
-    { label: "Queue for next turn", hint: queueKey.value, disabled: !canQueue.value, run: () => void queueDraft() },
+    { label: "Send note now", hint: queuesFirst.value ? undefined : "Enter", disabled: !(ready.value && canNote.value), run: () => void send(true) },
+    { label: "Queue for next turn", hint: queuesFirst.value ? "Enter" : queueKey.value, disabled: !canQueue.value, run: () => void queueDraft() },
     { label: "Send to independent worker", disabled: !canSendToWorker.value, run: () => void sendToWorker() },
   ], event.currentTarget as HTMLElement);
 }
@@ -637,7 +646,7 @@ onMounted(focus);
           <div v-if="slash.length" class="slash" @click.stop>
             <div class="slash-head">Commands</div>
             <button v-for="(c, i) in slash" :key="c.name" class="slash-row" :class="{ active: i === selected }" :title="c.reason ?? (c.usage ? `${c.name} ${c.usage}` : '')" @click="runCommand(c)" @mouseenter="selected = i">
-              <span class="mono">{{ c.name }}<span v-if="c.usage" class="usage"> {{ c.usage }}</span></span>
+              <span class="mono">{{ c.name }}<span v-if="c.usage" class="usage">{{ ` ${c.usage}` }}</span></span>
               <span class="slash-detail truncate">{{ c.detail }}</span>
               <span v-if="c.kind !== 'desktop'" class="kind" :class="c.kind">{{ c.kind === 'terminal' ? 'Terminal' : c.kind === 'skill' ? 'Skill' : 'Custom' }}</span>
             </button>
@@ -668,7 +677,7 @@ onMounted(focus);
             <Icon name="help" :size="13" />
             <span>Dial can't look inside video or audio until FFmpeg is installed.</span>
           </template>
-          <label v-else class="media-toggle" :title="mediaNative ? 'This model takes the audio or video itself; files over 14 MiB get frames and a transcript instead' : snap.model?.acceptsImages === false ? 'This model cannot view images, so only speech is transcribed' : 'Frames go to the model as images; the transcript is saved next to the file'">
+          <label v-else class="media-toggle" :title="mediaNative ? 'This model takes the audio or video itself; files over 14 MiB are re-encoded smaller with FFmpeg, and only recordings too long for that get frames and a transcript instead' : snap.model?.acceptsImages === false ? 'This model cannot view images, so only speech is transcribed' : 'Frames go to the model as images; the transcript is saved next to the file'">
             <input type="checkbox" :checked="mediaAttached.some((a) => !a.skipMedia)" @change="setMediaPrepare(($event.target as HTMLInputElement).checked)" />
             {{ mediaLabel }}
           </label>
@@ -729,12 +738,14 @@ onMounted(focus);
             @compact="engine.compact(snap)"
           />
           <button
-            v-if="snap.voice.phase === 'off' && snap.connection.state === 'live' && !(snap.turnRunning && steering)"
+            v-if="voiceActive || (snap.connection.state === 'live' && !(snap.turnRunning && steering))"
+            type="button"
             class="attach mic"
-            :disabled="snap.turnRunning"
-            aria-label="Talk to Dial"
-            :title="snap.turnRunning ? 'Voice mode starts once Dial finishes' : 'Talk to Dial: speak, and hear the answer'"
-            @click="engine.voiceStart()"
+            :disabled="!voiceActive && snap.turnRunning"
+            aria-label="Voice mode"
+            :aria-pressed="voiceActive"
+            :title="voiceActive ? 'End voice mode' : snap.turnRunning ? 'Wait for Dial to finish, then talk' : 'Talk to Dial: speak, and hear the answer'"
+            @click="voiceActive ? engine.voiceStop() : engine.voiceStart()"
           >
             <Icon name="mic" :size="16" />
           </button>
@@ -742,7 +753,7 @@ onMounted(focus);
             <Icon name="stop" :size="14" />
           </button>
           <span v-if="snap.turnRunning && steering" class="split">
-            <button class="send labeled" :disabled="!canSend" title="Send note now (Enter)" @click.stop="send">Send note</button>
+            <button class="send labeled" :disabled="!canSend" title="Send note now (Enter)" @click.stop="send()">Send note</button>
             <button
               class="send caret"
               :disabled="!canQueue && !canSendToWorker"
@@ -761,7 +772,7 @@ onMounted(focus);
             <button
               class="send labeled"
               :disabled="!canQueue"
-              title="Queue for the next turn (Enter): files can't go in a note"
+              :title="queuesFirst ? 'Queue for when Dial finishes (Enter)' : 'Queue for the next turn (Enter): files can\'t go in a note'"
               @click.stop="queueDraft"
             >
               Queue for next turn
@@ -783,14 +794,14 @@ onMounted(focus);
             :disabled="!canSend"
             title="Send (Enter)"
             aria-label="Send"
-            @click.stop="send"
+            @click.stop="send()"
           >
             <Icon name="arrowUp" :size="16" />
           </button>
         </div>
       </div>
       <div v-if="draft.sending && !snap.turnRunning && snap.connection.state !== 'starting'" class="caption" role="status">Submitting prompt…</div>
-      <div v-if="caption" class="caption" role="status">
+      <div v-if="caption" class="caption" :class="{ connecting: snap.historyLoading }" role="status">
         <span class="truncate">{{ caption }}</span>
       </div>
     </div>
@@ -800,6 +811,7 @@ onMounted(focus);
 
 <style scoped>
 .dock {
+  position: relative;
   flex: none;
   padding: 0 var(--space-xl) 16px;
   scrollbar-gutter: stable both-edges;
@@ -813,11 +825,11 @@ onMounted(focus);
 }
 .card {
   padding: 12px 14px;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   background: var(--glass);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--border-strong);
+  border: var(--edge) solid var(--ink);
 }
 .card.approval {
   border-color: color-mix(in srgb, var(--warning) 45%, var(--border-strong));
@@ -935,8 +947,8 @@ onMounted(focus);
   background: var(--glass);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 4px 20px rgb(0 0 0 / 18%);
+  /* The one bold block on the page: an ink outline. */
+  border: var(--edge) solid var(--ink);
   cursor: text;
   transition:
     border-color 140ms var(--ease),
@@ -1049,7 +1061,7 @@ onMounted(focus);
 .attach:disabled {
   opacity: 0.4;
 }
-/* The mic shows while the composer is in use, so the idle bar stays quiet. */
+/* Keep the active toggle visible even when the composer is not in use. */
 .mic {
   width: 32px;
   height: 32px;
@@ -1057,7 +1069,11 @@ onMounted(focus);
   border-radius: 50%;
   transition: opacity 140ms var(--ease);
 }
-.composer:not(:hover):not(:focus-within) .mic {
+.mic[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--active);
+}
+.composer:not(:hover):not(:focus-within) .mic[aria-pressed="false"] {
   opacity: 0;
 }
 .slash {
@@ -1183,7 +1199,7 @@ onMounted(focus);
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
 }
 .composer:focus-within {
-  border-color: var(--focus-border);
+  border-color: var(--ink);
 }
 textarea {
   display: block;
@@ -1218,7 +1234,8 @@ textarea::placeholder {
   place-items: center;
   width: 32px;
   height: 32px;
-  border-radius: var(--radius-md);
+  border-radius: 50%;
+  border: var(--edge) solid var(--ink);
   background: var(--accent);
   color: var(--on-accent);
   transition:
@@ -1266,6 +1283,13 @@ textarea::placeholder {
   backdrop-filter: var(--glass-blur);
   font-size: var(--text-sm);
   color: var(--text-muted);
+}
+.caption.connecting {
+  position: absolute;
+  inset: auto 0 0;
+  max-width: calc(100% - 2 * var(--space-xl));
+  padding-block: 0;
+  line-height: 16px;
 }
 
 .pop-enter-active,

@@ -3,8 +3,7 @@
 
 const LIMIT = 50;
 
-/** The entry at the top of the view and how far its top sat below the view's top (px). Survives
- * older entries being drawn at an estimated height (see {@link renderLazily}). */
+/** The entry at the top of the view and its offset from the viewport's top (px). */
 export interface ScrollAnchor {
   entry: number;
   offset: number;
@@ -52,58 +51,8 @@ export function savedAnchor(key: string | null): ScrollAnchor | null {
   return key ? positions.get(key)?.anchor ?? null : null;
 }
 
-/** How many of the newest entries always render fully. */
-export const EAGER_ENTRIES = 40;
-
-/**
- * Whether entry `index` of `total` may skip rendering while off screen (`content-visibility:
- * auto`): only older entries, and never one a search or jump is about to scroll to.
- */
-export function renderLazily(index: number, total: number, targets: readonly number[] = [], eager = EAGER_ENTRIES): boolean {
-  return index < total - eager && !targets.includes(index);
-}
-
-// One observer per transcript, but notify only the answer that is coming into view. Observe
-// the row itself: its Markdown may be skipped by content-visibility and have no layout yet.
-const nearViewports = new WeakMap<Element, { observer: IntersectionObserver; draw: Map<Element, () => void> }>();
-export function whenNearChatViewport(viewport: Element, row: Element, ready: () => void): () => void {
-  let watcher = nearViewports.get(viewport);
-  if (!watcher) {
-    const draw = new Map<Element, () => void>();
-    const observer = new IntersectionObserver((changes) => {
-      for (const { target, isIntersecting } of changes) if (isIntersecting) draw.get(target)?.();
-    }, { root: viewport, rootMargin: '1600px 0px' });
-    watcher = { observer, draw };
-    nearViewports.set(viewport, watcher);
-  }
-  const { observer, draw } = watcher;
-  draw.set(row, ready);
-  observer.observe(row);
-  return () => {
-    draw.delete(row);
-    observer.unobserve(row);
-  };
-}
-
-/** Characters of prose on one line of the conversation column, and the height of such a line (px). */
-const LINE_CHARS = 90;
-const LINE_HEIGHT = 22;
-
-/**
- * A first height (px) for a message that has not been laid out yet (see {@link renderLazily}): its
- * lines as they would wrap, plus the row's own spacing. Only an estimate, so the scrollbar and a
- * jump land near the right place; the browser keeps the measured height once the row has shown.
- */
-export function estimatedHeight(text: string): number {
-  let lines = 0;
-  for (let start = 0; ;) {
-    const end = text.indexOf('\n', start);
-    lines += Math.max(1, Math.ceil(((end < 0 ? text.length : end) - start) / LINE_CHARS));
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return Math.min(6000, 40 + lines * LINE_HEIGHT);
-}
+/** Number of transcript entries drawn initially and in each older batch. */
+export const HISTORY_BATCH = 40;
 
 /** Fallback for webviews without native scroll anchoring. Only live rows wholly above the
  * viewport contribute; detached elements also report a zero rect (including bottom = 0). */

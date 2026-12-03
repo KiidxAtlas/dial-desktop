@@ -107,6 +107,7 @@ watch(open, (isOpen, _, cleanup) => {
       :class="{ on: !!active }"
       :style="active ? { '--id-accent': active.accent || 'var(--accent)' } : undefined"
       :title="active ? `Active Identity: ${active.name} — click to switch or edit` : 'Switch agent Identity for this session'"
+      :aria-label="active ? `Identity: ${active.name}` : 'Identity'"
       aria-haspopup="menu"
       :aria-expanded="open"
       @click="toggle"
@@ -217,8 +218,8 @@ watch(open, (isOpen, _, cleanup) => {
   height: 26px;
   max-width: 165px;
   padding: 0 8px;
-  border-radius: 7px;
-  font-size: 12px;
+  border-radius: var(--radius-sm);
+  font: 12px / 1 var(--font-label);
   color: var(--text-muted);
   background: transparent;
   transition: background 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
@@ -229,21 +230,25 @@ watch(open, (isOpen, _, cleanup) => {
 }
 .pill-btn.on {
   color: var(--text);
-  font-weight: 500;
-  background: color-mix(in srgb, var(--id-accent, var(--accent)) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--id-accent, var(--accent)) 35%, transparent);
+  font-weight: 700;
+  background: color-mix(in srgb, var(--id-accent, var(--accent)) 20%, transparent);
+  box-shadow: inset 0 0 0 var(--edge) var(--id-accent, var(--accent));
 }
 .pill-btn.on:hover {
-  background: color-mix(in srgb, var(--id-accent, var(--accent)) 20%, transparent);
+  background: color-mix(in srgb, var(--id-accent, var(--accent)) 28%, transparent);
 }
 .glyph {
   flex: none;
   font-size: 12px;
   line-height: 1;
-  color: var(--id-accent, var(--accent));
+  color: color-mix(in srgb, var(--id-accent, var(--accent)), var(--ink) var(--glyph-shade));
 }
 .label { min-width: 0; }
 .chev { flex: none; opacity: 0.65; }
+/* A narrow composer keeps the model name readable; an unset Identity shows only its icon. */
+@container composer-bar (max-width: 520px) {
+  .pill-btn:not(.on) .label { display: none; }
+}
 
 .popover {
   position: absolute;

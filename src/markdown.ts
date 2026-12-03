@@ -139,15 +139,21 @@ const renderImage = md.renderer.rules.image!;
 md.renderer.rules.image = (tokens, idx, options, env, renderer) => {
   const token = tokens[idx];
   const src = token.attrGet("src");
+  const alt = renderer.renderInlineAsText(token.children ?? [], options, env) || src || "image";
+  const relative = src && /^(?![\\/]|[a-z][a-z\d+.-]*:)[^?#]+$/i.test(src);
+  const media = relative && src.match(/\.(gif|mp4|m4v|mov|webm)$/i);
+  if (media) {
+    const kind = media[1].toLowerCase() === 'gif' ? 'gif' : 'video';
+    return `<span data-workspace-media="${escape(src)}" data-kind="${kind}">${escape(alt)}</span>`;
+  }
   // Relative raster images belong to the workspace and load through the app. The CSP blocks every
   // other image except inline data, so show those as a link or label instead of a broken icon.
-  if (src && /^(?![\\/]|[a-z][a-z\d+.-]*:)[^?#]+\.(png|jpe?g|gif|webp)$/i.test(src)) {
+  if (relative && /\.(png|jpe?g|webp)$/i.test(src)) {
     token.attrSet("data-workspace-image", src);
     token.attrs?.splice(token.attrIndex("src"), 1);
     return renderImage(tokens, idx, options, env, renderer);
   }
   if (src && /^data:image\/(png|jpeg|gif|webp);/i.test(src)) return renderImage(tokens, idx, options, env, renderer);
-  const alt = renderer.renderInlineAsText(token.children ?? [], options, env) || src || "image";
   const label = escape(`Image: ${alt}`);
   return src && /^https?:/i.test(src) ? `<a href="${escape(src)}">${label}</a>` : `<span class="image-ref">${label}</span>`;
 };

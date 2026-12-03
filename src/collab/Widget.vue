@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, ref, watch } from 'vue';
+import { displayModelName } from '../modelName';
 import Icon from '../components/Icon.vue';
+import CollabResearchResults from '../components/CollabResearchResults.vue';
 import { MAX_FILE_BYTES } from '../attachmentFormats';
 import { createMarkdownStream } from '../markdown';
 import {
@@ -47,12 +49,32 @@ const live = computed(() => view.value.live ?? idle);
 const text = computed(() => shownText(view.value));
 const htmlParts = computed(() => (text.value ? renderMarkdown(text.value, live.value.working) : []));
 const links = computed(() => extractLinks(text.value));
-const line = computed(() => statusLine(view.value, status.value));
+const notice = ref<number | null>(null);
+// A notice stays in the view until something replaces it; once the chat moves on it is old news.
+const line = computed(() => statusLine(view.value.notice?.[0] === notice.value ? { ...view.value, notice: null } : view.value, status.value));
 const speaking = computed(() => !!view.value.speakReplies);
 const asking = computed(() => awaitingAnswer(live.value));
 const mind = computed(() => view.value.mind ?? null);
 const aside = computed(() => asideLine(mind.value));
 const hasResearch = computed(() => !!mind.value?.tasks.length);
+// The reply the user has seen: anything newer while folded marks the fold control.
+const seenReply = ref<number | null>(null);
+watch(
+  () => [view.value.generation, view.value.expanded, view.value.reply?.[0] ?? null] as const,
+  ([generation, expanded, reply], previous) => {
+    if (expanded || previous?.[0] !== generation) seenReply.value = reply;
+  },
+  { immediate: true },
+);
+const unread = computed(() => !view.value.expanded && !live.value.working
+  && !!view.value.reply && view.value.reply[0] !== seenReply.value);
+// Folded, the status shares the header row so the widget keeps its compact height.
+const foldedLine = computed(() => {
+  if (view.value.expanded) return '';
+  if (line.value || aside.value) return line.value || aside.value;
+  if (live.value.working) return 'Working…';
+  return unread.value ? 'New reply' : '';
+});
 const isResearching = computed(() => !!mind.value?.tasks.some((task) => task.state === 'running'));
 const canCapture = computed(() => !!view.value.canCapture && !!transport.capture);
 const busy = computed(() => live.value.working && !asking.value);
@@ -81,7 +103,6 @@ async function startResearch() {
     if (ok) {
       researchTopic.value = '';
       researchOpen.value = false;
-      status.value = topic ? `Researching: ${topic}` : 'Researching project & memory…';
     }
   } finally {
     researchBusy.value = false;
@@ -115,6 +136,7 @@ void transport.subscribe((next) => {
   if (disposed || next.revision <= view.value.revision) return;
   if (next.generation !== view.value.generation) {
     draft.value = status.value = '';
+    notice.value = null;
     images.value = [];
     sending.value = false;
     capturing.value = false;
@@ -129,6 +151,7 @@ void transport.subscribe((next) => {
   const fresh = next.reply && next.reply[0] !== view.value.reply?.[0];
   const moved = (next.live?.activity ?? null) !== (view.value.live?.activity ?? null);
   if (fresh || moved || (next.notice && next.notice[0] !== view.value.notice?.[0])) status.value = '';
+  if ((fresh || moved) && next.notice && next.notice[0] === view.value.notice?.[0]) notice.value = next.notice[0];
   view.value = next;
 }).then((unsubscribe) => {
   if (disposed) unsubscribe();
@@ -140,12 +163,12 @@ onScopeDispose(() => {
   stop?.();
 });
 
-watch(draft, async () => {
+watch([draft, () => view.value.expanded], async () => {
   await nextTick();
   const field = composer.value;
   if (!field) return;
   field.style.height = '';
-  field.style.height = `${Math.min(field.scrollHeight, 76)}px`;
+  field.style.height = `${Math.min(field.scrollHeight, view.value.expanded ? 76 : 24)}px`;
 });
 
 watch(text, async () => {
@@ -203,7 +226,7 @@ async function send(choice?: string) {
     if (disposed || view.value.generation !== generation || (question && live.value.question && live.value.question.id !== question.id)) return;
     if (choice === undefined && draft.value === original) draft.value = '';
     if (!question && images.value === attached) images.value = [];
-    status.value = question ? 'Answered.' : 'Sent…';
+    status.value = live.value.activity ? '' : question ? 'Answered.' : 'Sent…';
   } catch (error) {
     if (!disposed && view.value.generation === generation && (!question || live.value.question?.id === question.id)) status.value = String(error);
   } finally {
@@ -315,7 +338,8 @@ function removeImage(index: number) {
 }
 
 async function toggleReply() {
-  await act((generation) => transport.expand(generation, !view.value.expanded));
+  // Folding from the widget's own control is remembered for the next time it opens.
+  await act((generation) => transport.expand(generation, !view.value.expanded, true));
 }
 
 function toggleSpeech() {
@@ -346,6 +370,7 @@ async function pickModel(provider: string, modelId: string) {
   await act((generation) => transport.chooseModel(generation, provider, modelId));
 }
 
+const chipModel = computed(() => view.value.model ? displayModelName(view.value.model) : 'Default');
 const featured = computed(() => menu.value?.choices.filter((choice) => choice.featured) ?? []);
 const others = computed(() => menu.value?.choices.filter((choice) => !choice.featured) ?? []);
 const isCurrent = (provider: string, modelId: string) => menu.value?.current?.[0] === provider && menu.value?.current?.[1] === modelId;
@@ -360,11 +385,12 @@ function drag(event: MouseEvent) {
 </script>
 
 <template>
-  <main v-if="view.generation !== null" class="widget" :class="{ working: live.working }" aria-label="Dial Collab">
+  <main v-if="view.generation !== null" class="widget" :class="{ working: live.working, folded: !view.expanded }" aria-label="Dial Collab">
     <header class="top" @mousedown.left.self.prevent="drag">
-      <div class="brand" :title="view.project ? `Collab · ${view.project}` : 'Collab'">
-        <span class="brand-dot" :class="{ live: live.working }" aria-hidden="true" />
-        <span class="project">{{ view.project || 'Collab' }}</span>
+      <div class="brand" :title="foldedLine || (view.project ? `Collab · ${view.project}` : 'Collab')">
+        <span class="brand-dot" :class="{ live: live.working, unread }" aria-hidden="true" />
+        <span v-if="foldedLine" class="project folded-line" role="status">{{ foldedLine }}</span>
+        <span v-else class="project">{{ view.project || 'Collab' }}</span>
       </div>
       <div class="grip" title="Drag to move" @mousedown.left.prevent="drag"><span /></div>
       <div class="top-actions">
@@ -385,14 +411,14 @@ function drag(event: MouseEvent) {
         <li v-for="choice in featured" :key="`${choice.provider}/${choice.modelId}`" role="none">
           <button type="button" role="menuitemradio" :aria-checked="isCurrent(choice.provider, choice.modelId)" @click="pickModel(choice.provider, choice.modelId)">
             <Icon v-if="isCurrent(choice.provider, choice.modelId)" name="check" :size="12" class="check-icon" />
-            <span class="model-name">{{ choice.label }}</span>
+            <span class="model-name" :title="choice.modelId">{{ displayModelName(choice.label || choice.modelId) }}</span>
           </button>
         </li>
         <li v-if="others.length" class="group" role="separator">More models</li>
         <li v-for="choice in others" :key="`${choice.provider}/${choice.modelId}`" role="none">
           <button type="button" role="menuitemradio" :aria-checked="isCurrent(choice.provider, choice.modelId)" @click="pickModel(choice.provider, choice.modelId)">
             <Icon v-if="isCurrent(choice.provider, choice.modelId)" name="check" :size="12" class="check-icon" />
-            <span class="model-name">{{ choice.label }}</span>
+            <span class="model-name" :title="choice.modelId">{{ displayModelName(choice.label || choice.modelId) }}</span>
             <small>{{ choice.provider }}</small>
           </button>
         </li>
@@ -448,6 +474,8 @@ function drag(event: MouseEvent) {
           {{ live.working ? '' : 'Ask anything or talk through what you’re working on.' }}
         </div>
 
+        <CollabResearchResults v-if="mind?.findings?.length" :key="view.generation" :findings="mind.findings" />
+
         <div v-if="live.approval" class="prompt" role="alert">
           <p :title="live.approval.summary">
             <strong>Allow {{ live.approval.tool }}?</strong> {{ live.approval.summary }}
@@ -469,11 +497,11 @@ function drag(event: MouseEvent) {
       </template>
     </section>
 
-    <div v-if="line || aside || live.working" class="status" role="status" :title="line || aside">
+    <div v-if="view.expanded && (line || aside || live.working)" class="status" role="status" :title="line || aside">
       <span v-if="live.working" class="status-dot" aria-hidden="true" />
       <span class="status-line">{{ line || aside }}</span>
       <button
-        v-if="hasResearch && !line"
+        v-if="hasResearch"
         type="button"
         class="inline-link"
         :title="mind!.held ? 'Resume background research' : 'Pause background research'"
@@ -589,7 +617,7 @@ function drag(event: MouseEvent) {
         type="button"
         class="tool-btn"
         :aria-pressed="researchOpen || isResearching"
-        :title="isResearching ? 'Researching project · click to queue another topic' : 'Research project, verify memory & suggest next steps'"
+        :title="isResearching ? 'Research in progress · click to queue another topic' : 'Research a topic or review the project and memory'"
         aria-label="Research project or topic"
         @click="toggleResearchBar"
       >
@@ -599,18 +627,19 @@ function drag(event: MouseEvent) {
         type="button"
         class="model-chip"
         :aria-expanded="!!menu"
-        :title="`Model: ${view.model ?? 'Default'} · click to switch`"
+        :title="`Model: ${chipModel} · click to switch`"
         @click="openModels"
       >
-        <span class="model-chip-label">{{ view.model ?? 'Default' }}</span>
+        <span class="model-chip-label">{{ chipModel }}</span>
         <Icon name="chevronDown" :size="11" />
       </button>
       <button
         type="button"
         class="tool-btn fold"
+        :class="{ unread }"
         :aria-expanded="view.expanded"
-        :aria-label="view.expanded ? 'Collapse' : 'Expand'"
-        :title="view.expanded ? 'Collapse' : 'Expand'"
+        :aria-label="view.expanded ? 'Collapse' : unread ? 'Expand · new reply' : 'Expand'"
+        :title="view.expanded ? 'Collapse' : unread ? 'Expand to read the new reply' : 'Expand'"
         @click="toggleReply"
       >
         <Icon :name="view.expanded ? 'chevronDown' : 'chevronUp'" :size="14" />
@@ -692,6 +721,18 @@ function drag(event: MouseEvent) {
 .brand-dot.live {
   background: var(--accent);
   animation: pulse 1.2s ease-in-out infinite alternate;
+}
+
+.brand-dot.unread {
+  background: var(--accent);
+}
+
+.folded-line {
+  font-weight: 400;
+}
+
+.working .folded-line {
+  color: var(--text);
 }
 
 @keyframes pulse {
@@ -1345,7 +1386,25 @@ textarea::placeholder {
 }
 
 .fold {
+  position: relative;
   margin-left: auto;
+}
+
+.fold.unread::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+/* Folded: header, composer and controls only, within the compact window height. */
+.widget.folded textarea {
+  max-height: 24px;
 }
 
 .lightbox {

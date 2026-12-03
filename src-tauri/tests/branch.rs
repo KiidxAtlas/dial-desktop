@@ -1,6 +1,7 @@
-use dial_client::{Client, Launch};
-use dial_desktop::engine::fork_before;
+use dial_client::Launch;
+use dial_desktop::engine::{Engine, ForkBefore};
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Run with an isolated temporary HOME and DIAL_TEST_ROOT; needs an installed Dial.
@@ -14,21 +15,27 @@ fn branch_preserves_source_and_files() {
         .args(["--model", "test", "--endpoint", "http://127.0.0.1:1/v1"])
         .current_dir(&root);
     let wait = Duration::from_secs(30);
-    let mut original = Client::connect(&launch, wait).unwrap();
-    let source = original.ready().session_id.clone();
+    let original = Engine::spawn(launch.clone(), Arc::new(|| {}));
+    let state = original.rpc("state", json!({})).unwrap().recv_timeout(wait).unwrap().unwrap();
+    let source = state["session_id"].as_str().unwrap().to_owned();
     original
-        .call(
+        .rpc(
             "seed_context",
             json!({"messages":["continue","middle","continue","later"]}),
-            wait,
         )
+        .unwrap().recv_timeout(wait).unwrap()
         .unwrap();
-    let id = fork_before(&launch, &source, "continue", 2, 2).unwrap();
+    let result = original.fork_before(ForkBefore {
+        workspace_root: state["workspace"]["root"].as_str().unwrap().to_owned(),
+        session_id: source.clone(), prompt: "continue".into(), occurrence: 2, matches: 2,
+    }).unwrap().recv_timeout(wait).unwrap().unwrap();
+    let id = ForkBefore::copied_session(&source, &result).unwrap();
     assert_ne!(id, source);
-    let mut copy = Client::connect(&launch, wait).unwrap();
-    copy.call("resume", json!({"session_id":id}), wait).unwrap();
-    let history = |client: &mut Client| {
-        client.call("messages_page", json!({}), wait).unwrap()["messages"]
+    let rpc = |method, params| original.rpc(method, params).unwrap().recv_timeout(wait).unwrap().unwrap();
+    assert_eq!(rpc("state", json!({}))["session_id"], source);
+    assert_eq!(rpc("list_sessions", json!({"include_empty":true}))["total"], 2);
+    let history = |page: serde_json::Value| {
+        page["messages"]
             .as_array()
             .unwrap()
             .iter()
@@ -36,9 +43,9 @@ fn branch_preserves_source_and_files() {
             .map(|m| m["content"].clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(history(&mut copy), vec![json!("continue"), json!("middle")]);
+    assert_eq!(history(rpc("session_messages", json!({"session_id":id}))), vec![json!("continue"), json!("middle")]);
     assert_eq!(
-        history(&mut original),
+        history(rpc("messages_page", json!({}))),
         vec![
             json!("continue"),
             json!("middle"),

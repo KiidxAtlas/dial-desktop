@@ -453,7 +453,14 @@ export const engine = {
     const snap = snapshot.value;
     return snap?.workspace ? call("new_session", { workspaceRoot: snap.workspace.root, sessionId: snap.sessionId, onlyIfIdle }) : Promise.resolve(false);
   },
-  resume: (sessionId: string, workspaceRoot?: string, waitForClose = false) => call("resume", { sessionId, workspaceRoot, waitForClose }),
+  async resume(sessionId: string, workspaceRoot?: string, waitForClose = false) {
+    try {
+      return await invoke<"local" | "external">("resume", { sessionId, workspaceRoot, waitForClose });
+    } catch (error) {
+      showToast(String(error));
+      return false as const;
+    }
+  },
   searchTranscripts: (workspaceRoot: string, query: string, limit: number) =>
     invoke<import("./types").TranscriptResults>("search_transcripts", { workspaceRoot, query, limit }),
   setupAtomic: () => invoke<boolean>('atomic_engine_setup'),
@@ -492,14 +499,16 @@ export const engine = {
    * Copy the conversation up to (not including) a prompt and open the copy; resolves to the copy's
    * id, or `null` when cancelled or it failed. `edit` words the confirmation for "Edit from here".
    */
-  async forkBefore(root: string, sessionId: string, prompt: string, occurrence: number, matches: number, edit = false): Promise<string | null> {
+  async forkBefore(snap: OpenSnapshot, prompt: string, occurrence: number, matches: number, edit = false): Promise<string | null> {
+    if (!snap.sessionId) return null;
+    const root = snap.workspace.root;
     try {
       const question = edit
         ? "Create a copy ending before this prompt and put the prompt in the box to edit? The original conversation and working files stay unchanged."
         : "Create a copy ending before this prompt? The original conversation and working files stay unchanged.";
       if (!await ask(question, { title: edit ? "Edit from this message?" : "Fork from this message?", okLabel: edit ? "Edit in a copy" : undefined })) return null;
-      const id = await invoke<string>("fork_before", { workspaceRoot: root, sessionId, prompt, occurrence, matches });
-      if (snapshot.value?.workspace?.root === root && snapshot.value.sessionId === sessionId) await engine.resume(id, root);
+      const id = await invoke<string>("fork_before", { ...sessionDestination(snap), prompt, occurrence, matches });
+      if (sameSessionWorker(snapshot.value, snap)) await engine.resume(id, root);
       else showToast("Fork created in the original project");
       return id;
     } catch (e) {
@@ -658,6 +667,8 @@ export const files = {
   readClipboardFilePaths: () => isTauri() ? invoke<string[]>('read_clipboard_file_paths') : Promise.resolve([]),
   readTranscriptImage: (workspaceRoot: string, path: string) =>
     invoke<ImageFile>("read_transcript_image", { workspaceRoot, path }),
+  readTranscriptVideo: (workspaceRoot: string, path: string) =>
+    invoke<string>("read_transcript_video", { workspaceRoot, path }),
   /** Open a project image in the system's default viewer (Preview on a Mac). */
   openTranscriptImage: (workspaceRoot: string, path: string) =>
     invoke<void>("open_transcript_image", { workspaceRoot, path }).catch((error) => showToast(String(error))),

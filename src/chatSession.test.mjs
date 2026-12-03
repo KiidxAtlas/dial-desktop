@@ -2,9 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { alreadyDeleted, readTrash, updateTrash, trashKey } from './deferredDelete.ts';
 import { denyKeyLabel, isDenyKey, mayAnswerFrom } from "./approvalKeys.ts";
-import { initialReconnect, nextReconnect } from "./autoReconnect.ts";
+import { STABLE_LIVE_MS, initialReconnect, nextReconnect } from "./autoReconnect.ts";
 import { turnAnnouncement } from "./turnAnnounce.ts";
-import { estimatedHeight, readingOffsetChange, renderLazily, rememberScroll, savedAnchor, savedScroll } from "./chatScroll.ts";
+import { readingOffsetChange, rememberScroll, savedAnchor, savedScroll } from "./chatScroll.ts";
 
 test('Recently Deleted survives reload, deduplicates and restores only in its own project', () => {
   const values = new Map();
@@ -56,22 +56,33 @@ test("the deny key never fires while text is being edited", () => {
   assert.equal(mayAnswerFrom({ tagName: "DIV", isContentEditable: true }), false);
 });
 
-test("one automatic reconnect per outage, only for a session that was live", () => {
+test("automatic reconnect: once per outage, only for a session that was live, never in a loop", () => {
   const live = { state: "live", model: "m", engineVersion: null };
   const ended = { state: "ended" };
+  const starting = { state: "starting" };
   const failed = (problem) => ({ state: "failed", error: "boom", problem });
+  // Each step is [key, connection, ms]; time only matters for how long a session stayed live.
   const run = (steps) => {
     let state = initialReconnect;
-    return steps.map(([key, connection]) => {
-      const next = nextReconnect(state, key, connection);
+    return steps.map(([key, connection, now = 0]) => {
+      const next = nextReconnect(state, key, connection, now);
       state = next.state;
       return next.start;
     });
   };
-  // Live, then the engine goes: one countdown; the reconnect fails: no second one; live again resets.
-  assert.deepEqual(run([["s", live], ["s", ended], ["s", { state: "starting" }], ["s", failed("other")], ["s", live], ["s", ended]]), [false, true, false, false, false, true]);
+  // Live, then the engine goes: one countdown; the reconnect fails: no second one.
+  assert.deepEqual(run([["s", live], ["s", ended], ["s", starting], ["s", failed("other")]]), [false, true, false, false]);
+  // The replacement connects but the session fails again within moments: no restart loop.
+  const flapping = [["s", live, 0], ["s", ended, 60_000]];
+  for (let i = 0; i < 5; i++) flapping.push(["s", starting, 63_000 + i * 5000], ["s", live, 64_000 + i * 5000], ["s", ended, 66_000 + i * 5000]);
+  assert.deepEqual(run(flapping).filter(Boolean).length, 1);
+  // Staying live long enough earns another automatic try for a later outage.
+  assert.deepEqual(run([["s", live, 0], ["s", ended, 1000], ["s", starting, 4000], ["s", live, 5000], ["s", ended, 5000 + STABLE_LIVE_MS]]), [false, true, false, false, true]);
+  assert.deepEqual(run([["s", live, 0], ["s", ended, 1000], ["s", live, 5000], ["s", ended, 4999 + STABLE_LIVE_MS]]), [false, true, false, false]);
+  // Opening another session that is live starts fresh.
+  assert.deepEqual(run([["s", live], ["s", ended], ["t", live, 1], ["t", ended, 2]]), [false, true, false, true]);
   // Never connected (a startup failure) or a session opened onto a stopped engine: no automatic try.
-  assert.deepEqual(run([["s", { state: "starting" }], ["s", failed("other")]]), [false, false]);
+  assert.deepEqual(run([["s", starting], ["s", failed("other")]]), [false, false]);
   assert.deepEqual(run([["s", live], ["t", ended]]), [false, false]);
   // Reconnecting cannot install or update the engine.
   assert.deepEqual(run([["s", live], ["s", failed("missing")]]), [false, false]);
@@ -89,23 +100,6 @@ test("the live region announces turn state changes, not streaming or session swi
   assert.equal(turnAnnouncement(view({ turnRunning: true }), view()), "Dial finished");
   assert.equal(turnAnnouncement(view({ turnRunning: true }), view({ lastKind: "error" })), "Dial stopped with an error");
   assert.equal(turnAnnouncement(view({ key: "a", turnRunning: true }), view({ key: "b" })), null);
-});
-
-test("older entries render lazily, never the newest or one being scrolled to", () => {
-  assert.equal(renderLazily(0, 100), true);
-  assert.equal(renderLazily(59, 100), true);
-  assert.equal(renderLazily(60, 100), false, "the newest 40 always render");
-  assert.equal(renderLazily(5, 30), false, "short conversations render whole");
-  assert.equal(renderLazily(3, 100, [3]), false, "a find match or jump target renders");
-});
-
-test("a message not yet laid out is estimated from its wrapped lines", () => {
-  assert.equal(estimatedHeight(""), 62, "an empty message is one line");
-  assert.equal(estimatedHeight("short"), 62);
-  assert.equal(estimatedHeight("a\nb\nc"), 106, "one line per newline");
-  assert.equal(estimatedHeight("x".repeat(181)), 106, "a long line wraps at the column width");
-  assert.equal(estimatedHeight("a\n\nb"), 106, "a blank line still takes a line");
-  assert.equal(estimatedHeight("line\n".repeat(5000)), 6000, "capped, so one huge message cannot own the scrollbar");
 });
 
 test("a scroll position keeps the entry that was at the top", () => {

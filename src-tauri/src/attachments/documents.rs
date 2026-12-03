@@ -185,15 +185,24 @@ pub(crate) fn stage_prepared(
                 media.push(format!("{relative}/{name}"));
                 continue;
             }
-            prompt.push_str(&format!(
-                "\n  - Too large to send as {} input ({} MiB at most); frames and a transcript follow instead.",
-                if kind == super::media::Kind::Audio { "audio" } else { "video" },
-                MAX_NATIVE_BYTES / (1024 * 1024)
-            ));
+            // Too large, or a container the engine does not send: a smaller copy goes instead.
+            let what = if kind == super::media::Kind::Audio { "audio" } else { "video" };
+            match super::media::fit(&dest, kind, MAX_NATIVE_BYTES) {
+                Ok(fitted) => {
+                    let copy = format!("{relative}/{}", fitted.path.file_name().unwrap_or_default().to_string_lossy());
+                    prompt.push_str(&format!("\n  - Sent to the model as {what} input: `{copy}`, {}.", fitted.summary));
+                    media.push(copy);
+                    continue;
+                }
+                Err(why) => prompt.push_str(&format!(
+                    "\n  - Not sent as {what} input ({} MiB at most, and a smaller copy could not be made: {why}); frames and a transcript follow instead.",
+                    MAX_NATIVE_BYTES / (1024 * 1024)
+                )),
+            }
             prepare = Prepare::Frames;
         }
-        let room = super::media::MAX_FRAMES.saturating_sub(frames.len());
-        let want = if prepare == Prepare::Frames { super::media::FRAMES_PER_VIDEO.min(room) } else { 0 };
+        let room = super::media::MAX_SHEETS.saturating_sub(frames.len());
+        let want = if prepare == Prepare::Frames { super::media::SHEETS_PER_VIDEO.min(room) } else { 0 };
         let shown = |path: &Path| format!("{relative}/{}", path.file_name().unwrap_or_default().to_string_lossy());
         let prepared = super::media::prepare(&dest, kind, want, &shown, dial_home);
         for note in &prepared.notes {

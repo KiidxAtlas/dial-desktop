@@ -21,7 +21,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { OpenSnapshot } from "../types";
 import { openExternal, providerApi, showToast, type ProviderEvent } from "../bridge";
-import { mcpLoginRequest, openTaskTerminal, words as commandWords } from "../commandRunner";
+import { mcpLoginRequest, openScheduleLog, openTaskTerminal, words as commandWords } from "../commandRunner";
 import { dueLabel, nextRun, saveSchedule, schedulerHeadline, type SchedulerService, type SchedulerStatus } from "../schedules";
 import { applySaved, count, engineCall, loadEngineCommands, readable, tryEngine, usd, type SessionScope } from "../engineTools";
 import { installedPackages, listedSkills, type SkillPackage } from "../skills";
@@ -512,15 +512,17 @@ const rulePaths = ref("");
 const rulePersist = ref(true);
 const ruleBusy = ref(false);
 const words = (text: string) => text.split(/\s+/).filter(Boolean);
+const commandRule = computed(() => ruleTool.value.trim() === "bash");
+const canAddRule = computed(() => !ruleBusy.value && !!ruleTool.value.trim() && (!commandRule.value || !!rulePrefix.value.trim()));
 async function addRule() {
   const tool = ruleTool.value.trim();
-  if (!tool || ruleBusy.value) return;
+  if (!canAddRule.value) return;
   ruleBusy.value = true;
   try {
     const params = {
       effect: ruleEffect.value,
       tool,
-      command_prefix: tool === "bash" ? words(rulePrefix.value) : [],
+      command_prefix: commandRule.value ? words(rulePrefix.value) : [],
       paths: rulePaths.value.split(",").map((p) => p.trim()).filter(Boolean),
       persist: rulePersist.value,
     };
@@ -751,12 +753,12 @@ onBeforeUnmount(() => {
         <SGroup v-if="limitsError" title="Provider plan limits">
           <div class="s-card-pad bad small" role="alert">Couldn’t load provider limits: {{ limitsError }}</div>
         </SGroup>
-        <SGroup v-else-if="!providers.length || (snap.model?.provider === 'antigravity-cli' && !providers.some(p => p.provider === 'google-antigravity'))" title="Provider plan limits">
-          <SRow :label="providers.length ? 'Google plan limits not connected' : 'No provider limits to show'" description="Antigravity CLI sign-in doesn’t share plan limits with Dial. For Google plan limits, connect Google Antigravity under Provider account.">
+        <SGroup v-else-if="!providers.length" title="Provider plan limits">
+          <SRow label="No provider limits to show" :description="snap.model?.provider === 'antigravity-cli' ? 'Antigravity CLI sign-in doesn’t share plan limits with Dial.' : undefined">
             <button class="btn btn-secondary" @click="emit('providers')">Open Providers</button>
           </SRow>
         </SGroup>
-        <SGroup v-for="p in providers" :key="p.provider" class="cap" :title="p.provider === 'google-antigravity' ? 'Google Antigravity' : p.provider" :description="p.plan">
+        <SGroup v-for="p in providers" :key="p.provider" class="cap" :title="p.provider" :description="p.plan">
           <div v-if="p.error" class="s-card-pad bad small">{{ p.error }}</div>
           <div v-else-if="!p.limits.length" class="s-empty">No limits reported.</div>
           <SRow v-for="l in p.limits" :key="l.id" :label="l.label">
@@ -958,17 +960,17 @@ onBeforeUnmount(() => {
             <button class="s-link danger" @click="removeRule(r)">Remove</button>
           </div>
         </SGroup>
-        <SGroup title="Add a rule" description="For bash, give the start of the command (for example: git status). Paths are optional globs, separated by commas.">
+        <SGroup title="Add a rule" description="Use the exact engine permission ID, not a model tool name or action selector. For Shell commands use bash and enter a command prefix. Supported path rules accept comma-separated globs.">
           <form class="s-row stacked" @submit.prevent="addRule">
             <div class="inline">
               <SSegmented v-model="ruleEffect" :options="EFFECTS" label="Rule effect" />
-              <input v-model="ruleTool" class="s-input narrow mono" aria-label="Tool" placeholder="Tool, e.g. bash" />
-              <input v-if="ruleTool.trim() === 'bash'" v-model="rulePrefix" class="s-input grow mono" aria-label="Command starts with" placeholder="Command starts with, e.g. npm test" />
+              <input v-model="ruleTool" class="s-input narrow mono" aria-label="Engine permission ID" placeholder="Permission ID, e.g. bash" />
+              <input v-if="commandRule" v-model="rulePrefix" class="s-input grow mono" aria-label="Command starts with" placeholder="Command starts with, e.g. npm test" required />
             </div>
             <div class="inline">
               <input v-model="rulePaths" class="s-input grow mono" aria-label="Paths (optional)" placeholder="Paths (optional): src/**, docs/*.md" />
               <label class="opt"><SSwitch v-model="rulePersist" label="Save with this project" /> Save with project</label>
-              <button class="btn btn-primary" :disabled="!ruleTool.trim() || ruleBusy">Add rule</button>
+              <button class="btn btn-primary" :disabled="!canAddRule">Add rule</button>
             </div>
           </form>
         </SGroup>
@@ -1019,6 +1021,7 @@ onBeforeUnmount(() => {
               <div class="s-label"><b>{{ s.entry.prompt }}</b></div>
               <p class="s-desc">{{ [s.entry.every_secs && `Every ${s.entry.every_secs}s`, ...(s.entry.watch ?? []), s.access, (runnerActive || extra?.running) && nextLabel(s)].filter(Boolean).join(' · ') }}</p>
             </div>
+            <button class="s-link" @click="openScheduleLog(snap.workspace.root, s.entry.id)">Run log</button>
             <button class="s-link danger" @click="removeSchedule(s.entry)">Remove</button>
           </div>
         </SGroup>

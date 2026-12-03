@@ -189,6 +189,10 @@ fn second_turn(feed: &mut impl FnMut(Value), kind: Preview) {
     feed(
         json!({"event": "notice", "message": "Context compacted · 42k tokens freed", "lane": "divider"}),
     );
+    feed(
+        json!({"event":"tool_arguments","index":0,"id":"c7","name":"bash",
+            "delta":r#"{"command":"cargo test -p server limiter","check":true}"#}),
+    );
     tool(
         feed,
         "c7",

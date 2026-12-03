@@ -5,7 +5,7 @@ fn args(list: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
-fn defaults_to_a_live_engine_in_the_current_directory() {
+fn no_options_uses_defaults() {
     assert_eq!(parse(args(&[])).unwrap(), Cli::default());
 }
 
@@ -32,4 +32,12 @@ fn rejects_unknown_options_missing_values_and_extra_paths() {
     assert!(parse(args(&["--nope"])).unwrap_err().contains("--nope"));
     assert!(parse(args(&["--dial"])).is_err());
     assert!(parse(args(&["a", "b"])).unwrap_err().contains('b'));
+}
+
+#[test]
+fn removed_transports_do_not_silently_open_a_private_chat() {
+    for flag in ["--shared", "--watch-shared", "--shared-session", "--qualify-shared-startup"] {
+        let error = parse(args(&[flag, "project"])).unwrap_err();
+        assert_eq!(error, format!("unknown option `{flag}`"));
+    }
 }

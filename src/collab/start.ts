@@ -4,17 +4,17 @@ import { createApp } from 'vue';
 import Widget from './Widget.vue';
 import { idle, type Transport, type View } from './widgetTransport';
 
-import { appearancePreference, resolveTheme, systemThemeQuery } from '../appearancePrefs';
+import { appearancePreference, applyAppearanceTo, systemThemeQuery } from '../appearancePrefs';
 
 const darkQuery = systemThemeQuery();
-let theme = appearancePreference.read().theme;
+let prefs = appearancePreference.read();
 function applyTheme() {
-  document.documentElement.dataset.theme = resolveTheme(theme, darkQuery?.matches ?? true);
+  applyAppearanceTo(document.documentElement, prefs, darkQuery?.matches ?? true);
 }
 applyTheme();
 window.addEventListener('storage', (event) => {
   if (event.key !== null && event.key !== appearancePreference.key) return;
-  theme = appearancePreference.read().theme;
+  prefs = appearancePreference.read();
   applyTheme();
 });
 darkQuery?.addEventListener('change', applyTheme);
@@ -26,7 +26,7 @@ const native: Transport = {
     return () => { updates.onmessage = () => {}; };
   },
   send: (generation, text, images) => invoke('collab_widget_send', { generation, text, images: images?.length ? images : null }),
-  expand: (generation, expanded) => invoke('collab_widget_expand', { generation, expanded }),
+  expand: (generation, expanded, remember) => invoke('collab_widget_expand', { generation, expanded, remember: remember ?? false }),
   drag: (generation) => invoke('collab_widget_drag', { generation }),
   abort: (generation) => invoke('collab_widget_abort', { generation }),
   approve: (generation, approvalId, decision) => invoke('collab_widget_approve', { generation, approvalId, decision }),
@@ -49,10 +49,14 @@ const native: Transport = {
 // scripted turn (thinking, a tool, an approval, streamed text) so every state can be checked.
 function preview(): Transport {
   let update: (view: View) => void = () => {};
+  // Mirrors Desktop: folding with the widget's own control is remembered across reloads.
+  const FOLDED = 'dial.collabPreview.folded';
+  let folded = localStorage.getItem(FOLDED) === '1';
   let view: View = {
-    revision: 1, generation: 1, expanded: true, live: idle, project: 'dial', model: null, speakReplies: false,
+    revision: 1, generation: 1, expanded: !folded, live: idle, project: 'dial', model: null, speakReplies: false,
     reply: [1, 'Hey! What are we working on?'],
   };
+  let currentModel: [string, string] | null = null;
   const timers: number[] = [];
   function publish(patch: Partial<View>) {
     view = { ...view, ...patch, revision: view.revision + 1 };
@@ -69,23 +73,20 @@ function preview(): Transport {
       research();
     });
   }
-  // Like the host: the read-only worker takes the next queued task unless held, in the
-  // background, and the finding comes back as a proposal rather than a change.
+  // Research completes independently of the foreground chat and does not send a reply.
   function research() {
     const mind = view.mind;
     const next = mind?.tasks.find((task) => task.state === 'queued');
     if (!mind || mind.held || !next || mind.stepsLeft <= 0 || mind.tasks.some((task) => task.state === 'running')) return;
-    // The real worker runs beside the chat; the mock has one reply area, so wait for open questions.
-    if (view.live?.question) { later(1000, research); return; }
-    later(900, () => {
-      publish({ mind: { ...view.mind!, tasks: view.mind!.tasks.map((task) => task.id === next.id ? { ...task, state: 'running' } : task), stepsLeft: view.mind!.stepsLeft - 1 } });
-      later(2500, () => {
-        const now = view.mind!;
-        publish({ mind: { ...now, tasks: now.tasks.filter((task) => task.id !== next.id), unread: now.unread + 1,
-          proposals: [...now.proposals, { id: next.id, kind: 'post', title: 'A first Indie Hackers post', detail: 'Hey IH! We are building Dial, an AI coworker that… (draft)' }] } });
-        stream('Okay, Indie Hackers looks like the spot. Build logs do well there. I drafted a first post, want to see it?');
-      });
-    });
+    publish({ mind: { ...mind, tasks: mind.tasks.map((task) => task.id === next.id ? { ...task, state: 'running' } : task), stepsLeft: mind.stepsLeft - 1 } });
+    window.setTimeout(() => {
+      const current = view.mind!;
+      publish({ mind: { ...current,
+        tasks: current.tasks.filter((task) => task.id !== next.id),
+        findings: [{ id: next.id, goal: next.goal, result: `Preview only: report for ${next.goal}. No live research ran.`, failed: false }, ...current.findings].slice(0, 5),
+      } });
+      research();
+    }, 1800);
   }
   return {
     subscribe(fn) { update = fn; update(view); return Promise.resolve(() => {}); },
@@ -93,20 +94,20 @@ function preview(): Transport {
       if (view.live?.working) throw new Error('Wait for the Collab chat to finish first');
       stopAll();
       const answer = `Preview reply to “${text}”${images?.length ? ` with ${images.length} image(s)` : ''}. This text streams in word by word so the reply area, scrolling and Copy can be checked without a running engine.`;
-      publish({ expanded: true, live: { ...idle, working: true, activity: 'Thinking…' } });
+      publish({ expanded: view.expanded || !folded, live: { ...idle, working: true, activity: 'Thinking…' } });
       later(500, () => publish({ live: { ...idle, working: true, activity: 'Read README.md' } }));
       if (/approve|delete|run/i.test(text)) {
         pendingAnswer = answer;
         later(1000, () => publish({ live: { ...idle, working: true, activity: 'Waiting for your approval', approval: { id: 'preview-1', tool: 'bash', summary: 'rm -rf build/' } } }));
       } else if (/market|idea|plan/i.test(text)) {
         pendingAnswer = 'Got it. I’ll look into where people like that actually hang out and get back to you.';
-        publish({ mind: { tasks: [
+        publish({ mind: { ...view.mind, tasks: [...(view.mind?.tasks ?? []),
           { id: 11, goal: 'Compare Indie Hackers and r/SaaS posting rules', state: 'queued' },
           { id: 12, goal: 'Find what launch posts did well this month', state: 'queued' },
         ], leads: [
           { id: 1, title: 'Indie Hackers', why: 'Founders who match our audience post build logs there', source: 'https://www.indiehackers.com' },
           { id: 2, title: 'r/SaaS weekly thread', why: 'Self-promotion allowed in one thread', source: null },
-        ], proposals: [], unread: 0, checkInAt: null, held: false, stepsLeft: 6 } });
+        ], proposals: view.mind?.proposals ?? [], findings: view.mind?.findings ?? [], checkInAt: null, held: view.mind?.held ?? false, stepsLeft: 6 } });
         stream('Ugh, yeah, marketing’s rough when there’s no obvious place to start. Who are we trying to reach first?');
         later(120 * 22, () => publish({ live: { ...idle, working: true, activity: 'Waiting for your answer', question: { id: 'preview-q', text: 'Who should we reach first?', options: ['Indie developers', 'Small teams'], answerable: true } } }));
       } else {
@@ -125,9 +126,9 @@ function preview(): Transport {
     async research(_generation, topic) {
       const clean = topic?.trim();
       const goal = clean
-        ? `Research topic: ${clean} — analyze the project, verify memory claims, and propose next steps`
+        ? `Research topic: ${clean}`
         : 'Analyze the project, verify saved memory claims against the codebase, and identify next steps';
-      const nowMind = view.mind ?? { tasks: [], leads: [], proposals: [], unread: 0, checkInAt: null, held: false, stepsLeft: 6 };
+      const nowMind = view.mind ?? { tasks: [], leads: [], proposals: [], findings: [], checkInAt: null, held: false, stepsLeft: 6 };
       publish({
         mind: {
           ...nowMind,
@@ -138,7 +139,13 @@ function preview(): Transport {
       });
       research();
     },
-    async expand(_generation, expanded) { publish({ expanded }); },
+    async expand(_generation, expanded, remember) {
+      if (remember) {
+        folded = !expanded;
+        localStorage.setItem(FOLDED, folded ? '1' : '0');
+      }
+      publish({ expanded });
+    },
     async drag() {},
     async abort() { stopAll(); publish({ live: idle, notice: [view.revision + 1, 'Stopped.'] }); },
     async approve(_generation, _id, decision) {
@@ -150,13 +157,17 @@ function preview(): Transport {
     async close() { publish({ notice: [view.revision + 1, 'Preview: this would close the companion.'] }); },
     async voice() { publish({ voice: view.voice ? null : 'Microphone listening' }); },
     async models() {
-      return { current: ['anthropic', 'claude-sonnet'], choices: [
+      return { current: currentModel, choices: [
         { provider: 'anthropic', modelId: 'claude-sonnet', label: 'Claude Sonnet', featured: true },
         { provider: 'openai', modelId: 'gpt-5', label: 'GPT-5', featured: true },
-        { provider: 'local', modelId: 'qwen', label: 'Qwen 3 (local)', featured: false },
+        { provider: 'mlx', modelId: '/Users/me/.cache/huggingface/hub/models--mlx-community--Qwen3-8B-4bit/snapshots/0f1e2d', label: 'mlx-community/Qwen3-8B-4bit', featured: true },
       ] };
     },
-    async chooseModel(_generation, _provider, modelId) { publish({ model: modelId === 'claude-sonnet' ? 'Claude Sonnet' : modelId }); },
+    async chooseModel(_generation, provider, modelId) {
+      const choice = (await this.models!(1)).choices.find((c) => c.provider === provider && c.modelId === modelId);
+      currentModel = [provider, modelId];
+      publish({ model: choice?.label ?? modelId });
+    },
     async prefs(_generation, speakReplies) { publish({ speakReplies }); },
     async image() {
       return {

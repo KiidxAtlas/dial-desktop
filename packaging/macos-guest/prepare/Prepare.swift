@@ -374,6 +374,7 @@ final class OfflinePrepSession: NSObject, NSWindowDelegate, VZVirtualMachineDele
     private var vm: VZVirtualMachine?
     private var installer: VZMacOSInstaller?
     private var window: NSWindow?
+    private var setupHint: NSTextField?
     private var progressTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -613,30 +614,52 @@ final class OfflinePrepSession: NSObject, NSWindowDelegate, VZVirtualMachineDele
 
         OfflinePrepOutput.say("Installing macOS from the local restore image. This takes a while.")
         installer.install { [weak self] result in
-            Task { @MainActor in self?.installFinished(result) }
+            Task { @MainActor in await self?.installFinished(result) }
         }
     }
 
-    private func installFinished(_ result: Result<Void, Error>) {
+    private func installFinished(_ result: Result<Void, Error>) async {
         guard !finished else { return }
         progressTimer?.invalidate()
-        switch result {
-        case .failure(let error):
+        if case .failure(let error) = result {
             abort("installation failed: \(error.localizedDescription)", code: 1)
-        case .success:
-            OfflinePrepOutput.say("Install finished. Complete Setup Assistant in the window, then shut macOS down from the Apple menu.")
-            guard let machine = vm, machine.canStart else {
-                abort("the VM did not return to a stopped state after install", code: 1)
+        }
+        guard let machine = vm else {
+            abort("the installer VM is missing after install", code: 1)
+        }
+
+        // The installer can report success before Virtualization is ready to start the VM
+        // again. Keep the window open and yield the main queue so that state can settle.
+        OfflinePrepOutput.say("Install finished. Waiting for the virtual Mac to restart into Setup Assistant…")
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(60)
+        while machine.state != .stopped || !machine.canStart {
+            if machine.state == .error {
+                abort("the VM entered an error state after install, before Setup Assistant", code: 1)
             }
-            // The delegate is attached only for the setup VM, after the installer has finished. No
-            // delegate exists during the installer run, so a stop from that phase cannot publish success.
-            machine.delegate = self
-            setupStarted = true
-            machine.start { [weak self] result in
-                Task { @MainActor in
-                    if case .failure(let error) = result {
-                        self?.abort("could not start the VM for Setup Assistant: \(error.localizedDescription)", code: 1)
-                    }
+            if clock.now >= deadline {
+                abort("timed out waiting to start Setup Assistant after install (VM state: \(machine.state))", code: 1)
+            }
+            try? await clock.sleep(for: .milliseconds(250))
+            guard !finished else { return }
+        }
+
+        // No delegate exists during the installer run or its shutdown, so only the setup
+        // VM's clean shutdown can publish a usable base.
+        machine.delegate = self
+        setupStarted = true
+        machine.start { [weak self] result in
+            Task { @MainActor in
+                guard let self, !self.finished else { return }
+                switch result {
+                case .failure(let error):
+                    self.abort("could not start the VM for Setup Assistant: \(error.localizedDescription)", code: 1)
+                case .success:
+                    let guide = self.options.toolsISOPath == nil
+                        ? "Create a local account in Setup Assistant. When finished, shut down from the guest’s Apple menu; don’t close this window first."
+                        : "Create a local account in Setup Assistant. Then open DIAL_TOOLS in Finder and follow Start Here.txt. Shut down from the guest’s Apple menu; don’t close this window first."
+                    self.setupHint?.stringValue = guide
+                    OfflinePrepOutput.say(guide)
                 }
             }
         }
@@ -656,7 +679,7 @@ final class OfflinePrepSession: NSObject, NSWindowDelegate, VZVirtualMachineDele
             backing: .buffered,
             defer: false
         )
-        window.title = "Dial offline macOS base: complete Setup Assistant here only"
+        window.title = "Set up your virtual Mac · Dial"
         window.isReleasedWhenClosed = false
         window.delegate = self
 
@@ -664,7 +687,24 @@ final class OfflinePrepSession: NSObject, NSWindowDelegate, VZVirtualMachineDele
         view.virtualMachine = machine
         view.capturesSystemKeys = false
         view.autoresizingMask = [.width, .height]
-        window.contentView = view
+        let hint = NSTextField(wrappingLabelWithString: "Dial is installing macOS. Keep this window open; Setup Assistant starts when installation is ready.")
+        hint.font = .systemFont(ofSize: NSFont.systemFontSize)
+        let content = NSView()
+        for child in [hint as NSView, view] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(child)
+        }
+        NSLayoutConstraint.activate([
+            hint.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
+            hint.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            hint.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            view.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 10),
+            view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        ])
+        window.contentView = content
+        self.setupHint = hint
 
         window.center()
         window.makeKeyAndOrderFront(nil)

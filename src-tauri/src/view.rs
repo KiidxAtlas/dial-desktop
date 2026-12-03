@@ -219,6 +219,70 @@ pub struct Block {
     pub text: String,
 }
 
+/// Display-only classification. A card's label may be localized, shared by several actions,
+/// or supplied by an extension; neither it nor a public family name is a permission selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolActivity {
+    Read,
+    Inspect,
+    Search,
+    Write,
+    Edit,
+    Run,
+    Jobs,
+    Verify,
+    VerifyPlan,
+    Web,
+    WebSearch,
+    Image,
+    Plan,
+    Workers,
+    Ask,
+    Other,
+}
+
+impl ToolActivity {
+    fn of(name: &str, args: &Value) -> Self {
+        use ToolActivity::*;
+        let action = args
+            .get("action")
+            .map(|value| value.as_str().unwrap_or_default());
+        match (name, action) {
+            ("read", None | Some("file")) if args["fetch"] == true => Web,
+            ("read", None | Some("file")) | ("view" | "open", _) => Read,
+            ("read", Some("inspect" | "dependency")) | ("inspect" | "dep_source", _) => Inspect,
+            ("search", Some("paths" | "text" | "structure" | "ranked"))
+            | (
+                "search.paths" | "search.text" | "find" | "grep" | "glob" | "ast_search" | "list",
+                _,
+            ) => Search,
+            ("write" | "create", _) => Write,
+            ("edit", None | Some("modify" | "structural" | "revert"))
+            | ("ast_edit" | "revert_edit" | "delete" | "move", _) => Edit,
+            ("notebook", Some("read")) => Read,
+            ("notebook", Some("edit" | "insert" | "delete" | "move")) => Edit,
+            ("verify", _) if args["plan"] == true => VerifyPlan,
+            ("verify", _) => Verify,
+            ("bash", _) | ("shell", None | Some("run")) if args["check"] == true => Verify,
+            ("bash" | "run", _) | ("shell", None | Some("run")) => Run,
+            ("bg" | "background", None | Some("start")) | ("jobs", Some("start")) => Run,
+            ("bg" | "background" | "jobs" | "monitor", _) => Jobs,
+            ("web_search", _) => WebSearch,
+            ("web_fetch" | "fetch" | "web", _) => Web,
+            ("image_gen", _) | ("image_generate", Some("generate")) => Image,
+            (
+                "plan" | "todo" | "todos" | "update_plan" | "todo_write" | "finish" | "plan.finish",
+                _,
+            ) => Plan,
+            ("agent" | "task" | "delegate", _) => Workers,
+            ("ask", None | Some("questions" | "directory"))
+            | ("question" | "request_directory", _) => Ask,
+            _ => Other,
+        }
+    }
+}
+
 /// One tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,6 +290,8 @@ pub struct ToolView {
     /// Stable key for UI state such as expansion.
     pub key: String,
     pub label: String,
+    /// Semantic activity for fold summaries and actions; independent of the engine/card label.
+    pub activity: ToolActivity,
     pub target: String,
     /// Card tone: `tools`, `shell`, `edit`, `connect` or `workers`.
     pub tone: Option<String>,
@@ -247,6 +313,20 @@ pub struct ToolView {
 
 impl ToolView {
     pub fn new(index: usize, tool: &ToolEntry, workspace: &Workspace) -> Self {
+        let args = serde_json::from_str::<Value>(&tool.arguments).unwrap_or(Value::Null);
+        // Non-streamed calls may have no argument deltas. A settled plan receipt still
+        // identifies discovery and must not be counted as a check that passed.
+        let activity = if tool.name == "verify"
+            && tool
+                .result
+                .as_ref()
+                .and_then(|r| r.data.as_ref())
+                .is_some_and(|data| data["mode"] == "plan" && data["ran"] == false)
+        {
+            ToolActivity::VerifyPlan
+        } else {
+            ToolActivity::of(&tool.name, &args)
+        };
         let card = tool.card.as_ref();
         let label = card
             .map(|c| c.label.as_str())
@@ -269,10 +349,11 @@ impl ToolView {
             }),
             None if !tool.arguments.trim().is_empty() => Some(Block {
                 caption: "arguments",
-                text: serde_json::from_str::<Value>(&tool.arguments)
-                    .ok()
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                    .unwrap_or_else(|| tool.arguments.clone()),
+                text: if args.is_null() {
+                    tool.arguments.clone()
+                } else {
+                    serde_json::to_string_pretty(&args).unwrap_or_else(|_| tool.arguments.clone())
+                },
             }),
             None => None,
         };
@@ -314,18 +395,14 @@ impl ToolView {
             },
             label,
             target,
-            check: (tool.name == "verify"
-                && !serde_json::from_str::<Value>(&tool.arguments)
-                    .is_ok_and(|v| v["plan"] == true))
-                || (tool.name == "bash"
-                    && serde_json::from_str::<Value>(&tool.arguments)
-                        .is_ok_and(|v| v["check"] == true)),
+            activity,
+            check: activity == ToolActivity::Verify,
             tone: card.and_then(|c| c.tone.clone()),
             state: ToolState::of(tool),
             progress: tool.progress.clone().filter(|_| tool.result.is_none()),
             input,
             output,
-            images: shown_images(tool, workspace),
+            images: shown_images(tool, workspace, activity, &args),
             changed_paths,
             facts,
         }
@@ -357,16 +434,19 @@ fn change_preview(text: &str) -> Option<String> {
         .then(|| hunks.join("\n"))
 }
 
-/// The tool that generates images; its requested output names the image when history does not.
-const IMAGE_GEN: &str = "image_gen";
 /// Inline pictures per row, so a command that writes many images stays readable.
 const MAX_ROW_IMAGES: usize = 8;
 
 /// Images a settled, successful call shows inline, in order, inside the workspace only: the
-/// image files it wrote (`changed_paths`), the images a `read` viewed (its `Image: <path> (N
-/// bytes; …)` lines), and for `image_gen` in history without changed paths, the requested
+/// image files it wrote (`changed_paths`), the images a file reader viewed (its `Image: <path> (N
+/// bytes; …)` lines), and for an image generator in history without changed paths, the requested
 /// `output`. A known failure shows none.
-fn shown_images(tool: &ToolEntry, workspace: &Workspace) -> Vec<String> {
+fn shown_images(
+    tool: &ToolEntry,
+    workspace: &Workspace,
+    activity: ToolActivity,
+    args: &Value,
+) -> Vec<String> {
     let Some(result) = tool.result.as_ref() else {
         return Vec::new();
     };
@@ -388,7 +468,7 @@ fn shown_images(tool: &ToolEntry, workspace: &Workspace) -> Vec<String> {
         (contained && crate::attachments::image_mime(&absolute).is_some())
             .then(|| absolute.to_string_lossy().into_owned())
     };
-    let viewed = (tool.name == "read")
+    let viewed = (activity == ToolActivity::Read && tool.name == "read")
         .then(|| result.text.lines().filter_map(viewed_image))
         .into_iter()
         .flatten();
@@ -409,12 +489,8 @@ fn shown_images(tool: &ToolEntry, workspace: &Workspace) -> Vec<String> {
             images.push(path);
         }
     }
-    if images.is_empty() && tool.name == IMAGE_GEN {
-        images.extend(
-            serde_json::from_str::<Value>(&tool.arguments)
-                .ok()
-                .and_then(|args| args["output"].as_str().and_then(inside)),
-        );
+    if images.is_empty() && activity == ToolActivity::Image {
+        images.extend(args["output"].as_str().and_then(inside));
     }
     images.truncate(MAX_ROW_IMAGES);
     images
@@ -534,7 +610,7 @@ impl ModelView {
                 .find(|m| m.provider == provider && m.model_id == id)
         };
         let label = |provider: &str, id: &str| {
-            option(provider, id).map_or_else(|| id.to_owned(), |m| m.label.clone())
+            option(provider, id).map_or_else(|| crate::model::display_model_name(id), |m| m.label.clone())
         };
         // The model list knows every model; `ready` only the one the engine started with.
         let started_with = match model.connection() {
@@ -578,7 +654,7 @@ impl ModelView {
             Connection::Live { model: id, .. } => Some(Self {
                 provider: String::new(),
                 model_id: id.clone(),
-                label: id.clone(),
+                label: crate::model::display_model_name(id),
                 local: false,
                 managed_local: false,
                 resident: false,
@@ -617,6 +693,9 @@ pub struct Snapshot {
     pub approval: Option<String>,
     pub session_id: Option<String>,
     pub collab_session_id: Option<String>,
+    /// Sessions Collab started for itself (research, delegated work, earlier Collab chats).
+    /// They live inside the Collab chat, not in the chat list.
+    pub collab_sessions: Vec<String>,
     /// Populated only when the active session on screen is the project's Collab chat.
     pub(crate) collab_mind: Option<crate::app::collab::session::MindView>,
     /// Binds pre-handshake input to the conversation this engine actually opened.
@@ -687,6 +766,15 @@ impl Snapshot {
         now: i64,
         views: &mut EntryViews,
     ) -> Self {
+        Self::building(model, workspace, now, Some(views))
+    }
+
+    /// Build metadata without projecting the outgoing transcript during a session switch.
+    pub(crate) fn without_transcript(model: &Model, workspace: Option<&Workspace>, now: i64) -> Self {
+        Self::building(model, workspace, now, None)
+    }
+
+    fn building(model: &Model, workspace: Option<&Workspace>, now: i64, views: Option<&mut EntryViews>) -> Self {
         let no_workspace = Workspace::new("", None);
         let shown = workspace.unwrap_or(&no_workspace);
         let conversation = &model.conversation;
@@ -725,7 +813,8 @@ impl Snapshot {
                 }
             })
             .collect();
-        let entries = views.build(model, shown);
+        let include_transcript = views.is_some();
+        let entries = views.map_or_else(Vec::new, |views| views.build(model, shown));
         let approvals = conversation
             .pending_approvals()
             .iter()
@@ -748,8 +837,8 @@ impl Snapshot {
                 status: task["status"].as_str().unwrap_or("pending").to_owned(),
             })
             .collect();
-        let changes = model
-            .changed_paths()
+        let changed_paths = if include_transcript { model.changed_paths() } else { Vec::new() };
+        let changes = changed_paths
             .into_iter()
             .map(|(path, revision)| {
                 let shown = shown.relative(&path);
@@ -765,7 +854,7 @@ impl Snapshot {
                 }
             })
             .collect();
-        let stats = model.tool_stats();
+        let stats = if include_transcript { model.tool_stats() } else { Default::default() };
         Self {
             platform: std::env::consts::OS,
             apple_silicon: crate::app_runner::runtime::host_is_apple_silicon(),
@@ -779,6 +868,7 @@ impl Snapshot {
             title: model.title(),
             session_id,
             collab_session_id: None,
+            collab_sessions: Vec::new(),
             collab_mind: None,
             startup_draft_key: None,
             history_loading: model.recovering,
@@ -796,7 +886,7 @@ impl Snapshot {
             can_send: model.can_send(),
             sessions,
             entries,
-            turn_files: model.turn_files.clone(),
+            turn_files: if include_transcript { model.turn_files.clone() } else { HashMap::new() },
             approvals,
             question: conversation.question().map(question_view),
             plan,
@@ -1043,6 +1133,7 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
         approval,
         session_id,
         collab_session_id,
+        collab_sessions,
         collab_mind,
         startup_draft_key,
         history_loading,
@@ -1087,6 +1178,7 @@ pub fn patch(prev: &Snapshot, next: &Snapshot) -> serde_json::Map<String, Value>
     field!(approval, "approval");
     field!(session_id, "sessionId");
     field!(collab_session_id, "collabSessionId");
+    field!(collab_sessions, "collabSessions");
     field!(collab_mind, "collabMind");
     field!(startup_draft_key, "startupDraftKey");
     field!(history_loading, "historyLoading");

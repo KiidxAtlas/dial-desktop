@@ -603,9 +603,13 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.boards { padding: 14px 16px; overflow: auto; display: flex; flex-direction: column; gap: 10px; height: 100%; box-sizing: border-box; }
+/* The inspector already insets its panels; only a small top gap here, so Boards lines up with the rest. */
+.boards { padding: 4px 0 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; height: 100%; box-sizing: border-box; }
 .top, figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-h3, h4, p, figure { margin: 0; } h3 { font-size: 15px; } h4 { font-size: var(--text-base); }
+h3, h4, p, figure { margin: 0; } h4 { font-size: var(--text-base); }
+.top h3 { font: 700 var(--text-xs) / 1.4 var(--font-label); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); }
+.top button.icon { border-color: transparent; background: transparent; color: var(--text-faint); padding: 4px 5px; }
+.top button.icon:not(:disabled):hover { background: var(--hover); color: var(--text); }
 label { display: grid; gap: 5px; font-size: 12px; color: var(--text-muted); }
 label.check { display: flex; align-items: center; gap: 5px; white-space: nowrap; } label.check input { padding: 0; }
 button, select, input { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; color: var(--text); padding: 6px 9px; font: inherit; font-size: var(--text-sm); }
@@ -645,8 +649,10 @@ code { font-family: var(--font-mono, monospace); }
 .settings { display: grid; gap: 6px; } .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .asks { display: flex; flex-wrap: wrap; gap: 6px; } .asks button { font-size: 12px; padding: 4px 9px; }
 
-.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); position: sticky; top: -14px; background: var(--bg); z-index: 1; padding-top: 4px; }
-.tabs button { border: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--text-muted); padding: 7px 10px; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+/* Sticks under the pane's top edge on the panel's own colour; scrolls sideways when the panel is narrow. */
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); position: sticky; top: -4px; background: var(--sidebar); z-index: 1; padding-top: 4px; overflow-x: auto; scrollbar-width: none; flex: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button { flex: none; border: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--text-muted); padding: 7px 9px; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
 .tabs button:hover { color: var(--text); } .tabs button.on { color: var(--text-strong); border-bottom-color: var(--accent); }
 .tabs .dot { width: 6px; height: 6px; box-shadow: none; }
 .pane { display: grid; gap: 8px; min-width: 0; align-content: start; }

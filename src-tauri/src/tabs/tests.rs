@@ -112,7 +112,7 @@ fn failed_local_selection_can_retry_in_its_original_tab() {
     assert!(!tab.transitioning());
     assert_eq!(tab.select_model_setting(pick.clone()).unwrap().0, Some(pick));
     assert!(tab.local_load_failure().is_none());
-    assert_eq!(tab.loading_local_model(), Some("m.gguf"));
+    assert_eq!(tab.loading_local_model().as_deref(), Some("m.gguf"));
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn a_disconnected_background_turn_is_not_reported_as_finished() {
     tabs.open(tab("s2", false));
     let before = tabs.busy_states();
     tabs.get_mut(0).unwrap().apply(Update::Message(Message::Disconnected { outstanding: vec![] }));
-    let news = tabs.background_news(&before);
+    let news = tabs.background_news(&before, &[]);
     assert!(news.iter().any(|message| message.contains("lost its engine connection")), "{news:?}");
     assert!(!news.iter().any(|message| message.contains("finished")), "{news:?}");
     assert!(!tabs.activity()["s1"].running);
@@ -297,7 +297,7 @@ fn a_background_tab_reports_when_done_and_then_closes() {
             finish(&mut tab.model);
         }
     }
-    assert_eq!(tabs.background_news(&before), ["“work in s1” finished"]);
+    assert_eq!(tabs.background_news(&before, &[]), ["“work in s1” finished"]);
     let closed = tabs.close_idle();
     assert_eq!(closed.len(), 1);
     assert_eq!((tabs.len(), tabs.active_index()), (1, 0));
@@ -416,6 +416,74 @@ fn a_session_cannot_be_resumed_while_its_previous_engine_shuts_down() {
     assert_eq!(tabs.route_resume("s1"), Route::Closing);
     drop(closed);
     assert_eq!(tabs.route_resume("s1"), Route::Here);
+}
+
+#[test]
+fn switching_keeps_a_retiring_local_session_out_of_external_attach() {
+    let mut first = tab("one", true);
+    first.model.sessions = ["one", "two", "external"]
+        .into_iter()
+        .map(|id| crate::model::SessionSummary::from_wire(&json!({
+            "session_id": id, "messages": 2, "open_elsewhere": id != "one",
+        })).unwrap())
+        .collect();
+    let mut tabs = Tabs::new(first);
+    tabs.open(tab("two", false));
+    tabs.switch(0);
+    let retiring = tabs.tabs[1].id;
+    let stale = request_id(2);
+    tabs.active_mut().apply(Update::Requested { command: Command::ListSessions, id: stale });
+    let closed = tabs.close_idle();
+
+    let check_sidebar = |tabs: &Tabs| {
+        let mut snap = crate::view::Snapshot::new(&tabs.active().model, None, 0);
+        snap.show_activity(&tabs.activity());
+        let row = |id| snap.sessions.iter().find(|s| s.id == id).unwrap();
+        assert!(!row("two").empty && !row("two").open_elsewhere,
+            "our own retiring worker must not hide the chat from Recents");
+        assert!(row("external").open_elsewhere);
+    };
+    assert_eq!(tabs.route_resume("two"), Route::Closing);
+    check_sidebar(&tabs);
+
+    let [next] = tabs.active_mut().apply(Update::Message(Message::Response {
+        id: stale,
+        method: "list_sessions".into(),
+        result: Ok(json!({"sessions": [
+            {"session_id": "two", "messages": 2, "open_elsewhere": true},
+        ], "next_offset": 1})),
+    })).try_into().expect("expected the second list page");
+    let page = request_id(3);
+    tabs.active_mut().apply(Update::Requested { command: next, id: page });
+
+    let response = |id, sessions| Update::Message(Message::Response {
+        id,
+        method: "list_sessions".into(),
+        result: Ok(json!({"sessions": sessions})),
+    });
+    drop(closed);
+    tabs.close_idle();
+    tabs.active_mut().apply(response(page, json!([
+        {"session_id": "one", "messages": 2},
+        {"session_id": "external", "messages": 2, "open_elsewhere": true},
+    ])));
+    check_sidebar(&tabs);
+    assert_eq!(tabs.route_resume("two"), Route::Spawn);
+    assert_eq!(tabs.route_resume("external"), Route::Elsewhere);
+
+    // An external process can take the lock after our worker releases it. A fresh
+    // post-release list must report that, rather than exempting this chat permanently.
+    let fresh = request_id(4);
+    tabs.active_mut().apply(Update::Requested {
+        command: Command::ListSessionsAfterRetirement(vec![("two".into(), retiring)]),
+        id: fresh,
+    });
+    tabs.active_mut().apply(response(fresh, json!([
+        {"session_id": "two", "messages": 2, "open_elsewhere": true},
+    ])));
+    assert_eq!(tabs.route_resume("two"), Route::Elsewhere);
+    let snap = crate::view::Snapshot::new(&tabs.active().model, None, 0);
+    assert!(snap.sessions.iter().any(|s| s.id == "two" && s.open_elsewhere));
 }
 
 #[test]

@@ -32,10 +32,12 @@ export function openSession(snap: OpenSnapshot): Session | null {
   return snap.sessions.find((s) => s.selected) ?? null;
 }
 
-type SidebarSnapshot = Pick<OpenSnapshot, 'sessions' | 'workspace' | 'collabSessionId'>;
+type SidebarSnapshot = Pick<OpenSnapshot, 'sessions' | 'workspace' | 'collabSessionId' | 'collabSessions'>;
 
 export function listedSession(s: Session, snap: SidebarSnapshot): boolean {
   if (s.id === snap.collabSessionId) return false; // It has its own permanent sidebar row.
+  // Collab's research and delegated work stays inside the Collab chat.
+  if (snap.collabSessions?.includes(s.id)) return false;
   // Deleted with Undo still offered: gone from the list (and ⌘1–9) until Undo brings it back.
   if (hiddenSessions.has(s.id)) return false;
   if (isTypeSession(s.id) || (s.selected && typeState.pending)) return false;
@@ -142,16 +144,16 @@ export async function goToSession(session: Session) {
   ui.transcriptJump = null;
   ui.settingsOpen = false;
   dismissType();
-  const root = snapshot.value?.workspace?.root;
-  if (session.selected || !root) return;
+  const snap = snapshot.value;
+  const root = snap?.workspace?.root;
+  if (!root || session.selected) return;
   const current = ui.opening;
   if (current?.id === session.id && current.root === root) return;
   ui.opening = { id: session.id, root };
   const request = ui.opening;
   try {
-    // The native command can acknowledge before publishing the conversation. Externally open
-    // sessions can hand off to Attach, with no matching snapshot in this window.
-    if (await engine.resume(session.id, root) && !session.openElsewhere && ui.opening === request) {
+    // Only a local resume publishes the requested conversation in this window.
+    if (await engine.resume(session.id, root) === "local" && ui.opening === request) {
       await snapshotSettles(s => s?.workspace?.root !== root || s.sessionId === session.id ||
         s.connection.state === 'failed' || s.connection.state === 'ended', 5000);
     }
@@ -324,7 +326,7 @@ export async function editFromHere(snap: OpenSnapshot, index: number) {
   if (entry?.kind !== "user" || !snap.sessionId) return;
   const original = lastSubmission.forRow(entry);
   const { occurrence, matches } = promptOccurrence(snap.entries, index);
-  const id = await engine.forkBefore(snap.workspace.root, snap.sessionId, entry.text, occurrence, matches, true);
+  const id = await engine.forkBefore(snap, entry.text, occurrence, matches, true);
   if (!id) return;
   const draft = draftFor({ workspace: snap.workspace, sessionId: id });
   restoreInput(draft, original ?? { text: entry.text, attachments: [] });

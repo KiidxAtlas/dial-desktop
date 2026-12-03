@@ -11,6 +11,11 @@ protocol GuestMachine: AnyObject {
     func stop(completion: @escaping () -> Void)
 }
 
+enum HostStartupPhase: Equatable {
+    case waitingForCompanion
+    case companionConnected
+}
+
 /// Runs one helper session: greets the runner, boots the machine, waits for the guest companion
 /// to accept a connection, then answers QMP requests in order until the runner closes stdin.
 ///
@@ -22,6 +27,7 @@ final class HostSession {
     private let runDirectory: URL
     private let output: (Data) -> Void
     private let errorOutput: (String) -> Void
+    private let startupPhase: (HostStartupPhase) -> Void
     private let bootTimeout: TimeInterval
     private let retryInterval: TimeInterval
     private let replyTimeoutSeconds: Int
@@ -31,7 +37,7 @@ final class HostSession {
 
     private var bootTimeoutMessage: String {
         "the guest companion did not accept a connection on vsock port \(HostLimits.guestPort) within \(Int(bootTimeout)) seconds. "
-            + "Sign in to the guest and start the dial companion (dial-guest --serve), then retry"
+            + "Make sure the guest signs in and starts the Dial companion (dial-guest --serve) during startup"
     }
 
     private enum Step {
@@ -47,13 +53,15 @@ final class HostSession {
         errorOutput: @escaping (String) -> Void,
         bootTimeout: TimeInterval,
         retryInterval: TimeInterval,
-        replyTimeoutSeconds: Int
+        replyTimeoutSeconds: Int,
+        startupPhase: @escaping (HostStartupPhase) -> Void = { _ in }
     ) {
         self.machine = machine
         self.mailbox = mailbox
         self.runDirectory = runDirectory
         self.output = output
         self.errorOutput = errorOutput
+        self.startupPhase = startupPhase
         self.bootTimeout = bootTimeout
         self.retryInterval = retryInterval
         self.replyTimeoutSeconds = replyTimeoutSeconds
@@ -65,7 +73,6 @@ final class HostSession {
         output(qmpGreeting())
         let deadline = Date().addingTimeInterval(bootTimeout)
         machine.start { [mailbox] error in mailbox.post(.machineStarted(error)) }
-        requestConnect()
         while true {
             // The boot deadline is absolute and checked on every pass, so a stream of boot-time
             // events (retries, stray lines) cannot keep the wait alive.
@@ -94,6 +101,8 @@ final class HostSession {
             if let error {
                 return .finish(.boot("could not start the virtual machine: \(error)"))
             }
+            startupPhase(.waitingForCompanion)
+            requestConnect()
             return .next
         case .machineStopped(let error):
             let detail = error.map { ": \($0)" } ?? ""
@@ -113,6 +122,7 @@ final class HostSession {
                 return .next
             }
             guest = GuestLink(channel: channel, timeoutSeconds: replyTimeoutSeconds)
+            startupPhase(.companionConnected)
             let queued = pending
             pending = []
             for line in queued {
