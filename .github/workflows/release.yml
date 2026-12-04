@@ -1,8 +1,8 @@
 # Builds, signs and publishes Dial Desktop for macOS, Windows and Linux when a `v*` tag is pushed.
 #
-# Every platform uploads into one draft release; the last job publishes it, so `latest.json` (what
-# installed apps poll for updates) and the website's download links only move to a release once
-# every bundle is attached. See "Releasing" in README.md for the one-time secrets and variables.
+# Sources live in the public KiidxAtlas/dial monorepo (`apps/desktop`) at the matching `v*` tag;
+# builds run here so existing TAURI_SIGNING_PRIVATE_KEY, Azure windows-signing, updater feeds
+# (`latest.json`), and dial.rootatlas.dev downloads continue seamlessly with zero key rotation.
 name: Release
 
 on:
@@ -21,17 +21,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: KiidxAtlas/dial
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Tag matches every version field
         run: |
-          python3 scripts/test-release-policy.py
-          python3 scripts/release-policy.py "$GITHUB_REF_NAME" </dev/null
+          python3 apps/desktop/scripts/test-release-policy.py
+          python3 apps/desktop/scripts/release-policy.py "$GITHUB_REF_NAME" </dev/null
           tag="${GITHUB_REF_NAME#v}"
-          npm_version=$(jq -r .version package.json)
-          tauri_version=$(jq -r .version src-tauri/tauri.conf.json)
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n1)
+          npm_version=$(jq -r .version apps/desktop/package.json)
+          tauri_version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
+          cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           for version in "$npm_version" "$tauri_version" "$cargo_version"; do
             if [ "$version" != "$tag" ]; then
-              echo "::error::package.json ($npm_version), tauri.conf.json ($tauri_version) and Cargo.toml ($cargo_version) must all equal the tag $GITHUB_REF_NAME"
+              echo "::error::apps/desktop/package.json ($npm_version), tauri.conf.json ($tauri_version) and Cargo.toml ($cargo_version) must all equal the tag $GITHUB_REF_NAME"
               exit 1
             fi
           done
@@ -41,9 +48,9 @@ jobs:
           HAS_APPLE: ${{ secrets.APPLE_CERTIFICATE != '' }}
         run: |
           # Without both halves installed apps could not verify (or would never see) this release.
-          pubkey=$(jq -r '.plugins.updater.pubkey // ""' src-tauri/tauri.release.conf.json)
+          pubkey=$(jq -r '.plugins.updater.pubkey // ""' apps/desktop/src-tauri/tauri.release.conf.json)
           if [ -z "$pubkey" ] || [ "$HAS_PRIVATE_KEY" != "true" ]; then
-            echo "::error::Set plugins.updater.pubkey in src-tauri/tauri.release.conf.json and the TAURI_SIGNING_PRIVATE_KEY secret (see README.md › Releasing)"
+            echo "::error::Set plugins.updater.pubkey in apps/desktop/src-tauri/tauri.release.conf.json and the TAURI_SIGNING_PRIVATE_KEY secret"
             exit 1
           fi
           if [ "$HAS_APPLE" != "true" ]; then
@@ -56,13 +63,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             guest_config: src-tauri/tauri.macos-guest.conf.json
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             guest_config: ''
-          - os: windows-latest
+          - os: windows-2025
             target: x86_64-pc-windows-msvc
             guest_config: ''
           - os: windows-11-arm
@@ -81,34 +88,47 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: KiidxAtlas/dial
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
 
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libdbus-1-dev
+          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libdbus-1-dev libasound2-dev libpipewire-0.3-dev libspa-0.2-dev
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          node-version: 22
-          cache: npm
+          python-version: '3.12'
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          targets: ${{ matrix.target }}
+          node-version: '22'
+
+      - name: Enable pnpm and install workspace dependencies
+        shell: bash
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Install pinned Rust and target
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustup target add "${{ matrix.target }}"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri -> target
-          key: ${{ matrix.target }}
-
-      - run: npm ci
+          key: monorepo-${{ matrix.target }}
 
       # Tauri imports a certificate whenever APPLE_CERTIFICATE is set, even to an empty string, so
       # the Apple variables exist only when the secrets do. Without them macOS builds are ad-hoc
       # signed ("-"): they run, but Gatekeeper asks users to approve the first launch.
       - name: macOS signing
         if: runner.os == 'macOS'
+        shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -144,6 +164,7 @@ jobs:
       # macOS's system LibreSSL does not support the Ed25519 pkeyutl verification used here.
       - name: Select OpenSSL 3 for engine signature verification
         if: runner.os == 'macOS'
+        shell: bash
         run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
 
       # Ship the engine inside the app (`bundle.externalBin`), so a fresh install works without a
@@ -152,7 +173,7 @@ jobs:
         shell: bash
         env:
           DIAL_RELEASE_PUBLIC_KEY: ${{ vars.DIAL_RELEASE_PUBLIC_KEY }}
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} packaging/engine/fetch.py ${{ matrix.target }}
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} apps/desktop/packaging/engine/fetch.py ${{ matrix.target }}
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -163,6 +184,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: Dial Desktop ${{ github.ref_name }}
           releaseBody: |
@@ -178,9 +200,9 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
         run: |
-          app=$(find . -type d -path '*/release/bundle/macos/Dial.app' -print -quit)
+          app=$(find target -type d -path '*/release/bundle/macos/Dial.app' -print -quit)
           test -n "$app"
-          sh packaging/macos-guest/verify-bundle.sh "$app" --with-engine
+          sh apps/desktop/packaging/macos-guest/verify-bundle.sh "$app" --with-engine
 
   publish:
     needs: build
@@ -194,7 +216,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: KiidxAtlas/dial
+          ref: ${{ github.ref_name }}
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Decide whether to advance the stable updater feed
         id: policy
         env:
@@ -203,7 +230,7 @@ jobs:
         run: |
           set -euo pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
-            python3 scripts/release-policy.py "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            python3 apps/desktop/scripts/release-policy.py "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       - name: Publish the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
